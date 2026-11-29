@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -57,7 +57,7 @@ if (args[1] === 'marketplace' && args[2] === 'list') {
 `
 
 async function fixture(t: TestContext) {
-  const home = await mkdtemp(join(tmpdir(), 'vargus-claude-setup-'))
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'vargus-claude-setup-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const config = join(home, 'profile $with "spaces"')
   const settings = join(config, 'settings.json')

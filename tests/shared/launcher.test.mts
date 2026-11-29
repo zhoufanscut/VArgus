@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -257,7 +257,7 @@ test('Windows forwarder parser and generator handle CRLF, %USERPROFILE%, and rej
 })
 
 test('link and unlink manage POSIX symlinks safely and warn on PATH or shadowing', { skip: process.platform === 'win32' }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-link-posix-'))
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'vargus-link-posix-'))
   try {
     const checkoutA = await fixtureCheckout(join(dir, 'a'))
     const checkoutB = await fixtureCheckout(join(dir, 'b'))

@@ -301,7 +301,7 @@ test('paginated child history skips the inherited prefix but retains its skill c
 
 
 test('Codex reported path selects the current session-suffixed history, not the newest filename', { skip: process.platform === 'win32' }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-rollout-alias-')), priorPath = process.env.PATH
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'vargus-rollout-alias-')), priorPath = process.env.PATH
   const readDirectory = fs.promises.readdir
   let scans = 0
   const scan = t.mock.method(fs.promises, 'readdir', (...args: Parameters<typeof readDirectory>) => {
