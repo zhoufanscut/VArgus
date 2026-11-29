@@ -44,13 +44,21 @@ then `---` and `**Full changelog**: <compare link>` (see VantageHUD's GitHub rel
 ## Development checks
 
 - Run `npm ci` for development tools. `npm run test:local` type-checks the
-  Node source and runs the shared renderer and local host tests with Node and Git.
-  `npm test` adds native Codex and tmux checks, or Codex and psmux checks on Windows.
+  Node source and runs the shared renderer, mocked output, local host, and
+  Node-side Claude (`claude-setup`, `shared-config`, `manifest`) tests with Node
+  and Git. Scoped scripts run a single host or tier: `test:shared`,
+  `test:outputs`, `test:antigravity`, `test:omo`, `test:codex`, and
+  `test:claude:node`.
+- `npm test` adds live multiplexer (`test:tmux`, real tmux/psmux) and live Codex
+  engine/TUI (`test:codex:e2e`) checks under `tests/outputs/tmux/` and
+  `tests/codex/e2e/`.
 - For Claude development, start `claude --plugin-dir .` interactively from the repository
   root on a fresh checkout or after upgrading Claude Code. Let Claude load the plugin and
   write its TypeScript declarations to `.claude-plugin/types/`, then exit the session.
-  Run `npm run test:claude` for type-checking, staged plugin validation, engine tests
-  and the reader and manifest checks. On Windows the shell checks use Git for Windows.
+  Run `npm run test:claude` for type-checking, staged plugin validation, engine tests,
+  the reader shell check, and the staged `manifest.test.mts` check (`manifest.test.mts`
+  also runs in `test:local` and `test:claude:node`). On Windows the reader shell check
+  uses Git for Windows.
   If the runner reports a retained temporary directory after a cleanup failure, confirm fixture
   processes have exited before removing it.
   See [test and verification details](../DESIGN.md#tests).

@@ -6,8 +6,8 @@ import { promisify } from 'node:util'
 import { mkdtemp, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { TmuxOutput } from '../../src/outputs/tmux/client.ts'
-import { nativeFixtureEnv, removeNativeFixture } from './native-fixture.mts'
+import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
+import { nativeFixtureEnv, removeNativeFixture } from '../../native-fixture.mts'
 
 const exec = promisify(execFile)
 async function rig() {
@@ -101,7 +101,7 @@ test('real tmux: reset refuses a live owner and restores an abandoned row after 
     await output.attach()
     await assert.rejects(new TmuxOutput(r.socket, r.pane, r.root).reset(), /still running/)
     await output.detach()
-    const module = new URL('../../src/outputs/tmux/client.ts', import.meta.url).href
+    const module = new URL('../../../src/outputs/tmux/client.ts', import.meta.url).href
     const code = `import { TmuxOutput } from ${JSON.stringify(module)};
       const o = new TmuxOutput(${JSON.stringify(r.socket)}, ${JSON.stringify(r.pane)}, ${JSON.stringify(r.root)});
       await o.attach(); await o.update('abandoned row');`
@@ -114,7 +114,7 @@ test('real tmux: reset refuses a live owner and restores an abandoned row after 
 
 test('real tmux: clear an abandoned row before the helper PID is reaped', { skip: process.platform !== 'linux', timeout: 15000 }, async () => {
   const r = await rig()
-  const module = new URL('../../src/outputs/tmux/client.ts', import.meta.url).href
+  const module = new URL('../../../src/outputs/tmux/client.ts', import.meta.url).href
   const code = `import { TmuxOutput } from ${JSON.stringify(module)};
     const output = new TmuxOutput(${JSON.stringify(r.socket)}, ${JSON.stringify(r.pane)}, ${JSON.stringify(r.root)});
     await output.attach(); await output.update('exited helper reading');`
@@ -163,7 +163,7 @@ test('real concurrent processes can start and exit without losing the session lo
   const r = await rig()
   try {
     const before = await r.run('show-options', '-t', 'test')
-    const module = new URL('../../src/outputs/tmux/client.ts', import.meta.url).href
+    const module = new URL('../../../src/outputs/tmux/client.ts', import.meta.url).href
     for (let batch = 0; batch < 3; batch++) {
       const panes: string[] = []
       for (let i = 0; i < 8; i++) panes.push(await r.run('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 'test', 'sleep 120'))

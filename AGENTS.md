@@ -37,7 +37,9 @@ Keep the gitignored `PLAN.md` local.
 - Before any test or probe, inspect its harness and follow the
   [test process cleanup rules](docs/maintenance.md#test-process-cleanup).
   Use isolated test homes and sockets and confirm owned processes exit before cleanup.
-- Run `npm test` for Node CLI, hooks and tmux output, including boundary and native-entry
-  checks. Run `npm run test:claude` for the Claude mod. Record the scope of Codex
+- Run `npm run test:local` (or per-host `test:shared`, `test:outputs`,
+  `test:antigravity`, `test:omo`, `test:codex`, `test:claude:node`) for fast
+  Node checks, `npm test` (or `test:tmux` / `test:codex:e2e`) for live tmux/Codex
+  integration, and `npm run test:claude` for the Claude mod. Record the scope of Codex
   fixture and live checks in [DESIGN.md](DESIGN.md#tests).
 - Follow the [release checklist](docs/maintenance.md#releases) for releases.

@@ -622,9 +622,10 @@ its own slot before reuse and keeps unknown slots intact. It restores only
 owned scalar values and row heights. Native window callbacks and the render
 tick reconcile height under the lifecycle lock. This preserves user hooks
 and handles window changes that bypass a callback. The platform-independent
-[psmux contract tests](tests/codex/native-tmux.test.mts) exercise these
-branches through fixtures. [Windows tests](tests/codex/windows.test.mts)
-exercise the real adapter when native tools are available.
+[psmux contract tests](tests/outputs/tmux/psmux-mock.test.mts) exercise these
+branches through fixtures. [Windows psmux](tests/outputs/tmux/psmux-windows.test.mts)
+and [Codex](tests/codex/e2e/windows-codex.test.mts) tests exercise the real
+adapter when native tools are available.
 
 ## OmO Native
 
@@ -1068,8 +1069,14 @@ Verify with a disposable mod before relying on it.
 Use the [maintenance guide](docs/maintenance.md#development-checks) for
 commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
 
-- `npm run test:local` type-checks the Node graph and exercises shared rendering,
-  import boundaries, installers and local fixtures. The Codex replay fixtures
+- `npm run test:local` type-checks the Node graph and runs all non-native
+  `.test.mts` suites in parallel via the [platform-aware runner](tests/run-node.mjs),
+  covering `tests/shared/`, `tests/outputs/` (mocked/unit), `tests/antigravity/`,
+  `tests/omo/`, `tests/codex/` (local collectors, rollouts, views, hooks, setup)
+  and `tests/claude/` Node checks (`claude-setup`, `shared-config`, and
+  [manifest.test.mts](tests/claude/manifest.test.mts)). Scoped scripts
+  (`test:shared`, `test:outputs`, `test:antigravity`, `test:omo`, `test:codex`,
+  `test:claude:node`) filter the same runner by directory. The Codex replay fixtures
   check which counters belong to each thread, attribution gating (`attributable`),
   replaced-file and corrupt/malformed JSONL error latching, malformed skill URLs
   without loss of attribution, Windows UNC reads, unchanged-size
@@ -1090,8 +1097,11 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   command contract, and [wsl.test.mts](tests/shared/wsl.test.mts) covers
   `detectWsl` and the Node entry points (`vargus themes`, Antigravity, OmO) for
   native Windows with `WSLENV` set and for real WSL signals.
-- `npm test` adds native Codex and multiplexer integration tests through the
-  [platform-aware runner](tests/run-node.mjs). Codex tests with a localhost
+- `npm test` adds live multiplexer (`tests/outputs/tmux/`) and Codex engine/TUI
+  (`tests/codex/e2e/`) integration tests through the
+  [platform-aware runner](tests/run-node.mjs), running serially when any native
+  suite is included (`test:tmux` and `test:codex:e2e` target those tiers directly).
+  Codex tests with a localhost
   provider exercise the stock engine, saved events and TUI. The supplied
   responses test handling of provider data and tool calls. On Linux with Codex
   0.171.0, the Fast-mode fixture supplied 285 cached tokens in a 1,000-token
@@ -1128,9 +1138,13 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   `.ts` import extensions; passing the separate type-check is not strict validation.
   Pointing Claude Code 2.1.332 at `tests/claude` directly reports “no hooks module to load,”
   so the stage keeps the plugin manifest. The engine fixtures mock filesystem
-  hooks; the shell checks exercise the documented reader and manifest separately.
+  hooks; [reader.test.sh](tests/claude/reader.test.sh) exercises the documented
+  reader shell command and [manifest.test.mts](tests/claude/manifest.test.mts)
+  checks `plugin.json` defaults and theme picker options via `node --test` against
+  the staged checkout (and also runs locally in `test:local` / `test:claude:node`).
   Each staged command runs with a 120 s timeout (`claude` via `ComSpec` and the
-  shell checks via Git for Windows on Windows; directly on POSIX). On timeout or
+  reader shell check via Git for Windows on Windows; directly on POSIX;
+  `manifest.test.mts` via Node). On timeout or
   `SIGINT`/`SIGTERM`, the runner stops its child tree (`taskkill.exe /PID <pid> /T /F`
   on Windows, `process.kill(-pid, 'SIGKILL')` on POSIX) and waits up to 5 s for
   the child to close. Stop and close-wait failures are propagated without losing
@@ -1153,7 +1167,7 @@ detached Windows smoke test with psmux 3.4.0 covered the scalar header:
 detach restored the original bar height and `status-left`. That smoke test
 did not start Codex.
 
-Separately, on 2026-11-26 the [native Windows fixture](tests/codex/windows.test.mts)
+Separately, on 2026-11-26 the [native Windows fixture](tests/codex/e2e/windows-codex.test.mts)
 ran Codex 0.172.0 with a localhost provider and its executable first on `PATH`.
 Hook activation, row rendering, reload and restoration passed under an isolated
 profile. This was a targeted TUI check, not a full psmux suite pass.

@@ -8,12 +8,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { PaneInput } from '../../src/outputs/tmux/input.ts'
-import { startupDirectory, startupSuppressed, startupControl } from '../../src/cli/codex/startup.ts'
-import { codexComposer } from '../../src/hosts/codex/footer.ts'
-import { nativeFixtureEnv, removeNativeFixture, startTestDaemon } from './native-fixture.mts'
-import { detectWsl } from '../../src/node/wsl.ts'
-import { fixtureCheckout } from '../checkout.mts'
+import { PaneInput } from '../../../src/outputs/tmux/input.ts'
+import { startupDirectory, startupSuppressed, startupControl } from '../../../src/cli/codex/startup.ts'
+import { codexComposer } from '../../../src/hosts/codex/footer.ts'
+import { nativeFixtureEnv, removeNativeFixture, startTestDaemon } from '../../native-fixture.mts'
+import { detectWsl } from '../../../src/node/wsl.ts'
+import { fixtureCheckout } from '../../checkout.mts'
 
 const exec = promisify(execFile)
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"

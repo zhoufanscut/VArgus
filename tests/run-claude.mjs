@@ -122,13 +122,13 @@ const commands = windows
       [comspec, ['/d', '/s', '/c', 'claude plugin validate .']],
       [comspec, ['/d', '/s', '/c', 'claude plugin test .']],
       ['git', ['-c', 'alias.vargus-test=!sh', 'vargus-test', 'tests/claude/reader.test.sh']],
-      ['git', ['-c', 'alias.vargus-test=!sh', 'vargus-test', 'tests/claude/manifest.test.sh']],
+      [process.execPath, ['--test', join(source, 'tests/claude/manifest.test.mts')]],
     ]
   : [
       ['claude', ['plugin', 'validate', '.']],
       ['claude', ['plugin', 'test', '.']],
       ['sh', ['tests/claude/reader.test.sh']],
-      ['sh', ['tests/claude/manifest.test.sh']],
+      [process.execPath, ['--test', join(source, 'tests/claude/manifest.test.mts')]],
     ]
 
 try {

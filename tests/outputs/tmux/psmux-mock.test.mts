@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { TmuxOutput } from '../../src/outputs/tmux/client.ts'
-import { REFRESH_GRACE_MS } from '../../src/render/freshness.ts'
-import { makeTheme } from '../../src/theme/index.ts'
+import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
+import { REFRESH_GRACE_MS } from '../../../src/render/freshness.ts'
+import { makeTheme } from '../../../src/theme/index.ts'
 
 // Exercise the Windows branch on every platform. Commands use the psmux 3.4.0
-// option-list contract; windows.test.mts complements this with real psmux.
+// option-list contract; psmux-windows.test.mts complements this with real psmux.
 const platform = process.platform
 Object.defineProperty(process, 'platform', { value: 'win32' })
 after(() => Object.defineProperty(process, 'platform', { value: platform }))

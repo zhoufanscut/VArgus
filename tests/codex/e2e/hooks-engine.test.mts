@@ -1,4 +1,4 @@
-import { fixtureCheckout } from '../checkout.mts'
+import { fixtureCheckout } from '../../checkout.mts'
 import WebSocket from 'ws'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { nativeFixtureEnv, removeNativeFixture, startTestDaemon } from './native-fixture.mts'
+import { nativeFixtureEnv, removeNativeFixture, startTestDaemon } from '../../native-fixture.mts'
 
 const exec = promisify(execFile)
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
