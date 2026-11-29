@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -86,12 +86,14 @@ test('doctor reports ok across healthy launcher, config, and all four hosts with
       `// VArgus OmO native extension loader.\nimport { configuredVargus } from ${JSON.stringify(entryHref)};\nexport default configuredVargus(${JSON.stringify(omoConfig)});\n`,
     )
 
+    const pkg = JSON.parse(await readFile('package.json', 'utf8')) as { version: string }
     const report = await collectDoctorReport({
       checkout,
       env,
       resolveOmoDir: async () => omoAgentDir,
     })
     assert.equal(report.ok, true)
+    assert.equal(report.version, pkg.version)
     assert.equal(report.node.status, 'ok')
     assert.equal(report.config.status, 'ok')
     assert.equal(report.launcher.status, 'ok')
@@ -101,6 +103,7 @@ test('doctor reports ok across healthy launcher, config, and all four hosts with
     assert.equal(report.hosts.omo.status, 'ok')
 
     const text = formatDoctorReport(report)
+    assert.match(text, new RegExp(`^VArgus doctor v${pkg.version.replaceAll('.', '\\.')} `))
     assert.match(text, /\[ok\]/)
     assert.doesNotMatch(text, /\[error\]|\[warn\]/)
   } finally {
@@ -188,6 +191,7 @@ test('doctor flags config errors, broken/shadowed launchers, outdated Claude rea
     })
     const parsedOk = JSON.parse(okCli.stdout)
     assert.equal(parsedOk.ok, true)
+    assert.equal(typeof parsedOk.version, 'string')
     assert.equal(parsedOk.hosts.antigravity.status, 'not-installed')
     assert.equal(parsedOk.hosts.claude.status, 'not-installed')
     assert.equal(parsedOk.hosts.codex.status, 'not-installed')
@@ -255,6 +259,82 @@ test('doctor resolves shell-escaped launcher paths when HOME contains $', { skip
     assert.equal(report.launcher.status, 'ok')
     assert.equal(report.hosts.codex.status, 'ok')
     assert.equal(report.hosts.antigravity.status, 'ok')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('doctor warns on unknown, retired, or invalid vargus.jsonc options while keeping valid configs ok', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-doctor-config-'))
+  try {
+    const checkout = await seedCheckout(join(dir, 'co'))
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const env: NodeJS.ProcessEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: '/usr/bin',
+      ANTIGRAVITY_APP_DATA_DIR: '',
+      CLAUDE_CONFIG_DIR: '',
+      CODEX_HOME: join(home, '.codex'),
+    }
+
+    await writeFile(join(checkout, 'vargus.jsonc'), JSON.stringify({
+      theem: 'graphite',
+      spendLimit: true,
+      theme: 'aurora',
+      folderFoldThreshold: 0,
+      codexAutoStart: 'yes',
+      customTheme: {
+        polarity: 'sepia',
+        text: 'red',
+        unknownToken: '#112233',
+      },
+    }))
+
+    const warnReport = await collectDoctorReport({
+      checkout,
+      env,
+      resolveOmoDir: async () => { throw new Error('omo unavailable') },
+    })
+    assert.equal(warnReport.ok, true)
+    assert.equal(warnReport.config.status, 'warn')
+    assert.match(warnReport.config.summary, /config warnings/)
+    const details = warnReport.config.details?.join('\n') ?? ''
+    assert.match(details, /unknown option "theem"/)
+    assert.match(details, /"spendLimit" was removed and is ignored/)
+    assert.match(details, /unknown theme "aurora"/)
+    assert.match(details, /"folderFoldThreshold" expects a positive integer/)
+    assert.match(details, /"codexAutoStart" expects a boolean/)
+    assert.match(details, /invalid customTheme\.polarity/)
+    assert.match(details, /invalid customTheme\.text/)
+    assert.match(details, /unknown customTheme key "unknownToken"/)
+    assert.match(details, /"customTheme" has no valid #rrggbb token overrides/)
+
+    // Non-object customTheme also warns cleanly.
+    await writeFile(join(checkout, 'vargus.jsonc'), JSON.stringify({ customTheme: 'nope' }))
+    const nonObj = await collectDoctorReport({
+      checkout,
+      env,
+      resolveOmoDir: async () => { throw new Error('omo unavailable') },
+    })
+    assert.equal(nonObj.config.status, 'warn')
+    assert.match(nonObj.config.details?.join('\n') ?? '', /"customTheme" must be an object/)
+
+    // Valid configuration with codexAutoStart, spaced theme alias, and partial customTheme reports ok.
+    await writeFile(join(checkout, 'vargus.jsonc'), JSON.stringify({
+      codexAutoStart: false,
+      folderFoldThreshold: 16,
+      theme: 'agy tokyonight',
+      customTheme: { polarity: 'dark', label: '#112233' },
+    }))
+    const okReport = await collectDoctorReport({
+      checkout,
+      env,
+      resolveOmoDir: async () => { throw new Error('omo unavailable') },
+    })
+    assert.equal(okReport.config.status, 'ok')
+    assert.match(okReport.config.summary, /valid \(4 overrides\)/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

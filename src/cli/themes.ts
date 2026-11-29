@@ -218,7 +218,7 @@ export function themes(
   },
 ): number {
   const write = io?.write ?? (chunk => { process.stdout.write(chunk) })
-  if (args.length === 1 && args[0] === '--help') {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
     write(`${USAGE}\n`)
     return 0
   }

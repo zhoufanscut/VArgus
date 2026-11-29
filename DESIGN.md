@@ -51,8 +51,10 @@ The [shared checkout and launcher](README.md#shared-checkout-and-launcher)
 can serve several hosts. `vargus link|unlink [--dir BIN_DIR]` manages the PATH
 launcher (POSIX symlink or Windows `@echo off` forwarding `.cmd`) under locks
 while refusing unrelated files and another checkout's link on `unlink`, and
-read-only `vargus doctor [--json]` inspects Node, `vargus.jsonc`, the PATH
-launcher, and all four hosts' setup state. Setup ownership follows the artifact
+read-only `vargus doctor [--json]` reports the checkout version and inspects
+Node, `vargus.jsonc` (flagging unknown, removed, or invalid options as warnings
+and syntax/read errors as failures), the PATH launcher, and all four hosts' setup
+state (`vargus --version` / `-V` prints the version and `-h` aliases `--help`). Setup ownership follows the artifact
 it writes, and `vargus install|remove <host>` is symmetric across all four
 hosts.
 
@@ -1087,7 +1089,7 @@ Use the [maintenance guide](docs/maintenance.md#development-checks) for
 commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
 
 - `npm run test:local` type-checks the Node graph and runs all non-native
-  `.test.mts` suites in parallel via the [platform-aware runner](tests/run-node.mjs),
+  `.test.mts` suites in parallel via the [platform-aware runner](tests/run-node.mts),
   covering `tests/shared/`, `tests/outputs/` (mocked/unit), `tests/antigravity/`,
   `tests/omo/`, `tests/codex/` (local collectors, rollouts, views, hooks, setup)
   and `tests/claude/` Node checks (`claude-setup`, `shared-config`, and
@@ -1119,7 +1121,7 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   native Windows with `WSLENV` set and for real WSL signals.
 - `npm test` adds live multiplexer (`tests/outputs/tmux/`) and Codex engine/TUI
   (`tests/codex/e2e/`) integration tests through the
-  [platform-aware runner](tests/run-node.mjs), running serially when any native
+  [platform-aware runner](tests/run-node.mts), running serially when any native
   suite is included (`test:tmux` and `test:codex:e2e` target those tiers directly).
   Codex tests with a localhost
   provider exercise the stock engine, saved events and TUI. The supplied
@@ -1150,7 +1152,7 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   tmux. Model choice,
   billing and different provider timing need their own evidence.
 - `npm run test:claude` type-checks against generated types. The
-  [runner](tests/run-claude.mjs) stages the plugin manifests, sources, README,
+  [runner](tests/run-claude.mts) stages the plugin manifests, sources, README,
   launchers, Claude engine fixtures and reader guide in a temporary directory.
   This keeps the checkout's `tmp/` out of engine discovery; Node-only `.test.mts`
   files stay in the Node suite. On Windows with Claude
@@ -1210,11 +1212,11 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 
 | Surface | Recorded evidence | Coverage boundary |
 |---|---|---|
-| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17. | Engine fixtures cover later logic separately from those host probes. |
-| Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
-| Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10. Follow-up attached-client checks exercised window switching and a new window on 2026-11-13. | Shared-daemon mode and native draft and sibling navigation need their own live evidence. |
+| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17. | Engine fixtures cover later logic separately from those host probes. |
+| Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
+| Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10. Follow-up attached-client checks exercised window switching and a new window on 2026-11-13; native Windows 0.172.0 targeted TUI fixture and detached psmux 3.4.0 scalar-header check ran on 2026-11-26. | Shared-daemon mode and native draft and sibling navigation need their own live evidence. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
-| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation. | Live macOS rendering and Windows TUI rendering need their own checks. |
+| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. | Live macOS rendering and Windows TUI rendering need their own checks. |
 
 Keep evidence with its host build, platform and scope when revising these
 contracts.

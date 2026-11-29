@@ -31,8 +31,7 @@ Run `/reload` in OmO or start a new native session. Run `/vargus status` and
 look for `VArgus is on` and the widget below the editor. New sessions default on.
 Use `/vargus on` to turn it back on in a session where you had turned it off.
 The row starts with two spaces, included in its terminal width budget.
-It hides the **entire native footer, including lifecycle and extension statuses**,
-as requested for this initial integration. Separate task/todo widgets, question
+It hides the **entire native footer, including lifecycle and extension statuses**. Separate task/todo widgets, question
 dialogs and the working indicator remain owned by OmO. Other footer-replacing
 extensions can compete with VArgus; disabling VArgus restores OmO's built-in footer,
 not an earlier custom footer.
@@ -118,8 +117,7 @@ on Windows). Check the printed path
 against the install path and confirm the corresponding `vargus.ts` is gone.
 Then `/reload` or quit each affected OmO session before
 [removing shared files](../README.md#remove-shared-files).
-Removal touches only the owned loader. The separate experimental
-`vargus-preview.ts`, if installed, is left untouched.
+Removal touches only the owned loader.
 
 ## Readings and limits
 

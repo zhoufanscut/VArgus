@@ -221,6 +221,7 @@ does not build or install anything.
 
 The saved footer selection from hook setup is yours to keep or edit. `off` restores
 that saved layout; it does not remove your `thread-id` preference.
+
 ## Readings and view changes
 
 The helper follows the displayed parent or subagent through Alt+Left/Right and
@@ -336,7 +337,7 @@ same-thread file remains. VArgus uses the reported path and validates its metada
 it does not pick the newest filename. The root view stays pinned to that path.
 
 Saved session logs and composer recognition are version-sensitive. Linux tmux
-checks used Codex 0.167.0 and 0.169.1. For coverage by build, including native
+checks used Codex 0.167.0 through 0.172.0. For coverage by build, including native
 Windows psmux, see the [live verification record](../DESIGN.md#live-evidence-and-limits).
 
 ### Narrow terminals and SSH

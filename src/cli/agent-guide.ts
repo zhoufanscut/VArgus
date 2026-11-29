@@ -41,7 +41,7 @@ Rules:
 
 /** Run the `vargus agent-guide` CLI subcommand. */
 export function agentGuide(args: string[]): number {
-  if (args.length === 1 && args[0] === '--help') {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
     console.log(USAGE)
     return 0
   }

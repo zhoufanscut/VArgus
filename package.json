@@ -1,6 +1,12 @@
 {
   "name": "vargus",
   "version": "0.9.0",
+  "description": "Status line for Claude Code, OmO Native, Antigravity CLI, and Codex CLI",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhoufanscut/VArgus.git"
+  },
   "private": true,
   "type": "module",
   "engines": {
@@ -10,17 +16,17 @@
     "vargus": "./bin/vargus"
   },
   "scripts": {
-    "test": "tsc -p tsconfig.node.json && node tests/run-node.mjs",
-    "test:local": "tsc -p tsconfig.node.json && node tests/run-node.mjs --local",
-    "test:shared": "tsc -p tsconfig.node.json && node tests/run-node.mjs shared",
-    "test:outputs": "tsc -p tsconfig.node.json && node tests/run-node.mjs --local outputs",
-    "test:tmux": "tsc -p tsconfig.node.json && node tests/run-node.mjs --native outputs/tmux",
-    "test:antigravity": "tsc -p tsconfig.node.json && node tests/run-node.mjs antigravity",
-    "test:omo": "tsc -p tsconfig.node.json && node tests/run-node.mjs omo",
-    "test:codex": "tsc -p tsconfig.node.json && node tests/run-node.mjs --local codex",
-    "test:codex:e2e": "tsc -p tsconfig.node.json && node tests/run-node.mjs codex/e2e",
-    "test:claude:node": "tsc -p tsconfig.node.json && node tests/run-node.mjs claude",
-    "test:claude": "tsc -p . && node tests/run-claude.mjs"
+    "test": "tsc -p tsconfig.node.json && node tests/run-node.mts",
+    "test:local": "tsc -p tsconfig.node.json && node tests/run-node.mts --local",
+    "test:shared": "tsc -p tsconfig.node.json && node tests/run-node.mts shared",
+    "test:outputs": "tsc -p tsconfig.node.json && node tests/run-node.mts --local outputs",
+    "test:tmux": "tsc -p tsconfig.node.json && node tests/run-node.mts --native outputs/tmux",
+    "test:antigravity": "tsc -p tsconfig.node.json && node tests/run-node.mts antigravity",
+    "test:omo": "tsc -p tsconfig.node.json && node tests/run-node.mts omo",
+    "test:codex": "tsc -p tsconfig.node.json && node tests/run-node.mts --local codex",
+    "test:codex:e2e": "tsc -p tsconfig.node.json && node tests/run-node.mts codex/e2e",
+    "test:claude:node": "tsc -p tsconfig.node.json && node tests/run-node.mts claude",
+    "test:claude": "tsc -p . && node tests/run-claude.mts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

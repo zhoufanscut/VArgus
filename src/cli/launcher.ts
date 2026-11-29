@@ -7,6 +7,19 @@ import { samePath, writeSetupFile } from './settings.ts'
 
 export const CHECKOUT = resolve(import.meta.dirname, '../..')
 
+export async function readPackageVersion(checkout = CHECKOUT): Promise<string> {
+  try {
+    const raw = await readFile(join(checkout, 'package.json'), 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && 'version' in parsed && typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim()
+    }
+  } catch {
+    // Fall back when package.json is absent or unreadable.
+  }
+  return 'unknown'
+}
+
 const LINK_HELP = `Usage:
   vargus link [--dir BIN_DIR]
 
@@ -338,14 +351,14 @@ export async function unlinkLauncher(options: {
 }
 
 function parseLinkDirArgs(argv: string[], help: string): string | undefined {
-  if (argv.length === 1 && argv[0] === '--help') return undefined
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) return undefined
   if (argv.length === 0) return undefined
   if (argv.length === 2 && argv[0] === '--dir' && argv[1]) return argv[1]
   throw new Error(help)
 }
 
 export async function linkCommand(argv: string[]): Promise<number> {
-  if (argv.length === 1 && argv[0] === '--help') {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
     console.log(LINK_HELP)
     return 0
   }
@@ -367,7 +380,7 @@ export async function linkCommand(argv: string[]): Promise<number> {
 }
 
 export async function unlinkCommand(argv: string[]): Promise<number> {
-  if (argv.length === 1 && argv[0] === '--help') {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
     console.log(UNLINK_HELP)
     return 0
   }

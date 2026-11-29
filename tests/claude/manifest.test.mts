@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 // Reads relative to process.cwd() so both repo-root runs (test:local) and
-// staged runs from tests/run-claude.mjs (with cwd set to the staged checkout)
+// staged runs from tests/run-claude.mts (with cwd set to the staged checkout)
 // check the active manifest and source files.
 
 type Manifest = {

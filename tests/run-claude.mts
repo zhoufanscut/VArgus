@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -13,7 +13,7 @@ const directory = await mkdtemp(join(temp, 'vargus-claude-test-'))
 const checkout = join(directory, 'checkout')
 const profile = join(directory, 'profile')
 const temporary = join(directory, 'tmp')
-const env = {
+const env: NodeJS.ProcessEnv = {
   ...process.env,
   CLAUDE_CONFIG_DIR: profile,
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -23,7 +23,7 @@ const env = {
   TMPDIR: temporary,
 }
 
-function windowsEnvValue(map, name) {
+function windowsEnvValue(map: NodeJS.ProcessEnv, name: string): string | undefined {
   const target = name.toLowerCase()
   for (const [key, value] of Object.entries(map)) {
     if (key.toLowerCase() === target && value) return value
@@ -31,7 +31,11 @@ function windowsEnvValue(map, name) {
   return undefined
 }
 
-async function withCleanup(work, cleanup, message = 'Command and cleanup both failed') {
+async function withCleanup(
+  work: () => Promise<void>,
+  cleanup: () => Promise<void>,
+  message = 'Command and cleanup both failed',
+): Promise<void> {
   try { await work() } catch (failure) {
     try { await cleanup() } catch (cleanupError) {
       throw new AggregateError([failure, cleanupError], message)
@@ -41,35 +45,39 @@ async function withCleanup(work, cleanup, message = 'Command and cleanup both fa
   await cleanup()
 }
 
-async function stopTree(child) {
+async function stopTree(child: ChildProcess): Promise<void> {
   if (!child.pid) return
   if (windows) {
     try {
       await exec('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { env, windowsHide: true, timeout: 5000 })
     } catch (error) {
-      if (error?.code === 128) return
+      const code = (error as { code?: string | number } | undefined)?.code
+      if (code === 128) return
       child.kill('SIGKILL')
       throw error
     }
     return
   }
-  try { process.kill(-child.pid, 'SIGKILL') } catch (error) { if (error?.code !== 'ESRCH') throw error }
+  try { process.kill(-child.pid, 'SIGKILL') } catch (error) {
+    const code = (error as { code?: string | number } | undefined)?.code
+    if (code !== 'ESRCH') throw error
+  }
 }
 
-let retainReason = null
+let retainReason: string | null = null
 
-async function runCommand(file, args, timeout = 120_000) {
+async function runCommand(file: string, args: string[], timeout = 120_000): Promise<void> {
   const label = [file, ...args].join(' ')
   const child = spawn(file, args, { cwd: checkout, env, stdio: 'inherit', detached: !windows, windowsHide: true })
   let closed = false
-  const exited = new Promise(resolve => {
-    child.once('close', (code, signal) => { closed = true; resolve([code, signal]) })
+  const exited = new Promise<[number | null, NodeJS.Signals | null]>(resolveExit => {
+    child.once('close', (code, signal) => { closed = true; resolveExit([code, signal]) })
   })
-  const failed = new Promise((_, reject) => { child.on('error', reject) })
+  const failed = new Promise<never>((_, reject) => { child.on('error', reject) })
   failed.catch(() => {})
-  let timer
-  let onSignal
-  const cancelled = new Promise((_, reject) => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onSignal: ((signal: NodeJS.Signals) => void) | undefined
+  const cancelled = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeout}ms`)), timeout)
     onSignal = signal => reject(new Error(`${label} interrupted by ${signal}`))
     process.on('SIGINT', onSignal).on('SIGTERM', onSignal)
@@ -80,8 +88,8 @@ async function runCommand(file, args, timeout = 120_000) {
       const [code, signal] = await Promise.race([exited, failed, cancelled])
       if (code !== 0) throw new Error(`${label} exited with ${signal ?? code}`)
     }, async () => {
-      clearTimeout(timer)
-      process.off('SIGINT', onSignal).off('SIGTERM', onSignal)
+      if (timer !== undefined) clearTimeout(timer)
+      if (onSignal) process.off('SIGINT', onSignal).off('SIGTERM', onSignal)
       if (!closed && child.pid) {
         let stopFailed = false
         try {
@@ -117,7 +125,7 @@ async function runCommand(file, args, timeout = 120_000) {
 }
 
 const comspec = windowsEnvValue(env, 'ComSpec') ?? 'cmd.exe'
-const commands = windows
+const commands: [string, string[]][] = windows
   ? [
       [comspec, ['/d', '/s', '/c', 'claude plugin validate .']],
       [comspec, ['/d', '/s', '/c', 'claude plugin test .']],

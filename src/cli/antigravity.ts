@@ -180,7 +180,17 @@ async function collectLine(payload: AntigravityPayload, runtime: StatuslineRunti
   return { parts, line: rendered ? `${STATUSLINE_PADDING}${rendered}` : '' }
 }
 
+const STATUSLINE_HELP = `Usage (Antigravity CLI internal):
+  vargus statusline [--theme NAME] [--config FILE]
+
+Reads Antigravity statusLine JSON from stdin and prints one ANSI status row.
+Configured via \`vargus install antigravity\` or \`/statusline\` in Antigravity CLI.`
+
 export async function statusline(args: string[]): Promise<number> {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    console.log(STATUSLINE_HELP)
+    return 0
+  }
   const checkout = readCheckoutOptionsSafe()
   let given = checkout.ok ? checkout.options : {}
   for (let i = 0; i < args.length; i++) {

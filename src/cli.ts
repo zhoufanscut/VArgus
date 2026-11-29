@@ -62,6 +62,7 @@ const HELP = `Usage:
   vargus link|unlink [--dir BIN_DIR]
   vargus doctor [--json]
   vargus themes [NAME]
+  vargus --version
 
 Run \`vargus install --help\`, \`vargus remove --help\`, \`vargus link --help\`, \`vargus doctor --help\`, or \`vargus themes --help\` for options.
 
@@ -78,9 +79,20 @@ Runtime controls by host:
 See docs/setup-<host>.md for host setup, override files, and troubleshooting.
 For LLM agents: run \`vargus agent-guide\` for checkout paths, host guides, and rules.`
 
+const TMUX_RESET_HELP = `Usage (Codex CLI only):
+  vargus tmux-reset
+
+Restores an abandoned VArgus tmux/psmux status bar when no VArgus helper is running.`
+
+const isHelpFlag = (arg: string | undefined): boolean => arg === '--help' || arg === '-h'
+
 export async function main(argv: string[]): Promise<number> {
   const [command, host] = argv
-  if (command === undefined || command === '--help') { console.log(HELP); return 0 }
+  if (command === undefined || (argv.length === 1 && isHelpFlag(command))) { console.log(HELP); return 0 }
+  if (argv.length === 1 && (command === '--version' || command === '-V')) {
+    console.log(`vargus ${await (await import('./cli/launcher.ts')).readPackageVersion()}`)
+    return 0
+  }
   if (command === 'statusline') return (await import('./cli/antigravity.ts')).statusline(argv.slice(1))
   if (command === 'themes') return (await import('./cli/themes.ts')).themes(argv.slice(1))
   if (command === 'agent-guide') return (await import('./cli/agent-guide.ts')).agentGuide(argv.slice(1))
@@ -89,11 +101,11 @@ export async function main(argv: string[]): Promise<number> {
   if (command === 'doctor') return (await import('./cli/doctor.ts')).doctor(argv.slice(1))
   if (command === 'install' || command === 'remove') {
     const usage = `Usage:\n${command === 'install' ? INSTALL_COMMANDS : REMOVE_COMMANDS}`
-    if (host === '--help' && argv.length === 2) {
+    if (isHelpFlag(host) && argv.length === 2) {
       console.log(`${usage}\n\nRun \`vargus ${command} <host> --help\` for host-specific details and options.`)
       return 0
     }
-    if (argv.length === 3 && argv[2] === '--help' && host !== undefined && Object.hasOwn(HOST_HELP[command], host)) {
+    if (argv.length === 3 && isHelpFlag(argv[2]) && host !== undefined && Object.hasOwn(HOST_HELP[command], host)) {
       console.log(HOST_HELP[command][host as keyof typeof HOST_HELP[typeof command]])
       return 0
     }
@@ -115,7 +127,12 @@ export async function main(argv: string[]): Promise<number> {
   if (command === '__hook-on') return (await import('./cli/codex/control.ts')).standalone(['on', ...argv.slice(1)], true)
   if (command === 'hook') return (await import('./cli/codex/hooks.ts')).hook(argv.slice(1))
   if (command === '__row') return (await import('./cli/codex/worker.ts')).rowWorker(JSON.parse(argv[1]!))
-  if (command === 'tmux-reset') { await (await import('./outputs/tmux/client.ts')).TmuxOutput.environment().reset(); return 0 }
+  if (command === 'tmux-reset') {
+    if (argv.length === 2 && isHelpFlag(argv[1])) { console.log(TMUX_RESET_HELP); return 0 }
+    if (argv.length > 1) throw new Error(TMUX_RESET_HELP)
+    await (await import('./outputs/tmux/client.ts')).TmuxOutput.environment().reset()
+    return 0
+  }
   if (command === 'antigravity') throw new Error('Usage: vargus install antigravity or vargus remove antigravity. In an open Antigravity CLI session, use /statusline.')
   if (command === 'codex') throw new Error('Start Codex normally in tmux and run !vargus on. The Codex transport launcher was removed. Use vargus install codex or vargus remove codex to manage startup hooks.')
   if (command === 'claude') throw new Error('Start Claude normally and use the VArgus inline plugin. Set it up with vargus install claude or remove it with vargus remove claude.')

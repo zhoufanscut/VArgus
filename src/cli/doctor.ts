@@ -1,19 +1,28 @@
 import { lstat, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseOptions } from '../options.ts'
+import { DEFAULTS, parseOptions, validOption, type PickerOptionKey } from '../options.ts'
+import { AUTO_THEME, FALLBACK_THEME, lookupPaletteName, parseCustomTheme } from '../theme/index.ts'
+import { TOKEN_NAMES } from '../theme/palettes.ts'
 import { isVargusStatusLine as isAntigravityVargusStatusLine, parseVargusStatusLineCommand, resolveAntigravitySettingsPath } from './antigravity-setup.ts'
 import { isCurrentVargusReader, isVargusStatusLine as isClaudeVargusStatusLine, resolveClaudePaths } from './claude-setup.ts'
 import { extractCodexHookLauncher, isVargusCallback, type CodexHookGroup } from './codex/setup.ts'
 import { startupDirectory } from './codex/startup.ts'
 import {
   CHECKOUT, defaultHome, defaultLinkDir, envValue, findPathLauncher,
-  inspectLauncherFile, linkFileName, resolveLauncherToken, type LauncherFileInfo,
+  inspectLauncherFile, linkFileName, readPackageVersion, resolveLauncherToken, type LauncherFileInfo,
 } from './launcher.ts'
 import { parseOmoLoader, resolveOmoAgentDir } from './omo.ts'
 import { isObject, samePath } from './settings.ts'
 
 const REQUIRED_NODE = '24.12.0'
+const HEX_COLOR = /^#[0-9a-f]{6}$/i
+const RETIRED_KEYS = new Set([
+  'spendLimit', 'workflowRuns', 'otherModelWeekly', 'detachedHead',
+  'codexAgentCounts', 'codexSkillCounts', 'blankStopped', 'detailView',
+  'codexShortModel', 'tmuxOutput',
+])
+const TOKEN_NAME_SET = new Set<string>(TOKEN_NAMES)
 const HELP = `Usage:
   vargus doctor [--json]
 
@@ -30,6 +39,7 @@ export type DoctorCheck = {
 
 export type DoctorReport = {
   ok: boolean
+  version: string
   checkout: string
   node: DoctorCheck & { version: string; required: string }
   config: DoctorCheck & { path: string }
@@ -68,6 +78,59 @@ function checkNode(version: string): DoctorCheck & { version: string; required: 
   }
 }
 
+function validateCustomTheme(value: unknown, warnings: string[]): void {
+  if (!isObject(value)) {
+    warnings.push('"customTheme" must be an object (ignored)')
+    return
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'polarity') {
+      const normalized = typeof entry === 'string' ? entry.trim().toLowerCase() : ''
+      if (normalized !== 'dark' && normalized !== 'light') {
+        warnings.push('invalid customTheme.polarity (expected "dark" or "light")')
+      }
+    } else if (TOKEN_NAME_SET.has(key)) {
+      if (typeof entry !== 'string' || !HEX_COLOR.test(entry.trim())) {
+        warnings.push(`invalid customTheme.${key} (expected "#rrggbb")`)
+      }
+    } else {
+      warnings.push(`unknown customTheme key "${key}" (ignored)`)
+    }
+  }
+  if (!parseCustomTheme(value)) {
+    warnings.push('"customTheme" has no valid #rrggbb token overrides (ignored)')
+  }
+}
+
+function validateConfigSemantics(parsed: Record<string, unknown>): string[] {
+  const warnings: string[] = []
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key === 'codexAutoStart') {
+      if (typeof value !== 'boolean') warnings.push('"codexAutoStart" expects a boolean')
+      continue
+    }
+    if (key === 'customTheme') {
+      validateCustomTheme(value, warnings)
+      continue
+    }
+    if (Object.hasOwn(DEFAULTS, key)) {
+      const optionKey = key as PickerOptionKey
+      if (!validOption(optionKey, value)) {
+        const expected = optionKey === 'folderFoldThreshold' ? 'a positive integer' : `a ${typeof DEFAULTS[optionKey]}`
+        warnings.push(`"${key}" expects ${expected}`)
+      } else if (optionKey === 'theme') {
+        const themeName = value as string
+        if (themeName.trim().toLowerCase() !== AUTO_THEME && !lookupPaletteName(themeName)) {
+          warnings.push(`unknown theme "${themeName}" (falls back to "${FALLBACK_THEME}"; run \`vargus themes\` to list valid themes)`)
+        }
+      }
+      continue
+    }
+    warnings.push(RETIRED_KEYS.has(key) ? `"${key}" was removed and is ignored` : `unknown option "${key}" (ignored)`)
+  }
+  return warnings
+}
+
 async function checkConfig(checkout: string): Promise<DoctorCheck & { path: string }> {
   const path = join(checkout, 'vargus.jsonc')
   let raw: string
@@ -85,6 +148,16 @@ async function checkConfig(checkout: string): Promise<DoctorCheck & { path: stri
   }
   try {
     const parsed = parseOptions(raw)
+    const warnings = validateConfigSemantics(parsed)
+    if (warnings.length > 0) {
+      return {
+        status: 'warn',
+        path,
+        summary: `${warnings.length} config warning${warnings.length === 1 ? '' : 's'} in ${path}`,
+        details: warnings,
+        hint: 'Check option names and values against vargus.sample.jsonc.',
+      }
+    }
     const count = Object.keys(parsed).length
     return {
       status: 'ok',
@@ -522,7 +595,8 @@ export async function collectDoctorReport(deps: DoctorDeps = {}): Promise<Doctor
   const checkout = deps.checkout ?? CHECKOUT
   const env = deps.env ?? process.env
   const platform = deps.platform ?? process.platform
-  const [node, config, launcher] = await Promise.all([
+  const [version, node, config, launcher] = await Promise.all([
+    readPackageVersion(checkout),
     Promise.resolve(checkNode(deps.nodeVersion ?? process.versions.node)),
     checkConfig(checkout),
     checkLauncher(checkout, env, platform),
@@ -536,6 +610,7 @@ export async function collectDoctorReport(deps: DoctorDeps = {}): Promise<Doctor
   const checks = [node, config, launcher, antigravity, claude, codex, omo]
   return {
     ok: checks.every(check => check.status !== 'error'),
+    version,
     checkout,
     node,
     config,
@@ -560,7 +635,7 @@ function formatCheck(name: string, check: DoctorCheck): string[] {
 
 export function formatDoctorReport(report: DoctorReport): string {
   const lines = [
-    `VArgus doctor (${report.checkout})`,
+    `VArgus doctor v${report.version} (${report.checkout})`,
     ...formatCheck('Node', report.node),
     ...formatCheck('Config', report.config),
     ...formatCheck('Launcher', report.launcher),
@@ -574,7 +649,7 @@ export function formatDoctorReport(report: DoctorReport): string {
 }
 
 export async function doctor(argv: string[], deps: DoctorDeps = {}): Promise<number> {
-  if (argv.length === 1 && argv[0] === '--help') {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
     console.log(HELP)
     return 0
   }

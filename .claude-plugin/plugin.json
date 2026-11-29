@@ -1,7 +1,7 @@
 {
   "name": "vargus",
   "version": "0.9.0",
-  "description": "Claude Code plugin for the VArgus status line: context, limits, tokens and git, collected by a mod and printed by a statusLine command",
+  "description": "Claude Code plugin for the VArgus status line: context, limits, tokens and repository status, collected by a mod and printed by a statusLine command",
   "author": {
     "name": "zhoufanscut"
   },

@@ -56,13 +56,20 @@ test('antigravity and omo verbs direct users to install and remove commands', as
 })
 
 test('top-level help merges install and remove while subcommand help lists per-host options', async () => {
-  for (const args of [[], ['--help']]) {
+  const pkg = JSON.parse(await readFile('package.json', 'utf8')) as { version: string }
+  for (const flag of ['--version', '-V'] as const) {
+    const { stdout } = await runCli([flag])
+    assert.equal(stdout.trim(), `vargus ${pkg.version}`)
+  }
+
+  for (const args of [[], ['--help'], ['-h']]) {
     const { stdout } = await runCli(args)
     assert.match(stdout, /^Usage:$/m)
     assert.match(stdout, /^  vargus install\|remove antigravity\|claude\|codex\|omo \[OPTIONS\]$/m)
     assert.match(stdout, /^  vargus link\|unlink \[--dir BIN_DIR\]$/m)
     assert.match(stdout, /^  vargus doctor \[--json\]$/m)
     assert.match(stdout, /^  vargus themes \[NAME\]$/m)
+    assert.match(stdout, /^  vargus --version$/m)
     assert.match(stdout, /^Configuration:$/m)
     assert.match(stdout, /vargus\.sample\.jsonc/)
     assert.match(stdout, /^Runtime controls by host:$/m)
@@ -81,38 +88,50 @@ test('top-level help merges install and remove while subcommand help lists per-h
   }
 
   for (const action of ['on', 'reload']) {
-    const { stdout } = await runCli([action, '--help'])
-    assert.match(stdout, /^Usage \(Codex CLI only\):$/m)
-    assert.match(stdout, /--theme and\n--config FILE \(JSON or JSONC\) override vargus\.jsonc for this helper\./)
-    assert.match(stdout, /OmO Native:.*\/vargus/)
-    assert.match(stdout, /Claude Code:.*\/reload-plugins/)
-    assert.match(stdout, /Antigravity CLI:.*\/statusline/)
+    for (const helpFlag of ['--help', '-h'] as const) {
+      const { stdout } = await runCli([action, helpFlag])
+      assert.match(stdout, /^Usage \(Codex CLI only\):$/m)
+      assert.match(stdout, /--theme and\n--config FILE \(JSON or JSONC\) override vargus\.jsonc for this helper\./)
+      assert.match(stdout, /OmO Native:.*\/vargus/)
+      assert.match(stdout, /Claude Code:.*\/reload-plugins/)
+      assert.match(stdout, /Antigravity CLI:.*\/statusline/)
+    }
   }
 
   for (const [cmd, pattern] of [
     ['link', /^  vargus link \[--dir BIN_DIR\]$/m],
     ['unlink', /^  vargus unlink \[--dir BIN_DIR\]$/m],
     ['doctor', /^  vargus doctor \[--json\]$/m],
+    ['themes', /^  vargus themes \[NAME\]$/m],
+    ['agent-guide', /^  vargus agent-guide$/m],
+    ['tmux-reset', /^  vargus tmux-reset$/m],
+    ['statusline', /^  vargus statusline \[--theme NAME\] \[--config FILE\]$/m],
+    ['hook', /^  vargus hook session-start\|prompt/m],
   ] as const) {
-    assert.match((await runCli([cmd, '--help'])).stdout, pattern)
+    for (const helpFlag of ['--help', '-h'] as const) {
+      assert.match((await runCli([cmd, helpFlag])).stdout, pattern)
+    }
   }
+  await assert.rejects(runCli(['tmux-reset', 'extra']), /Usage \(Codex CLI only\):[\s\S]*vargus tmux-reset/)
 
-  const installHelp = (await runCli(['install', '--help'])).stdout
-  assert.match(installHelp, /^  vargus install antigravity$/m)
-  assert.match(installHelp, /^  vargus install claude$/m)
-  assert.match(installHelp, /^  vargus install codex \[--home CODEX_HOME\]$/m)
-  assert.match(installHelp, /^  vargus install omo \[--dir EXTENSIONS_DIRECTORY\] \[--config FILE\]$/m)
-  assert.match(installHelp, /Run `vargus install <host> --help` for host-specific details and options\./)
-  assert.doesNotMatch(installHelp, /Sets `statusLine\.command`/)
+  for (const helpFlag of ['--help', '-h'] as const) {
+    const installHelp = (await runCli(['install', helpFlag])).stdout
+    assert.match(installHelp, /^  vargus install antigravity$/m)
+    assert.match(installHelp, /^  vargus install claude$/m)
+    assert.match(installHelp, /^  vargus install codex \[--home CODEX_HOME\]$/m)
+    assert.match(installHelp, /^  vargus install omo \[--dir EXTENSIONS_DIRECTORY\] \[--config FILE\]$/m)
+    assert.match(installHelp, /Run `vargus install <host> --help` for host-specific details and options\./)
+    assert.doesNotMatch(installHelp, /Sets `statusLine\.command`/)
 
-  const removeHelp = (await runCli(['remove', '--help'])).stdout
-  assert.match(removeHelp, /^  vargus remove antigravity$/m)
-  assert.match(removeHelp, /^  vargus remove claude$/m)
-  assert.match(removeHelp, /^  vargus remove codex \[--home CODEX_HOME\]$/m)
-  assert.match(removeHelp, /^  vargus remove omo \[--dir EXTENSIONS_DIRECTORY\]$/m)
-  assert.match(removeHelp, /Run `vargus remove <host> --help` for host-specific details and options\./)
-  assert.doesNotMatch(removeHelp, /vargus remove omo.*--config/)
-  assert.doesNotMatch(removeHelp, /Clears the VArgus/)
+    const removeHelp = (await runCli(['remove', helpFlag])).stdout
+    assert.match(removeHelp, /^  vargus remove antigravity$/m)
+    assert.match(removeHelp, /^  vargus remove claude$/m)
+    assert.match(removeHelp, /^  vargus remove codex \[--home CODEX_HOME\]$/m)
+    assert.match(removeHelp, /^  vargus remove omo \[--dir EXTENSIONS_DIRECTORY\]$/m)
+    assert.match(removeHelp, /Run `vargus remove <host> --help` for host-specific details and options\./)
+    assert.doesNotMatch(removeHelp, /vargus remove omo.*--config/)
+    assert.doesNotMatch(removeHelp, /Clears the VArgus/)
+  }
 
   const perHostExpectations: Array<[string, string, RegExp]> = [
     ['install', 'antigravity', /Sets `statusLine\.command` in \$ANTIGRAVITY_APP_DATA_DIR\/settings\.json/],
@@ -125,9 +144,11 @@ test('top-level help merges install and remove while subcommand help lists per-h
     ['remove', 'omo', /--dir EXTENSIONS_DIRECTORY[\s\S]*Removes the VArgus extension loader/],
   ]
   for (const [action, host, pattern] of perHostExpectations) {
-    const { stdout } = await runCli([action, host, '--help'])
-    assert.match(stdout, new RegExp(`^  vargus ${action} ${host}`, 'm'))
-    assert.match(stdout, pattern)
+    for (const helpFlag of ['--help', '-h'] as const) {
+      const { stdout } = await runCli([action, host, helpFlag])
+      assert.match(stdout, new RegExp(`^  vargus ${action} ${host}`, 'm'))
+      assert.match(stdout, pattern)
+    }
   }
   const removeOmoHelp = (await runCli(['remove', 'omo', '--help'])).stdout
   assert.doesNotMatch(removeOmoHelp, /--config/)

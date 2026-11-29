@@ -14,7 +14,17 @@ import { startupTarget, startupHint, startupDirectory, startupSuppressed } from 
 
 const exec = promisify(execFile)
 
+const HOOK_HELP = `Usage (Codex CLI internal):
+  vargus hook session-start|prompt [--socket PATH] [--pane %ID] [--theme NAME] [--config FILE]
+
+Reads Codex hook JSON from stdin to activate VArgus automatically.
+Configured via \`vargus install codex\`.`
+
 export async function hook(args: string[]): Promise<number> {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    console.log(HOOK_HELP)
+    return 0
+  }
   const event = args[0] === 'session-start' ? 'SessionStart' : args[0] === 'prompt' ? 'UserPromptSubmit' : undefined
   if (!event) throw new Error('Use vargus hook session-start|prompt [--config FILE].')
   const flags = args.slice(1)

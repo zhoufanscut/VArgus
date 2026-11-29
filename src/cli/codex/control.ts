@@ -110,7 +110,7 @@ Other hosts use their native controls:
 
 export async function standalone(args: string[], automatic = false): Promise<number> {
   const [action, ...flags] = args
-  if (flags.length === 1 && flags[0] === '--help') {
+  if (flags.length === 1 && (flags[0] === '--help' || flags[0] === '-h')) {
     console.log(CODEX_CONTROL_HELP)
     return 0
   }
@@ -216,7 +216,7 @@ export async function standalone(args: string[], automatic = false): Promise<num
   const requestedTranscript = action === 'on' ? await findRollout(home, thread!, process.env.VARGUS_CODEX_TRANSCRIPT) : undefined
   await rm(recoveryPath(target), { force: true })
   let retainedOptions = action === 'off' ? current?.reload : undefined
-  if (current && ((action === 'off' && (!thread || current.thread === thread) && [2, 3, 4, 5, 6, workerVersion].includes(current.version!)) || (current.version === workerVersion && current.thread === thread && current.transcript === requestedTranscript))) {
+  if (current && ((action === 'off' && (!thread || current.thread === thread) && typeof current.version === 'number' && current.version >= 2 && current.version <= workerVersion) || (current.version === workerVersion && current.thread === thread && current.transcript === requestedTranscript))) {
     const reply = await request(current, action as 'on' | 'off')
     if (reply) {
       console.log(action === 'on' ? `VArgus is already on in ${target.pane}.${reply.error ? ' ' + reply.error : ''}` : description(reply))

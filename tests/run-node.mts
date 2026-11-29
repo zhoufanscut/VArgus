@@ -3,23 +3,23 @@ import { spawn } from 'node:child_process'
 import { sep } from 'node:path'
 
 const testDir = 'tests'
-const isCodexE2e = name => name.startsWith('codex/e2e/')
-const isLiveTmux = name =>
+const isCodexE2e = (name: string): boolean => name.startsWith('codex/e2e/')
+const isLiveTmux = (name: string): boolean =>
   name === 'outputs/tmux/tmux.test.mts' || name === 'outputs/tmux/psmux-windows.test.mts'
-const isNative = name => isCodexE2e(name) || isLiveTmux(name)
+const isNative = (name: string): boolean => isCodexE2e(name) || isLiveTmux(name)
 // These rigs use POSIX executable shims, Unix signals/procfs, or real tmux.
-const isPosixOnly = name =>
+const isPosixOnly = (name: string): boolean =>
   name === 'codex/hooks.test.mts' ||
   name === 'outputs/tmux/tmux.test.mts' ||
   (isCodexE2e(name) && name !== 'codex/e2e/windows-codex.test.mts')
 
-const usage = 'Usage: node tests/run-node.mjs [--local | --native] [--serial] [--list] [scope...]'
+const usage = 'Usage: node tests/run-node.mts [--local | --native] [--serial] [--list] [scope...]'
 
 let localOnly = false
 let nativeOnly = false
 let forceSerial = false
 let listOnly = false
-const scopes = []
+const scopes: string[] = []
 
 for (const arg of process.argv.slice(2)) {
   if (arg === '--local') localOnly = true
@@ -39,7 +39,7 @@ if (localOnly && nativeOnly) {
   process.exit(1)
 }
 
-const allFiles = readdirSync(testDir, { recursive: true })
+const allFiles = readdirSync(testDir, { recursive: true, encoding: 'utf8' })
   .filter(name => name.endsWith('.test.mts'))
   .map(name => name.split(sep).join('/'))
   .sort()

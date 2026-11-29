@@ -292,14 +292,16 @@ describe('vargus themes', () => {
     }
   })
 
-  test('supports --help and rejects unknown flags or extra arguments', () => {
-    const { code, out } = runThemes(['--help'])
-    assert.equal(code, 0)
-    assert.match(out, /vargus themes \[NAME\]/)
-    assert.match(out, /#181818.*#ffffff/)
-    assert.match(out, /Default: auto \(uses agy-tokyonight, codex-ink, claude-terracotta, omo-violet by host\)\./)
-    assert.match(out, /Dark themes: agy-tokyonight, codex-ink, claude-terracotta, omo-violet, graphite\./)
-    assert.match(out, /Light themes: daylight\./)
+  test('supports --help and -h and rejects unknown flags or extra arguments', () => {
+    for (const helpFlag of ['--help', '-h'] as const) {
+      const { code, out } = runThemes([helpFlag])
+      assert.equal(code, 0)
+      assert.match(out, /vargus themes \[NAME\]/)
+      assert.match(out, /#181818.*#ffffff/)
+      assert.match(out, /Default: auto \(uses agy-tokyonight, codex-ink, claude-terracotta, omo-violet by host\)\./)
+      assert.match(out, /Dark themes: agy-tokyonight, codex-ink, claude-terracotta, omo-violet, graphite\./)
+      assert.match(out, /Light themes: daylight\./)
+    }
     assert.throws(() => runThemes(['--unknown']), /Usage:/)
     assert.throws(() => runThemes(['graphite', 'codex-ink']), /Usage:/)
     assert.throws(() => runThemes(['agy-tokyonight', '']), /Usage:/)
