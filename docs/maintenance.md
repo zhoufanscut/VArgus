@@ -32,14 +32,33 @@ These rules apply to every agent and subagent, test suite and throwaway probe, r
 
 ## Releases
 
-Same steps as VantageHUD: bump `.claude-plugin/plugin.json` and `package.json`,
-keeping the top-level and root-package versions in `package-lock.json` in sync, and add a dated
-`## [x.y.z] - YYYY-MM-DD` section in `CHANGELOG.md` (Keep a Changelog: Added / Changed / Fixed /
-Removed, compare link at the bottom), committed as `chore(release): x.y.z`; an annotated tag
-`vX.Y.Z`; push `main` and the tag; `gh release create vX.Y.Z --title vX.Y.Z --notes-file notes.md
---latest --verify-tag`. Notes style: one lead sentence, a `##` section per headline change with
-its measured numbers, an `## Also` list, an `## Upgrading` section when there are migration steps,
-then `---` and `**Full changelog**: <compare link>` (see VantageHUD's GitHub releases).
+Same release structure as VantageHUD, gated by CI before tagging:
+
+1. **Pre-release CI gate**: Ensure all commits going into the release have already
+   passed [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) on all three OSes
+   (`ubuntu-latest`, `macos-latest`, `windows-latest`) — either push them to `main` first,
+   or push to a branch and run `gh workflow run ci.yml --ref <branch>`. An OS-only failure
+   found after the release commit puts fix commits between the release commit and the tag.
+2. **Local host checks**: Run `npm test` (live tmux + Codex E2E) and `npm run test:claude`
+   locally where host CLIs are installed (CI runs offline `npm run test:local` only).
+3. **Version bump and changelog**: Bump `.claude-plugin/plugin.json` and `package.json`,
+   keeping the top-level and root-package (`packages[""]`) versions in `package-lock.json`
+   in sync. Compare `git log --oneline "$(git describe --tags --abbrev=0)"..HEAD` against
+   `CHANGELOG.md`, add a dated `## [x.y.z] - YYYY-MM-DD` section below `## [Unreleased]`
+   (Keep a Changelog: Added / Changed / Fixed / Removed; keep the `## [Unreleased]` heading
+   even when empty, and update the compare links at the bottom). Review the diff and draft
+   release notes, then commit as `chore(release): x.y.z`.
+4. **Release-commit CI gate, then tag**: Push `main` (only on the maintainer's word) and
+   wait until `ci.yml` passes on the release commit across all three OSes; only then create
+   and push the annotated tag `vX.Y.Z` (`git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`).
+   Tagging while CI runs can land a public tag on a failing commit, and moving a published
+   tag rewrites what others already fetched.
+5. **GitHub release**: Publish with
+   `gh release create vX.Y.Z --title vX.Y.Z --notes-file notes.md --latest --verify-tag`
+   (use `--prerelease` instead of `--latest` for pre-releases). Notes style: one lead
+   sentence, a `##` section per headline change with its measured numbers, an `## Also`
+   list, an `## Upgrading` section when there are migration steps, then `---` and
+   `**Full changelog**: <compare link>` (see VantageHUD's GitHub releases).
 
 ## Development checks
 
