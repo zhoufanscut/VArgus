@@ -55,12 +55,15 @@ vargus install codex
 ```
 
 The command prepares `vargus/autostart` and adds the VArgus **SessionStart**
-(`vargus hook session-start`) and **UserPromptSubmit** (`vargus hook prompt`)
-callbacks to `hooks.json`, preserving existing callbacks, including direct
-VArgus callbacks and their options. It uses `CODEX_HOME` or `~/.codex`
-(`%USERPROFILE%\.codex` on Windows). Pass `--home /absolute/path` to prepare
-another home, then launch Codex with that home. Record the checkout, launcher,
-and the `hooks.json` path printed by the installer.
+and **UserPromptSubmit** callbacks to `hooks.json`, preserving existing
+callbacks, including direct VArgus callbacks and their options. When `vargus` on
+`PATH` points to this checkout, each callback invokes that launcher by its
+resolved absolute path (for example `"/home/<user>/.local/bin/vargus" hook session-start`
+or `& '...\vargus.cmd' hook session-start` on Windows); otherwise it falls back
+to `<checkout>/bin/vargus` (`vargus.cmd` on Windows). It uses `CODEX_HOME` or
+`~/.codex` (`%USERPROFILE%\.codex` on Windows). Pass `--home /absolute/path` to
+prepare another home, then launch Codex with that home. Record the checkout,
+launcher, and the `hooks.json` path printed by the installer.
 
 In the intended TUI, the user completes these steps.
 
@@ -74,10 +77,11 @@ In the intended TUI, the user completes these steps.
 `codexAutoStart` defaults to true. To use a custom tmux socket, restrict activation
 to a pane, pick a theme, or supply a VArgus options file, add `--socket PATH`,
 `--pane %ID`, `--theme NAME`, or `--config FILE` to both VArgus commands in
-`hooks.json`. After moving the checkout, repoint the
-[PATH launcher](../README.md#put-vargus-on-path). If a callback names the old checkout
-directly, update its executable path in `hooks.json` and keep its arguments.
-Reopen Codex and review any changed callbacks.
+`hooks.json`. After moving the checkout, run `vargus link` from the new location
+when your callbacks invoke the PATH launcher; if a callback names the old
+checkout directly, run `vargus remove codex` and `vargus install codex` from the
+new checkout (or update its executable path in `hooks.json` while keeping its
+arguments), reopen Codex, and review any changed callbacks.
 
 Automatic startup looks for one visible matching thread with a saved log.
 The saved footer selection should match the one on screen. If the ID is clipped,

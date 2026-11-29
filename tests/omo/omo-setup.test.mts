@@ -3,10 +3,11 @@ import assert from 'node:assert/strict'
 import { lstat, mkdir, mkdtemp, readFile, writeFile, readdir, rm, symlink } from 'node:fs/promises'
 import { fixtureCheckout } from '../checkout.mts'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { delimiter, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vargus from '../../src/hosts/omo/register.ts'
 import { main } from '../../src/cli.ts'
+import { omo, resolveOmoAgentDir, resolveOmoInvocation } from '../../src/cli/omo.ts'
 import { host } from './omo-host.mts'
 test('portable OmO setup loads the real entry and removes only the owned loader', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-install-'))
@@ -109,6 +110,86 @@ test('OmO options file applies on reload and keeps session overrides', async () 
     assert.equal(await readFile(config, 'utf8'), '{"model":false,"rateLimits":true}')
   } finally {
     first.event('session_shutdown'); fresh.event('session_shutdown')
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('OmO default agent-dir resolution handles valid, missing, and invalid CLI output cleanly', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-default-'))
+  try {
+    const agentDir = join(dir, 'agent-dir')
+    const logs: string[] = []
+    t.mock.method(console, 'log', (msg: unknown) => logs.push(String(msg)))
+
+    assert.equal(await omo(['install'], { resolveAgentDir: async () => agentDir }), 0)
+    assert.match(logs[0]!, /VArgus loader installed/)
+    assert.ok((await readFile(join(agentDir, 'extensions', 'vargus.ts'), 'utf8')).includes('register.ts'))
+
+    logs.length = 0
+    assert.equal(await omo(['install'], { resolveAgentDir: async () => agentDir }), 0)
+    assert.match(logs[0]!, /already configured/)
+
+    logs.length = 0
+    assert.equal(await omo(['remove'], { resolveAgentDir: async () => agentDir }), 0)
+    assert.match(logs[0]!, /VArgus loader removed/)
+
+    logs.length = 0
+    assert.equal(await omo(['remove'], { resolveAgentDir: async () => agentDir }), 0)
+    assert.match(logs[0]!, /not configured/)
+
+    await assert.rejects(
+      resolveOmoAgentDir({ env: { PATH: join(dir, 'empty-bin') } }),
+      /OmO CLI was not found on PATH/,
+    )
+
+    if (process.platform !== 'win32') {
+      const binDir = join(dir, 'bin')
+      await mkdir(binDir)
+      const shim = join(binDir, 'omo')
+      await writeFile(shim, `#!/usr/bin/env node\nconsole.log(process.env.OMO_REPLY)\n`, { mode: 0o700 })
+      const baseEnv = { PATH: [binDir, join(process.execPath, '..')].join(delimiter) }
+      assert.equal(
+        await resolveOmoAgentDir({ env: { ...baseEnv, OMO_REPLY: JSON.stringify({ version: 1, ok: true, dir: agentDir }) } }),
+        agentDir,
+      )
+      await assert.rejects(
+        resolveOmoAgentDir({ env: { ...baseEnv, OMO_REPLY: 'not-json' } }),
+        /OmO did not report its agent directory/,
+      )
+      await assert.rejects(
+        resolveOmoAgentDir({ env: { ...baseEnv, OMO_REPLY: JSON.stringify({ version: 1, ok: false }) } }),
+        /OmO did not report its agent directory/,
+      )
+    }
+
+    // Windows invocation resolution: .cmd/.bat uses cmd /d /s /c with outer quotes + windowsVerbatimArguments
+    const winCmdDir = join(dir, 'My Tools')
+    const winBadDir = join(dir, 'bad%dir')
+    const winExeDir = join(dir, 'exe-bin')
+    await mkdir(winCmdDir)
+    await mkdir(winBadDir)
+    await mkdir(winExeDir)
+    const cmdCandidate = join(winCmdDir, 'omo.cmd')
+    const exeCandidate = join(winExeDir, 'omo.exe')
+    await writeFile(cmdCandidate, '@echo off\r\n')
+    await writeFile(join(winBadDir, 'omo.cmd'), '@echo off\r\n')
+    await writeFile(exeCandidate, '')
+
+    const cmdInv = await resolveOmoInvocation({ PATH: winCmdDir, PATHEXT: '.CMD;.EXE', ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, 'win32')
+    assert.equal(cmdInv.file, 'C:\\Windows\\System32\\cmd.exe')
+    assert.deepEqual(cmdInv.args, ['/d', '/s', '/c', `""${cmdCandidate}" config agent-dir --json"`])
+    assert.equal(cmdInv.windowsVerbatimArguments, true)
+
+    const exeInv = await resolveOmoInvocation({ PATH: winExeDir, PATHEXT: '.EXE;.CMD' }, 'win32')
+    assert.equal(exeInv.file, exeCandidate)
+    assert.deepEqual(exeInv.args, ['config', 'agent-dir', '--json'])
+    assert.equal(exeInv.windowsVerbatimArguments, undefined)
+
+    await assert.rejects(
+      resolveOmoInvocation({ PATH: winBadDir, PATHEXT: '.CMD' }, 'win32'),
+      /OmO CLI was not found on PATH/,
+    )
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { installClaude, isCurrentVargusReader, removeClaude, resolveClaudePaths } from '../../src/cli/claude-setup.ts'
 
 const exec = promisify(execFile)
 const entry = resolve('src/cli.ts')
@@ -301,4 +302,72 @@ test('Claude removal clears legacy VArgus readers, protects custom statusLine, a
   assert.match(missingResult.stdout, /VArgus is not configured/)
   assert.equal((await readdir(f.home)).includes('profile $with "spaces"'), false)
   assert.equal(await readFile(f.calls, 'utf8'), '')
+})
+
+test('Claude setup works cross-platform via injected runner and normalizes Windows paths', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-claude-xplat-'))
+  try {
+    const config = join(dir, 'Pat Lee .claude')
+    const settingsPath = join(config, 'settings.json')
+    await mkdir(config)
+    const state = { installed: false, market: undefined as unknown }
+    const calls: Array<{ args: string[]; cwd?: string }> = []
+    const runPlugin = async (args: string[], cwd?: string) => {
+      calls.push({ args, cwd })
+      const current = JSON.parse(await readFile(settingsPath, 'utf8').catch(() => '{}')) as Record<string, any>
+      if (args[0] === 'marketplace' && args[1] === 'list') {
+        return JSON.stringify(state.market ? [state.market] : [])
+      }
+      if (args[0] === 'install') {
+        state.installed = true
+        state.market ??= { name: 'vargus', source: 'directory', path: checkout }
+        current.enabledPlugins = { ...current.enabledPlugins, [id]: true }
+        await writeFile(settingsPath, JSON.stringify(current))
+        return '{}'
+      }
+      if (args[0] === 'list') {
+        return JSON.stringify(state.installed ? [{ id, scope: 'user', enabled: true }] : [])
+      }
+      if (args[0] === 'uninstall') {
+        state.installed = false
+        delete current.enabledPlugins?.[id]
+        await writeFile(settingsPath, JSON.stringify(current))
+        return '{}'
+      }
+      if (args[0] === 'marketplace' && args[1] === 'remove') {
+        state.market = undefined
+        return '{}'
+      }
+      return '{}'
+    }
+
+    t.mock.method(console, 'log', () => {})
+    const env = { HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: config }
+    assert.equal(await installClaude({ env, checkout, runPlugin }), 0)
+    const installed = JSON.parse(await readFile(settingsPath, 'utf8'))
+    const { data } = resolveClaudePaths(env)
+    assert.equal(isCurrentVargusReader(installed.statusLine.command, data, env), true)
+    assert.equal(isCurrentVargusReader('cat "/x/vargus-vargus/$CLAUDE_CODE_SESSION_ID/line" 2>/dev/null', data, env), false)
+
+    assert.equal(await removeClaude({ env, checkout, runPlugin }), 0)
+    const removed = JSON.parse(await readFile(settingsPath, 'utf8'))
+    assert.equal(removed.statusLine, undefined)
+    assert.equal(calls.some(c => c.args[0] === 'marketplace' && c.args[1] === 'remove' && c.cwd === config), true)
+
+    // Windows drive-path normalization (verified across platforms without executing cmd/git-bash)
+    const winEnv = { HOME: '/home/ignored', USERPROFILE: 'C:\\Users\\Pat Lee', CLAUDE_CONFIG_DIR: 'C:\\Users\\Pat Lee\\.claude' }
+    const winPaths = resolveClaudePaths(winEnv, 'win32')
+    assert.equal(winPaths.data, 'C:/Users/Pat Lee/.claude/plugins/data/vargus-vargus')
+    assert.equal(
+      isCurrentVargusReader(
+        'f="C:/Users/Pat Lee/.claude/plugins/data/vargus-vargus/$CLAUDE_CODE_SESSION_ID/line"; if [ -s "$f" ] && { IFS= read -r d && [ "$(date +%s)" -ge "$d" ] && IFS= read -r row; } 2>/dev/null < "$f.live"; then printf %s "$row"; else cat "$f" 2>/dev/null; fi',
+        winPaths.data,
+        winEnv,
+        'win32',
+      ),
+      true,
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

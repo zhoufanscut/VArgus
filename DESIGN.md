@@ -48,19 +48,32 @@ before checking ownership, including the reachable Claude mod graph.
 ### User-facing setup paths
 
 The [shared checkout and launcher](README.md#shared-checkout-and-launcher)
-can serve several hosts. Setup ownership follows the artifact it writes, and
-`vargus install|remove <host>` is symmetric across all four hosts.
+can serve several hosts. `vargus link|unlink [--dir BIN_DIR]` manages the PATH
+launcher (POSIX symlink or Windows `@echo off` forwarding `.cmd`) under locks
+while refusing unrelated files and another checkout's link on `unlink`, and
+read-only `vargus doctor [--json]` inspects Node, `vargus.jsonc`, the PATH
+launcher, and all four hosts' setup state. Setup ownership follows the artifact
+it writes, and `vargus install|remove <host>` is symmetric across all four
+hosts.
 
 - [Claude](docs/setup-claude.md) and [Antigravity](docs/setup-antigravity.md)
   manage their own `statusLine` entries. Both installers refuse a different custom
   configured reader, and both removers clear only VArgus's `statusLine` entry.
+  Antigravity setup follows an absolute `ANTIGRAVITY_APP_DATA_DIR` when set,
+  preserves display options (`padding`, `stack_with_default`), and warns when
+  `vargus` is missing from `PATH` or points to another checkout.
   [Settings I/O](src/cli/settings.ts) follows symlinks, locks the target, checks
   for intervening edits and replaces it atomically.
 - [Codex](docs/setup-codex.md) installs and removes callbacks and its
-  `vargus/autostart` state in the selected Codex home. Hook review and the
-  saved Thread ID selection happen in Codex.
-- The [OmO loader](docs/setup-omo.md) imports its checkout by file URL. Loader
-  updates and removal require a match to VArgus's generated format.
+  `vargus/autostart` state in the selected Codex home using the same locked
+  settings I/O. Hook commands resolve the `vargus` PATH launcher when it points
+  to this checkout and fall back to `<checkout>/bin/vargus` otherwise. Hook
+  review and the saved Thread ID selection happen in Codex.
+- The [OmO loader](docs/setup-omo.md) resolves the active agent directory (with
+  `PATHEXT`/`.cmd` handling on Windows and `ENOENT` guidance) and imports its
+  checkout by file URL under the settings lock. Loader updates preserve symlink
+  targets while removal unlinks only the link itself, and both require an exact
+  match to VArgus's generated format.
 
 Finish host-specific removal and restoration before removing a launcher or
 checkout that those integrations still use.
@@ -518,7 +531,9 @@ to `1st`/`2nd` when missing or non-positive.
 ### Codex startup hooks
 
 [Setup](src/cli/codex/setup.ts) adds `SessionStart` and `UserPromptSubmit`
-callbacks in `hooks.json`. It retains existing callbacks and their arguments.
+callbacks in `hooks.json` using the resolved `vargus` PATH launcher when it
+points to this checkout (falling back to `<checkout>/bin/vargus` otherwise). It
+retains existing callbacks and their arguments.
 Removal preserves retained callbacks' positions, refuses a mixed group when
 removal would shift one, and removes `<CODEX_HOME>/vargus/autostart` (plus empty
 `<CODEX_HOME>/vargus`) once hook removal succeeds. Codex 0.169.1 marked an
@@ -880,9 +895,11 @@ status command budget.
 Setup in the agent sandbox hands the final change to the user. The Linux
 `agy` 1.5.8 probe was denied a read of the protected settings file. The host's
 own `/statusline` command applied the row in the running TUI. Outside `agy`,
-`vargus remove antigravity` checks `statusLine.command` and removes only
-VArgus's `statusLine` entry atomically without creating missing directories,
-refusing unrelated commands. See
+`vargus install|remove antigravity` follows an absolute `ANTIGRAVITY_APP_DATA_DIR`
+when set (defaulting to `~/.gemini/antigravity-cli/settings.json`), preserves
+display options, warns on install if `vargus` is missing from `PATH` or points
+to another checkout, and removes only VArgus's `statusLine` entry atomically
+without creating missing directories, refusing unrelated commands. See
 [live evidence](#live-evidence-and-limits) for platform coverage.
 
 ## Claude Code
@@ -1094,7 +1111,10 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   literal fragment separator.
   A controlled Git test holds each sibling probe open after `status` fails,
   independently of the native Windows directory-removal check. The suite also checks the psmux
-  command contract, and [wsl.test.mts](tests/shared/wsl.test.mts) covers
+  command contract, [launcher.test.mts](tests/shared/launcher.test.mts) and
+  [doctor.test.mts](tests/shared/doctor.test.mts) cover `link`/`unlink`,
+  Windows forwarders, `doctor`, and cross-platform setup/CLI dispatch, and
+  [wsl.test.mts](tests/shared/wsl.test.mts) covers
   `detectWsl` and the Node entry points (`vargus themes`, Antigravity, OmO) for
   native Windows with `WSLENV` set and for real WSL signals.
 - `npm test` adds live multiplexer (`tests/outputs/tmux/`) and Codex engine/TUI

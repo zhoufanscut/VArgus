@@ -23,6 +23,7 @@ Checkout and files:
   Overview/design: ${join(checkout, 'README.md')}, ${join(checkout, 'DESIGN.md')}
 
 Rules:
+- Use \`vargus link|unlink\` to manage the PATH launcher (\`~/.local/bin/vargus\` or \`vargus.cmd\`), and \`vargus doctor\` to inspect the launcher, \`vargus.jsonc\`, and all four hosts' setup state.
 - Use \`vargus install|remove <host>\` for setup (\`vargus install <host> --help\` for flags).
   Do not run \`vargus statusline\` or \`vargus hook\` interactively; both read host JSON from stdin.
 - \`vargus on|off|status|reload\` and \`vargus tmux-reset\` are Codex CLI only (tmux/psmux helper).

@@ -15,10 +15,15 @@ Run this from a terminal on Linux, macOS or Windows.
 vargus install antigravity
 ```
 
-The installer adds `vargus statusline` to `~/.gemini/antigravity-cli/settings.json`
-and preserves your other settings. It keeps an existing VArgus command and its options,
-and stops if a different status line command is configured. Open or reopen `agy` to
-load the settings. The launcher's directory must be on `agy`'s PATH.
+The installer adds `vargus statusline` to `$ANTIGRAVITY_APP_DATA_DIR/settings.json`
+(default: `~/.gemini/antigravity-cli/settings.json`, or
+`%USERPROFILE%\.gemini\antigravity-cli\settings.json` on Windows) and preserves
+your other settings, including any existing `padding` or `stack_with_default`
+display preferences (`agy` defaults those to `0` and `false`). It keeps an
+existing VArgus command and its options, stops if a different status line
+command is configured, and warns if `vargus` is missing from `PATH` or points
+to another checkout. Open or reopen `agy` to load the settings. The launcher's
+directory must be on `agy`'s PATH.
 
 ### In an open agy session
 
@@ -168,7 +173,8 @@ takes effect immediately on the next status-line update with no restart.
 
 1. Outside `agy` (with `vargus` on PATH, or `./bin/vargus` from the checkout),
    run `vargus remove antigravity` to remove the VArgus `statusLine` entry from
-   `~/.gemini/antigravity-cli/settings.json` while preserving your other settings
+   `$ANTIGRAVITY_APP_DATA_DIR/settings.json` (default:
+   `~/.gemini/antigravity-cli/settings.json`) while preserving your other settings
    (it stops if a different status line command is configured), then reopen `agy`.
 2. Inside an open `agy` session (where the agent sandbox protects `settings.json`),
    check the current `statusLine.command` first to preserve any unrelated

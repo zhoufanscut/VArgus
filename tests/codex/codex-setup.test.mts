@@ -4,6 +4,9 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { main } from '../../src/cli.ts'
+import { codexSetup } from '../../src/cli/codex/setup.ts'
+import { linkLauncher } from '../../src/cli/launcher.ts'
+import { fixtureCheckout } from '../checkout.mts'
 
 test('Codex setup installs and removes only its own callbacks in the selected home', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vargus-setup-'))
@@ -143,5 +146,56 @@ test('Codex removal leaves symlinked vargus/autostart targets intact', { skip: p
     assert.deepEqual(await readdir(target), ['keep.off'])
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('Codex setup uses matched PATH launcher when available, falls back to checkout, and reports state accurately', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-setup-option-b-'))
+  try {
+    const checkoutA = await fixtureCheckout(join(dir, 'a'))
+    const checkoutB = await fixtureCheckout(join(dir, 'b'))
+    const binDir = join(dir, 'bin')
+    const home = join(dir, 'codex')
+    const logs: string[] = []
+    t.mock.method(console, 'log', (msg: unknown) => logs.push(String(msg)))
+
+    // Matching PATH launcher -> uses binDir launcher path
+    await linkLauncher({ dir: binDir, checkout: checkoutA, env: { HOME: dir, USERPROFILE: dir, PATH: binDir } })
+    const matchedEnv = { HOME: dir, USERPROFILE: dir, PATH: binDir, PATHEXT: '.CMD;.EXE' }
+    assert.equal(await codexSetup(['install', '--home', home], { checkout: checkoutA, env: matchedEnv }), 0)
+    assert.match(logs[0]!, /set up in/)
+    const linked = JSON.parse(await readFile(join(home, 'hooks.json'), 'utf8'))
+    const expectedLauncher = join(binDir, process.platform === 'win32' ? 'vargus.cmd' : 'vargus')
+    assert.ok(linked.hooks.SessionStart[0].hooks[0].command.includes(expectedLauncher))
+
+    logs.length = 0
+    assert.equal(await codexSetup(['install', '--home', home], { checkout: checkoutA, env: matchedEnv }), 0)
+    assert.match(logs[0]!, /already configured/)
+
+    logs.length = 0
+    assert.equal(await codexSetup(['remove', '--home', home], { checkout: checkoutA, env: matchedEnv }), 0)
+    assert.match(logs[0]!, /removed from/)
+
+    logs.length = 0
+    assert.equal(await codexSetup(['remove', '--home', home], { checkout: checkoutA, env: matchedEnv }), 0)
+    assert.match(logs[0]!, /not configured in/)
+
+    // Other-checkout PATH launcher -> falls back to checkoutB/bin/vargus
+    await codexSetup(['install', '--home', home], { checkout: checkoutB, env: matchedEnv })
+    const fallback = JSON.parse(await readFile(join(home, 'hooks.json'), 'utf8'))
+    const expectedCheckout = join(checkoutB, 'bin', process.platform === 'win32' ? 'vargus.cmd' : 'vargus')
+    assert.ok(fallback.hooks.SessionStart[0].hooks[0].command.includes(expectedCheckout))
+
+    await writeFile(join(home, 'hooks.json'), '{\n')
+    await assert.rejects(codexSetup(['install', '--home', home], { checkout: checkoutB, env: matchedEnv }), /Could not parse JSON/)
+
+    // Invalid hooks.json in a fresh home must abort before creating vargus/autostart.
+    const freshInvalid = join(dir, 'fresh-invalid')
+    await mkdir(freshInvalid)
+    await writeFile(join(freshInvalid, 'hooks.json'), '{\n')
+    await assert.rejects(codexSetup(['install', '--home', freshInvalid], { checkout: checkoutB, env: matchedEnv }), /Could not parse JSON/)
+    await assert.rejects(lstat(join(freshInvalid, 'vargus')), { code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

@@ -1,12 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { main } from '../../src/cli.ts'
+import {
+  expandLauncherPath, linkLauncher, parseWindowsForwarder, resolveLauncherToken,
+  unlinkLauncher, unquoteLauncherToken, windowsForwarderContent,
+} from '../../src/cli/launcher.ts'
 import { DEFAULTS, resolveOptions } from '../../src/options.ts'
+import { fixtureCheckout } from '../checkout.mts'
 
 const exec = promisify(execFile)
 const cli = resolve('src/cli.ts')
@@ -19,6 +24,18 @@ async function runCli(args: string[], extraEnv: NodeJS.ProcessEnv = {}, cwd?: st
     killSignal: 'SIGKILL',
   })
 }
+
+test('the Bash entry resolves an external symlink and runs from a different cwd', { skip: process.platform === 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus entry '))
+  try {
+    const install = join(dir, 'install')
+    for (const name of ['src', 'bin', 'package.json']) await cp(resolve(name), join(install, name), { recursive: true })
+    const link = join(dir, 'vargus')
+    await symlink(join(install, 'bin/vargus'), link)
+    const { stdout } = await promisify(execFile)(link, ['--help'], { cwd: dir })
+    assert.match(stdout, /vargus on\|off\|status/)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 test('removed Codex launcher directs users to standalone controls', async () => {
   await assert.rejects(main(['codex', '--tmux']), /Start Codex normally in tmux and run !vargus on/)
@@ -43,6 +60,8 @@ test('top-level help merges install and remove while subcommand help lists per-h
     const { stdout } = await runCli(args)
     assert.match(stdout, /^Usage:$/m)
     assert.match(stdout, /^  vargus install\|remove antigravity\|claude\|codex\|omo \[OPTIONS\]$/m)
+    assert.match(stdout, /^  vargus link\|unlink \[--dir BIN_DIR\]$/m)
+    assert.match(stdout, /^  vargus doctor \[--json\]$/m)
     assert.match(stdout, /^  vargus themes \[NAME\]$/m)
     assert.match(stdout, /^Configuration:$/m)
     assert.match(stdout, /vargus\.sample\.jsonc/)
@@ -50,7 +69,7 @@ test('top-level help merges install and remove while subcommand help lists per-h
     assert.match(stdout, /!vargus on\|off\|status\|reload/)
     assert.match(stdout, /docs\/setup-<host>\.md/)
     assert.match(stdout, /For LLM agents: run `vargus agent-guide`/)
-    assert.match(stdout, /Run `vargus install --help`, `vargus remove --help`, or `vargus themes --help` for options\./)
+    assert.match(stdout, /Run `vargus install --help`, `vargus remove --help`, `vargus link --help`, `vargus doctor --help`, or `vargus themes --help` for options\./)
     assert.doesNotMatch(stdout, /vargus statusline/)
     assert.doesNotMatch(stdout, /vargus hook/)
     assert.doesNotMatch(stdout, /vargus tmux-reset/)
@@ -68,6 +87,14 @@ test('top-level help merges install and remove while subcommand help lists per-h
     assert.match(stdout, /OmO Native:.*\/vargus/)
     assert.match(stdout, /Claude Code:.*\/reload-plugins/)
     assert.match(stdout, /Antigravity CLI:.*\/statusline/)
+  }
+
+  for (const [cmd, pattern] of [
+    ['link', /^  vargus link \[--dir BIN_DIR\]$/m],
+    ['unlink', /^  vargus unlink \[--dir BIN_DIR\]$/m],
+    ['doctor', /^  vargus doctor \[--json\]$/m],
+  ] as const) {
+    assert.match((await runCli([cmd, '--help'])).stdout, pattern)
   }
 
   const installHelp = (await runCli(['install', '--help'])).stdout
@@ -88,11 +115,11 @@ test('top-level help merges install and remove while subcommand help lists per-h
   assert.doesNotMatch(removeHelp, /Clears the VArgus/)
 
   const perHostExpectations: Array<[string, string, RegExp]> = [
-    ['install', 'antigravity', /Sets `statusLine\.command` in ~\/\.gemini\/antigravity-cli\/settings\.json\./],
+    ['install', 'antigravity', /Sets `statusLine\.command` in \$ANTIGRAVITY_APP_DATA_DIR\/settings\.json/],
     ['install', 'claude', /Sets up the VArgus plugin and inline status line at user scope\./],
     ['install', 'codex', /--home CODEX_HOME[\s\S]*Adds the VArgus startup hooks to hooks\.json in CODEX_HOME/],
     ['install', 'omo', /--dir EXTENSIONS_DIRECTORY[\s\S]*--config FILE[\s\S]*Adds the VArgus extension loader/],
-    ['remove', 'antigravity', /Clears the VArgus `statusLine` from ~\/\.gemini\/antigravity-cli\/settings\.json\./],
+    ['remove', 'antigravity', /Clears the VArgus `statusLine` from \$ANTIGRAVITY_APP_DATA_DIR\/settings\.json/],
     ['remove', 'claude', /Uninstalls the user-scope plugin/],
     ['remove', 'codex', /--home CODEX_HOME[\s\S]*Removes the VArgus startup hooks and autostart state from CODEX_HOME/],
     ['remove', 'omo', /--dir EXTENSIONS_DIRECTORY[\s\S]*Removes the VArgus extension loader/],
@@ -128,6 +155,8 @@ test('agent-guide prints resolved checkout paths from any working directory and 
     assert.ok(stdout.includes(abs), `expected ${abs} in agent-guide output`)
     assert.ok((await stat(abs)).isFile(), `expected ${abs} to exist`)
   }
+  assert.match(stdout, /vargus link\|unlink/)
+  assert.match(stdout, /vargus doctor/)
   assert.match(stdout, /Do not run `vargus statusline` or `vargus hook` interactively/)
   assert.match(stdout, /`vargus on\|off\|status\|reload` and `vargus tmux-reset` are Codex CLI only/)
   assert.match(stdout, /all four hosts pick up edits\s+automatically while running/)
@@ -138,21 +167,192 @@ test('agent-guide prints resolved checkout paths from any working directory and 
   await assert.rejects(runCli(['agent-guide', 'extra'], {}, tmpdir()))
 })
 
-test('CLI dispatches install and remove for antigravity against the default home settings path', async () => {
+test('CLI dispatches install and remove for antigravity using default home and ANTIGRAVITY_APP_DATA_DIR', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vargus-cli-agy-'))
   const settings = join(home, '.gemini', 'antigravity-cli', 'settings.json')
+  const customDir = join(home, 'custom-agy-data')
+  const customSettings = join(customDir, 'settings.json')
   try {
-    const installed = await runCli(['install', 'antigravity'], { HOME: home, USERPROFILE: home })
+    const installed = await runCli(['install', 'antigravity'], {
+      HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: '',
+    })
     assert.match(installed.stdout, /VArgus status line installed/)
     assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), {
       statusLine: { type: 'command', command: 'vargus statusline', enabled: true },
     })
 
-    const removed = await runCli(['remove', 'antigravity'], { HOME: home, USERPROFILE: home })
+    const removed = await runCli(['remove', 'antigravity'], {
+      HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: '',
+    })
     assert.match(removed.stdout, /VArgus status line removed/)
     assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), {})
+
+    await runCli(['install', 'antigravity'], {
+      HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: customDir,
+    })
+    assert.deepEqual(JSON.parse(await readFile(customSettings, 'utf8')), {
+      statusLine: { type: 'command', command: 'vargus statusline', enabled: true },
+    })
+    await runCli(['remove', 'antigravity'], {
+      HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: customDir,
+    })
+    assert.deepEqual(JSON.parse(await readFile(customSettings, 'utf8')), {})
+
+    await assert.rejects(
+      runCli(['install', 'antigravity'], { HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: 'relative/dir' }),
+      /Set ANTIGRAVITY_APP_DATA_DIR to an absolute path/,
+    )
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('Windows forwarder parser and generator handle CRLF, %USERPROFILE%, and reject unsafe targets', () => {
+  const content = windowsForwarderContent('C:\\VArgus\\bin\\vargus.cmd')
+  assert.equal(content, '@echo off\r\n"C:\\VArgus\\bin\\vargus.cmd" %*\r\n')
+  assert.equal(parseWindowsForwarder(content), 'C:\\VArgus\\bin\\vargus.cmd')
+  assert.equal(
+    parseWindowsForwarder('@echo off\n"%USERPROFILE%\\.local\\share\\VArgus\\bin\\vargus.cmd" %*\n', { USERPROFILE: 'C:\\Users\\Pat' }),
+    'C:\\Users\\Pat\\.local\\share\\VArgus\\bin\\vargus.cmd',
+  )
+  assert.equal(parseWindowsForwarder('@echo off\r\n"C:\\other\\tool.cmd" %*\r\n'), undefined)
+  assert.equal(parseWindowsForwarder('@echo off\r\n"C:\\VArgus\\bin\\vargus.cmd" %*\r\necho extra\r\n'), undefined)
+  assert.throws(() => windowsForwarderContent('C:\\bad"path\\bin\\vargus.cmd'), /Unsupported character/)
+  assert.throws(() => windowsForwarderContent('C:\\%TMP%\\bin\\vargus.cmd'), /Unsupported character/)
+
+  assert.equal(expandLauncherPath('$HOME/.local/bin/vargus', { HOME: '/home/a$&b' }, 'linux'), '/home/a$&b/.local/bin/vargus')
+  assert.equal(expandLauncherPath('%USERPROFILE%\\bin\\vargus.cmd', { USERPROFILE: 'C:\\Users\\a$&b' }, 'win32'), 'C:\\Users\\a$&b\\bin\\vargus.cmd')
+
+  assert.equal(unquoteLauncherToken('"/tmp/home\\$user/\\"q\\"/\\\\/\\`x/vargus"', 'linux'), '/tmp/home$user/"q"/\\/`x/vargus')
+  assert.equal(unquoteLauncherToken("'C:\\O''Brien\\vargus.cmd'", 'win32', { powershell: true }), "C:\\O'Brien\\vargus.cmd")
+  assert.equal(unquoteLauncherToken('"\\\\server\\share\\bin\\vargus.cmd"', 'win32'), '\\\\server\\share\\bin\\vargus.cmd')
+
+  assert.equal(resolveLauncherToken('"/tmp/home\\$user/.local/bin/vargus"', { HOME: '/tmp/other' }, 'linux'), '/tmp/home$user/.local/bin/vargus')
+  assert.equal(resolveLauncherToken('"$HOME/.local/bin/vargus"', { HOME: '/tmp/home\\$&user' }, 'linux'), '/tmp/home\\$&user/.local/bin/vargus')
+  assert.equal(resolveLauncherToken('"\\$HOME/bin/vargus"', { HOME: '/tmp/home' }, 'linux'), '$HOME/bin/vargus')
+  assert.equal(resolveLauncherToken('"~/.local/bin/vargus"', { HOME: '/tmp/home' }, 'linux'), '~/.local/bin/vargus')
+  assert.equal(resolveLauncherToken("'C:\\O''Brien\\vargus.cmd'", { USERPROFILE: 'C:\\Users\\Pat' }, 'win32', { powershell: true }), "C:\\O'Brien\\vargus.cmd")
+  assert.equal(resolveLauncherToken('"\\\\server\\share\\bin\\vargus.cmd"', {}, 'win32'), '\\\\server\\share\\bin\\vargus.cmd')
+})
+
+test('link and unlink manage POSIX symlinks safely and warn on PATH or shadowing', { skip: process.platform === 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-link-posix-'))
+  try {
+    const checkoutA = await fixtureCheckout(join(dir, 'a'))
+    const checkoutB = await fixtureCheckout(join(dir, 'b'))
+    const binDir = join(dir, 'bin')
+    const earlyDir = join(dir, 'early')
+    await mkdir(earlyDir)
+
+    const envMissingPath = { HOME: dir, PATH: '/usr/bin' }
+    const created = await linkLauncher({ dir: binDir, checkout: checkoutA, env: envMissingPath, platform: 'linux' })
+    assert.equal(created.state, 'created')
+    assert.equal(created.onPath, false)
+    assert.equal(await readlink(join(binDir, 'vargus')), join(checkoutA, 'bin', 'vargus'))
+
+    const envWithPath = { HOME: dir, PATH: `${binDir}:/usr/bin` }
+    const again = await linkLauncher({ dir: binDir, checkout: checkoutA, env: envWithPath, platform: 'linux' })
+    assert.equal(again.state, 'already')
+    assert.equal(again.onPath, true)
+    assert.equal(again.shadowing, undefined)
+
+    // Shadowed by an earlier vargus on PATH
+    await writeFile(join(earlyDir, 'vargus'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const shadowed = await linkLauncher({
+      dir: binDir,
+      checkout: checkoutA,
+      env: { HOME: dir, PATH: `${earlyDir}:${binDir}` },
+      platform: 'linux',
+    })
+    assert.equal(shadowed.shadowing?.path, join(earlyDir, 'vargus'))
+
+    // Repointing over another checkout (and over a broken symlink) works
+    const updated = await linkLauncher({ dir: binDir, checkout: checkoutB, env: envWithPath, platform: 'linux' })
+    assert.equal(updated.state, 'updated')
+    assert.equal(updated.previousTarget, join(checkoutA, 'bin', 'vargus'))
+    assert.equal(await readlink(join(binDir, 'vargus')), join(checkoutB, 'bin', 'vargus'))
+
+    await rm(checkoutB, { recursive: true, force: true })
+    const repaired = await linkLauncher({ dir: binDir, checkout: checkoutA, env: envWithPath, platform: 'linux' })
+    assert.equal(repaired.state, 'updated')
+
+    // Unlink refuses another checkout's link, removes matching link, and is idempotent without creating absent dir
+    await assert.rejects(
+      unlinkLauncher({ dir: binDir, checkout: join(dir, 'other'), env: envWithPath, platform: 'linux' }),
+      /points to another VArgus checkout/,
+    )
+    const removed = await unlinkLauncher({ dir: binDir, checkout: checkoutA, env: envWithPath, platform: 'linux' })
+    assert.equal(removed.state, 'removed')
+    assert.deepEqual(await readdir(binDir), [])
+    const absentDir = join(dir, 'never-created')
+    const absent = await unlinkLauncher({ dir: absentDir, checkout: checkoutA, env: envWithPath, platform: 'linux' })
+    assert.equal(absent.state, 'absent')
+    await assert.rejects(lstat(absentDir), { code: 'ENOENT' })
+
+    // Unrelated file or checkout bin entry is never overwritten or unlinked
+    await assert.rejects(
+      unlinkLauncher({ dir: join(checkoutA, 'bin'), checkout: checkoutA, env: envWithPath, platform: 'linux' }),
+      /checkout launcher/,
+    )
+    await writeFile(join(binDir, 'vargus'), 'custom command')
+    await chmod(join(binDir, 'vargus'), 0o755)
+    await assert.rejects(linkLauncher({ dir: binDir, checkout: checkoutA, env: envWithPath, platform: 'linux' }), /unrelated command/)
+    await assert.rejects(unlinkLauncher({ dir: binDir, checkout: checkoutA, env: envWithPath, platform: 'linux' }), /unrelated command/)
+    assert.equal(await readFile(join(binDir, 'vargus'), 'utf8'), 'custom command')
+
+    // CLI link/unlink subcommands via bin/vargus
+    const cliDir = join(dir, 'cli-bin')
+    const cliOut = await exec(join(checkoutA, 'bin', 'vargus'), ['link', '--dir', cliDir], {
+      env: { ...process.env, HOME: dir, PATH: `${cliDir}:${process.env.PATH}` },
+    })
+    assert.match(cliOut.stdout, /VArgus launcher linked/)
+    const cliUnlink = await exec(join(checkoutA, 'bin', 'vargus'), ['unlink', '--dir', cliDir], {
+      env: { ...process.env, HOME: dir },
+    })
+    assert.match(cliUnlink.stdout, /VArgus launcher removed/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('link and unlink manage Windows forwarding vargus.cmd safely', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-link-win32-'))
+  try {
+    const checkoutA = await fixtureCheckout(join(dir, 'a'))
+    const checkoutB = await fixtureCheckout(join(dir, 'b'))
+    const binDir = join(dir, 'bin')
+    const env = { USERPROFILE: dir, PATH: binDir, PATHEXT: '.CMD;.EXE' }
+
+    const created = await linkLauncher({ dir: binDir, checkout: checkoutA, env, platform: 'win32' })
+    assert.equal(created.state, 'created')
+    assert.equal(created.onPath, true)
+    assert.equal(await readFile(join(binDir, 'vargus.cmd'), 'utf8'), windowsForwarderContent(join(checkoutA, 'bin', 'vargus.cmd')))
+
+    const again = await linkLauncher({ dir: binDir, checkout: checkoutA, env, platform: 'win32' })
+    assert.equal(again.state, 'already')
+
+    if (process.platform === 'win32') {
+      const { stdout } = await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', join(binDir, 'vargus.cmd'), '--help'], { env })
+      assert.match(stdout, /vargus install\|remove/)
+    }
+
+    const updated = await linkLauncher({ dir: binDir, checkout: checkoutB, env, platform: 'win32' })
+    assert.equal(updated.state, 'updated')
+    assert.equal(await readFile(join(binDir, 'vargus.cmd'), 'utf8'), windowsForwarderContent(join(checkoutB, 'bin', 'vargus.cmd')))
+
+    await assert.rejects(
+      unlinkLauncher({ dir: binDir, checkout: checkoutA, env, platform: 'win32' }),
+      /points to another VArgus checkout/,
+    )
+    const removed = await unlinkLauncher({ dir: binDir, checkout: checkoutB, env, platform: 'win32' })
+    assert.equal(removed.state, 'removed')
+    assert.deepEqual(await readdir(binDir), [])
+
+    await writeFile(join(binDir, 'vargus.cmd'), '@echo off\r\necho unrelated\r\n')
+    await assert.rejects(linkLauncher({ dir: binDir, checkout: checkoutA, env, platform: 'win32' }), /unrelated command/)
+    await assert.rejects(unlinkLauncher({ dir: binDir, checkout: checkoutA, env, platform: 'win32' }), /unrelated command/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })
 

@@ -20,7 +20,9 @@ The host guides include verification and removal steps, plus
 [manual Claude setup without Node.js](docs/setup-claude.md#manual-setup-without-nodejs)
 and [manual Codex activation](docs/setup-codex.md#manual-activation).
 
-For agent-assisted setup, name the guide and the target home or project.
+For agent-assisted setup, run `vargus agent-guide` (or `./bin/vargus agent-guide`
+from the checkout), name the guide and target home or project, and check the
+result with `vargus doctor`.
 
 > Read `docs/setup-codex.md` from this VArgus checkout. Set up VArgus for my
 > current Codex home, including the `vargus` PATH launcher and startup hooks.
@@ -68,9 +70,14 @@ the file from its own checkout, wherever you start the host. Edits to
 ### Put vargus on PATH
 
 The host installers and the Codex and Antigravity CLI commands share a single
-launcher. Inspect any existing `vargus` on PATH and reuse it if it points to the
-intended checkout. Preserve unrelated commands. On Linux or macOS, create a symlink
-in a directory on your PATH if you need a launcher.
+launcher. From the checkout, run `./bin/vargus link` on Linux or macOS (or
+`bin\vargus.cmd link` on Windows) to link or update the launcher in
+`~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) without overwriting
+unrelated commands; pass `--dir BIN_DIR` to target another PATH directory.
+
+To inspect or link manually instead, check any existing `vargus` on PATH and
+reuse it if it points to the intended checkout, preserving unrelated commands.
+On Linux or macOS, create a symlink in a directory on your PATH:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -88,18 +95,21 @@ forwarding file named `vargus.cmd` in a user PATH directory such as
 
 Use your checkout's absolute path if it differs.
 Add the directory to your user PATH if needed, reopen your terminal, and check
-`vargus --help`. Use `vargus install --help` or `vargus remove --help` to see the
-supported hosts and options.
+`vargus --help` and `vargus doctor`. Use `vargus install --help`,
+`vargus remove --help`, or `vargus link --help` to see supported options.
 
 ### Remove shared files
 
-After removing the host integration, check these paths separately.
+Run `vargus doctor` before removing shared files to check which hosts still
+reference this checkout, then finish removing those host integrations first.
 
 1. Keep the PATH launcher while Codex controls or hooks, Antigravity's
-   `statusLine`, or any other command uses that launcher. Once it is unused,
-   verify it is the VArgus launcher you installed with
-   `readlink "$HOME/.local/bin/vargus"` on Linux or macOS, or inspect the
-   forwarding `vargus.cmd` on Windows. Remove that file and leave the PATH directory.
+   `statusLine`, or any other command uses that launcher. Once it is unused, run
+   `./bin/vargus unlink` (or `vargus unlink` / `bin\vargus.cmd unlink`, passing
+   `--dir` if you used a custom directory) to remove only a launcher pointing to
+   this checkout while leaving the PATH directory intact. You can also verify
+   the file directly with `readlink "$HOME/.local/bin/vargus"` on Linux or
+   macOS, or inspect the forwarding `vargus.cmd` on Windows.
 2. Keep the checkout while it is used by a launcher, a hook or status-line
    command pointing directly into it, an [OmO loader](docs/setup-omo.md#install), or a
    [Claude directory marketplace](docs/setup-claude.md#or-from-a-clone-updated-with-git-pull).

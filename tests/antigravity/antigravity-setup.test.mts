@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { installAntigravity, removeAntigravity } from '../../src/cli/antigravity-setup.ts'
+import { installAntigravity, removeAntigravity, resolveAntigravitySettingsPath } from '../../src/cli/antigravity-setup.ts'
+import { linkLauncher } from '../../src/cli/launcher.ts'
+import { fixtureCheckout } from '../checkout.mts'
 
 const installed = { type: 'command', command: 'vargus statusline', enabled: true }
 
@@ -156,5 +158,38 @@ test('Antigravity removal updates a symlinked settings file in place', { skip: p
     assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), { workspace: 'test-workspace' })
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('resolveAntigravitySettingsPath follows ANTIGRAVITY_APP_DATA_DIR and install warns when vargus is missing or mismatched on PATH', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-agy-path-'))
+  try {
+    const customDir = join(dir, 'agy-data')
+    assert.equal(resolveAntigravitySettingsPath({ HOME: dir, ANTIGRAVITY_APP_DATA_DIR: '' }, 'linux'), join(dir, '.gemini', 'antigravity-cli', 'settings.json'))
+    assert.equal(resolveAntigravitySettingsPath({ HOME: dir, ANTIGRAVITY_APP_DATA_DIR: customDir }, 'linux'), join(customDir, 'settings.json'))
+    assert.equal(resolveAntigravitySettingsPath({ ANTIGRAVITY_APP_DATA_DIR: 'C:\\Users\\Pat\\.gemini\\antigravity-cli' }, 'win32'), join('C:\\Users\\Pat\\.gemini\\antigravity-cli', 'settings.json'))
+    assert.throws(() => resolveAntigravitySettingsPath({ HOME: dir, ANTIGRAVITY_APP_DATA_DIR: 'relative/agy' }, 'linux'), /absolute path/)
+
+    const checkoutA = await fixtureCheckout(join(dir, 'a'))
+    const checkoutB = await fixtureCheckout(join(dir, 'b'))
+    const binDir = join(dir, 'bin')
+    const settingsPath = join(dir, 'settings.json')
+    const logs: string[] = []
+    t.mock.method(console, 'log', (msg: unknown) => logs.push(String(msg)))
+
+    await installAntigravity(settingsPath, { checkout: checkoutA, env: { HOME: dir, PATH: '/usr/bin' }, platform: 'linux' })
+    assert.ok(logs.some(line => /`vargus` was not found on PATH/.test(line)))
+
+    logs.length = 0
+    await linkLauncher({ dir: binDir, checkout: checkoutB, env: { HOME: dir, PATH: binDir } })
+    await installAntigravity(settingsPath, { checkout: checkoutA, env: { HOME: dir, PATH: binDir } })
+    assert.ok(logs.some(line => /resolves to .* instead of this checkout/.test(line)))
+
+    logs.length = 0
+    await linkLauncher({ dir: binDir, checkout: checkoutA, env: { HOME: dir, PATH: binDir } })
+    await installAntigravity(settingsPath, { checkout: checkoutA, env: { HOME: dir, PATH: binDir } })
+    assert.equal(logs.some(line => line.startsWith('Warning:')), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

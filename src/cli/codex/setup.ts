@@ -1,14 +1,12 @@
-import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { lstat, mkdir, rm, rmdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { withControlLock } from '../lock.ts'
+import { CHECKOUT, checkoutEntry, defaultHome, envValue, findPathLauncher, unquoteLauncherToken } from '../launcher.ts'
+import { isObject, readSettings, withSettingsLock, writeSettings } from '../settings.ts'
 import { startupDirectory } from './startup.ts'
 
-type Callback = { type: string; command?: string; commandWindows?: string; command_windows?: string }
-type Group = { hooks?: Callback[]; matcher?: string }
-type HookFile = { hooks?: Record<string, Group[]> }
+export type CodexCallback = { type: string; command?: string; commandWindows?: string; command_windows?: string }
+export type CodexHookGroup = { hooks?: CodexCallback[]; matcher?: string }
+export type CodexHooksRecord = Record<string, CodexHookGroup[]>
 
 const HELP = `Usage:
   vargus install codex [--home CODEX_HOME]
@@ -23,21 +21,54 @@ const EVENTS = [
 const WORD = String.raw`(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s"';&|<>()]+)`
 const INVOCATION = new RegExp(String.raw`^\s*(?:&\s+)?(${WORD})\s+hook\s+(session-start|prompt)(?:\s+--(?:config|socket|pane|theme)\s+${WORD})*\s*$`)
 
-function isVargus(callback: Callback, hook: string): boolean {
+export type CodexSetupDeps = {
+  env?: NodeJS.ProcessEnv
+  checkout?: string
+  platform?: NodeJS.Platform
+}
+
+export function extractCodexHookLauncher(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): {
+  rawToken: string
+  launcher: string
+  hook: 'session-start' | 'prompt'
+  isBare: boolean
+  powershell: boolean
+} | undefined {
+  const match = INVOCATION.exec(command)
+  const rawToken = match?.[1]
+  if (!rawToken || (match[2] !== 'session-start' && match[2] !== 'prompt')) return undefined
+  const powershell = /^\s*&\s+/.test(command)
+  const launcher = unquoteLauncherToken(rawToken, platform, { powershell })
+  const base = launcher.split(/[\\/]/).at(-1)?.toLowerCase()
+  if (base !== 'vargus' && base !== 'vargus.cmd') return undefined
+  return {
+    rawToken,
+    launcher,
+    hook: match[2],
+    isBare: !launcher.includes('/') && !launcher.includes('\\'),
+    powershell,
+  }
+}
+
+export function isVargusCallback(callback: CodexCallback, hook: string): boolean {
   if (callback.type !== 'command' || typeof callback.command !== 'string') return false
   const commands = [callback.command, callback.commandWindows ?? callback.command_windows]
   return commands.every(command => {
     if (command === undefined) return true
-    const match = INVOCATION.exec(command)
-    const launcher = match?.[1]?.replace(/^['"]|['"]$/g, '').split(/[\\/]/).at(-1)?.toLowerCase()
-    return match?.[2] === hook && (launcher === 'vargus' || launcher === 'vargus.cmd')
+    const parsed = extractCodexHookLauncher(command)
+    return parsed?.hook === hook
   })
 }
 
-function hookCommand(hook: string): string {
-  const windows = process.platform === 'win32'
-  const entry = fileURLToPath(new URL(windows ? '../../../bin/vargus.cmd' : '../../../bin/vargus', import.meta.url))
-  const launcher = windows ? `& '${entry.replaceAll("'", "''")}'` : `"${entry.replace(/["\\$`]/g, '\\$&')}"`
+async function hookCommand(hook: string, deps: CodexSetupDeps): Promise<string> {
+  const platform = deps.platform ?? process.platform
+  const checkout = deps.checkout ?? CHECKOUT
+  const found = await findPathLauncher({ checkout, env: deps.env, platform })
+  const entry = found.status === 'match' ? found.path : checkoutEntry(checkout, platform)
+  const launcher = platform === 'win32' ? `& '${entry.replaceAll("'", "''")}'` : `"${entry.replace(/["\\$`]/g, '\\$&')}"`
   return `${launcher} hook ${hook}`
 }
 
@@ -45,32 +76,25 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT'
 }
 
-async function readHooks(file: string): Promise<string | undefined> {
-  try { return await readFile(file, 'utf8') } catch (error) { if (!isMissing(error)) throw error }
-}
-
-async function changeHooks(file: string, install: boolean): Promise<void> {
-  const previous = await readHooks(file)
-  if (previous === undefined && !install) return
-  const document: HookFile = previous === undefined ? {} : JSON.parse(previous)
-  if (!document || typeof document !== 'object' || Array.isArray(document)) {
-    throw new Error(`Expected a hooks object in ${file}.`)
-  }
-  const hooks = document.hooks === undefined ? {} : document.hooks
-  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) throw new Error(`Expected a hooks object in ${file}.`)
+async function changeHooks(file: string, install: boolean, deps: CodexSetupDeps): Promise<boolean> {
+  const { previous, settings } = await readSettings(file)
+  if (previous === undefined && !install) return false
+  const hooks = settings.hooks === undefined ? {} : settings.hooks
+  if (!isObject(hooks)) throw new Error(`Expected a hooks object in ${file}.`)
+  const typedHooks = hooks as CodexHooksRecord
   let changed = false
   for (const { name, hook, matcher } of EVENTS) {
-    const groups = hooks[name] ?? []
+    const groups = typedHooks[name] ?? []
     if (install) {
-      if (groups.some(group => group.hooks?.some(callback => isVargus(callback, hook)))) continue
-      const callback = { type: 'command', command: hookCommand(hook), async: true, timeout: 30 }
-      hooks[name] = [...groups, { matcher, hooks: [callback] }]
+      if (groups.some(group => group.hooks?.some(callback => isVargusCallback(callback, hook)))) continue
+      const callback = { type: 'command', command: await hookCommand(hook, deps), async: true, timeout: 30 }
+      typedHooks[name] = [...groups, { matcher, hooks: [callback] }]
       changed = true
     } else {
       const remaining = groups.flatMap((group, index) => {
         const callbacks = group.hooks
         if (!callbacks) return [group]
-        const kept = callbacks.filter(callback => !isVargus(callback, hook))
+        const kept = callbacks.filter(callback => !isVargusCallback(callback, hook))
         if (kept.length === callbacks.length) return [group]
         if (kept.some((callback, position) => callback !== callbacks[position])) {
           throw new Error(`Removing VArgus from ${name} in ${file} would move other callbacks. Remove its callback manually and review that group in Codex's /hooks.`)
@@ -79,69 +103,84 @@ async function changeHooks(file: string, install: boolean): Promise<void> {
         // Following groups keep their indices in Codex's hook trust keys.
         return kept.length || index < groups.length - 1 ? [{ ...group, hooks: kept }] : []
       })
-      if (remaining.length) hooks[name] = remaining
-      else if (groups.length) delete hooks[name]
+      if (remaining.length) typedHooks[name] = remaining
+      else if (groups.length) delete typedHooks[name]
     }
   }
-  if (!changed) return
-  const temporary = file + '.' + randomUUID() + '.tmp'
-  const mode = previous === undefined ? 0o600 : (await stat(file)).mode & 0o777
-  try {
-    await writeFile(temporary, JSON.stringify({ ...document, hooks }, null, 2) + '\n', { flag: 'wx', mode })
-    if (await readHooks(file) !== previous) throw new Error(`${file} changed during setup. Run the command again.`)
-    await rename(temporary, file)
-  } finally {
-    await rm(temporary, { force: true })
-  }
+  if (!changed) return false
+  await writeSettings(file, previous, { ...settings, hooks: typedHooks })
+  return true
 }
 
-async function removeStartupDirectory(home: string): Promise<void> {
+async function ensureStartupDirectory(home: string): Promise<boolean> {
+  const autostartDir = startupDirectory(home)
+  const existing = await lstat(autostartDir).catch(error => {
+    if (!isMissing(error)) throw error
+  })
+  if (existing) return false
+  await mkdir(autostartDir, { recursive: true, mode: 0o700 })
+  return true
+}
+
+async function removeStartupDirectory(home: string): Promise<boolean> {
   const vargusDir = join(home, 'vargus')
   const autostartDir = startupDirectory(home)
   const vargusInfo = await lstat(vargusDir).catch(error => {
     if (!isMissing(error)) throw error
   })
-  if (!vargusInfo || vargusInfo.isSymbolicLink() || !vargusInfo.isDirectory()) return
+  if (!vargusInfo || vargusInfo.isSymbolicLink() || !vargusInfo.isDirectory()) return false
   const autostartInfo = await lstat(autostartDir).catch(error => {
     if (!isMissing(error)) throw error
   })
+  let removed = false
   if (autostartInfo && !autostartInfo.isSymbolicLink() && autostartInfo.isDirectory()) {
     await rm(autostartDir, { recursive: true, force: true })
+    removed = true
   }
   try { await rmdir(vargusDir) } catch (error) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
   }
+  return removed
 }
 
-export async function codexSetup(argv: string[]): Promise<number> {
+export async function codexSetup(argv: string[], deps: CodexSetupDeps = {}): Promise<number> {
   const [action, flag, directory] = argv
   if ((action !== 'install' && action !== 'remove')
     || (argv.length !== 1 && !(argv.length === 3 && flag === '--home' && directory))) {
     throw new Error(HELP)
   }
-  const home = resolve(directory ?? (process.env.CODEX_HOME || join(homedir(), '.codex')))
+  const env = deps.env ?? process.env
+  const platform = deps.platform ?? process.platform
+  const home = resolve(directory ?? (envValue(env, 'CODEX_HOME', platform) || join(defaultHome(env, platform), '.codex')))
   const install = action === 'install'
   if (install) await mkdir(home, { recursive: true, mode: 0o700 })
   const path = join(home, 'hooks.json')
   const info = await lstat(path).catch(error => {
     if (!isMissing(error)) throw error
   })
+  let changed = false
   if (install || info) {
-    const file = info?.isSymbolicLink() ? await realpath(path) : path
-    await withControlLock(file + '.vargus.lock', async () => {
+    changed = await withSettingsLock(path, async file => {
       if (install) {
-        await mkdir(startupDirectory(home), { recursive: true, mode: 0o700 })
-        await changeHooks(file, true)
-      } else {
-        await changeHooks(file, false)
-        await removeStartupDirectory(home)
+        const hooksChanged = await changeHooks(file, true, deps)
+        const dirCreated = await ensureStartupDirectory(home)
+        return dirCreated || hooksChanged
       }
+      const hooksChanged = await changeHooks(file, false, deps)
+      const dirRemoved = await removeStartupDirectory(home)
+      return hooksChanged || dirRemoved
     }, 'Another VArgus setup is editing these Codex hooks. Run the command again.')
   } else {
-    await removeStartupDirectory(home)
+    changed = await removeStartupDirectory(home)
   }
-  console.log(install
-    ? `VArgus startup hooks are set up in ${path}. Select Thread ID in Codex and review the callbacks in /hooks.`
-    : `VArgus startup hooks removed from ${path}. Run !vargus off in affected sessions and close them to reload hooks.`)
+  if (install) {
+    console.log(changed
+      ? `VArgus startup hooks are set up in ${path}. Select Thread ID in Codex and review the callbacks in /hooks.`
+      : `VArgus startup hooks are already configured in ${path}.`)
+  } else {
+    console.log(changed
+      ? `VArgus startup hooks removed from ${path}. Run !vargus off in affected sessions and close them to reload hooks.`
+      : `VArgus startup hooks are not configured in ${path}.`)
+  }
   return 0
 }

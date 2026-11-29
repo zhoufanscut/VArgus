@@ -11,7 +11,7 @@ const HOST_HELP = {
     antigravity: `Usage:
   vargus install antigravity
 
-Sets \`statusLine.command\` in ~/.gemini/antigravity-cli/settings.json.
+Sets \`statusLine.command\` in $ANTIGRAVITY_APP_DATA_DIR/settings.json (default: ~/.gemini/antigravity-cli/settings.json).
 See docs/setup-antigravity.md for manual setup and override flags.`,
     claude: `Usage:
   vargus install claude
@@ -35,7 +35,7 @@ See docs/setup-omo.md for details.`,
     antigravity: `Usage:
   vargus remove antigravity
 
-Clears the VArgus \`statusLine\` from ~/.gemini/antigravity-cli/settings.json.
+Clears the VArgus \`statusLine\` from $ANTIGRAVITY_APP_DATA_DIR/settings.json (default: ~/.gemini/antigravity-cli/settings.json).
 See docs/setup-antigravity.md for details.`,
     claude: `Usage:
   vargus remove claude
@@ -59,9 +59,11 @@ See docs/setup-omo.md for details.`,
 
 const HELP = `Usage:
   vargus install|remove antigravity|claude|codex|omo [OPTIONS]
+  vargus link|unlink [--dir BIN_DIR]
+  vargus doctor [--json]
   vargus themes [NAME]
 
-Run \`vargus install --help\`, \`vargus remove --help\`, or \`vargus themes --help\` for options.
+Run \`vargus install --help\`, \`vargus remove --help\`, \`vargus link --help\`, \`vargus doctor --help\`, or \`vargus themes --help\` for options.
 
 Configuration:
   Copy vargus.sample.jsonc to vargus.jsonc in the VArgus checkout to customize
@@ -82,6 +84,9 @@ export async function main(argv: string[]): Promise<number> {
   if (command === 'statusline') return (await import('./cli/antigravity.ts')).statusline(argv.slice(1))
   if (command === 'themes') return (await import('./cli/themes.ts')).themes(argv.slice(1))
   if (command === 'agent-guide') return (await import('./cli/agent-guide.ts')).agentGuide(argv.slice(1))
+  if (command === 'link') return (await import('./cli/launcher.ts')).linkCommand(argv.slice(1))
+  if (command === 'unlink') return (await import('./cli/launcher.ts')).unlinkCommand(argv.slice(1))
+  if (command === 'doctor') return (await import('./cli/doctor.ts')).doctor(argv.slice(1))
   if (command === 'install' || command === 'remove') {
     const usage = `Usage:\n${command === 'install' ? INSTALL_COMMANDS : REMOVE_COMMANDS}`
     if (host === '--help' && argv.length === 2) {

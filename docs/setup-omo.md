@@ -6,13 +6,15 @@ Node.js 24.12 or later. Linux TUI checks used OmO 5.1.61 on 2026-11-14. See the
 
 ## Install
 
-From the [shared checkout](../README.md#shared-checkout-and-launcher), install the loader.
+With the [PATH launcher](../README.md#put-vargus-on-path) set up (or using
+`./bin/vargus` from the [shared checkout](../README.md#shared-checkout-and-launcher)),
+install the loader.
 
 ```sh
-./bin/vargus install omo
+vargus install omo
 ```
 
-On Windows use `bin\vargus.cmd install omo`. The command asks
+On Windows without a PATH launcher, use `bin\vargus.cmd install omo`. The command asks
 `omo config agent-dir --json` for the active agent directory and creates only
 `extensions/vargus.ts` there. Use `--dir EXTENSIONS_DIRECTORY` to choose an explicit
 extension directory. Record the loader path printed by the installer. If you
@@ -59,14 +61,14 @@ For a loader in the active agent directory, run the following command from the
 checkout, substituting your file's path if it differs.
 
 ```sh
-./bin/vargus install omo --config "$HOME/.config/vargus.json"
+vargus install omo --config "$HOME/.config/vargus.json"
 ```
 
 For a custom loader or a loader outside the active agent directory, pass the
 exact directory containing the recorded loader.
 
 ```sh
-./bin/vargus install omo --dir "/absolute/path/to/extensions" --config "$HOME/.config/vargus.json"
+vargus install omo --dir "/absolute/path/to/extensions" --config "$HOME/.config/vargus.json"
 ```
 
 The loader saves the absolute path and VArgus reads the file when OmO loads the
@@ -92,26 +94,27 @@ New sessions default on.
 
 After updating this checkout, run `/reload` in OmO. If the checkout moved or your
 loader still points to the former top-level extension entry, rerun
-`./bin/vargus install omo` from the intended checkout first. Pass the original
+`vargus install omo` from the intended checkout first. Pass the original
 `--dir` for a custom loader.
 
 ## Remove
 
 Check the recorded loader path before running removal. If it is in the active
-agent directory, run this from the checkout.
+agent directory, run:
 
 ```sh
-./bin/vargus remove omo
+vargus remove omo
 ```
 
 For a custom loader or a different agent directory, pass the exact directory
 containing the installed loader.
 
 ```sh
-./bin/vargus remove omo --dir "/absolute/path/to/extensions"
+vargus remove omo --dir "/absolute/path/to/extensions"
 ```
 
-On Windows, use `bin\vargus.cmd` for either command. Check the printed path
+From the checkout without a PATH launcher, use `./bin/vargus` (or `bin\vargus.cmd`
+on Windows). Check the printed path
 against the install path and confirm the corresponding `vargus.ts` is gone.
 Then `/reload` or quit each affected OmO session before
 [removing shared files](../README.md#remove-shared-files).

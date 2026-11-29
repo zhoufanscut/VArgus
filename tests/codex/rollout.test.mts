@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, appendFile, rm, mkdir, symlink, readFile, utimes, cp, realpath } from 'node:fs/promises'
+import { mkdtemp, writeFile, appendFile, rm, mkdir, readFile, utimes, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -218,18 +218,6 @@ test('skill loads use marked injections or successful catalogued reads, once per
   read('.agents/skills/alpha/SKILL.md', 'later', {}, 'thread-a', 'two')
   message('user', 'skills.selected_skill_instructions', injection, 'two')
   assert.equal(r.collector.snapshot()!.session.counts.skills, 3)
-})
-
-test('the Bash entry resolves an external symlink and runs from a different cwd', { skip: process.platform === 'win32' }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus entry '))
-  try {
-    const install = join(dir, 'install')
-    for (const name of ['src', 'bin', 'package.json']) await cp(resolve(name), join(install, name), { recursive: true })
-    const link = join(dir, 'vargus')
-    await symlink(join(install, 'bin/vargus'), link)
-    const { stdout } = await promisify(execFile)(link, ['--help'], { cwd: dir })
-    assert.match(stdout, /vargus on\|off\|status/)
-  } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 test('mixed-thread history omits agent and skill counts across later polling retries', async () => {

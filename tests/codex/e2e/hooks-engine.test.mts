@@ -5,9 +5,9 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, lstat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -417,6 +417,156 @@ c=sqlite3.connect(files[0]);r=c.execute('UPDATE threads SET rollout_path=? WHERE
   } finally {
     await tmux('kill-server').catch(() => {})
     await exec('codex', ['app-server', 'daemon', 'stop'], { env, timeout: 10000 }).catch(() => {})
+    provider.closeAllConnections(); await new Promise<void>(done => provider.close(() => done()))
+    await removeNativeFixture(dir)
+  }
+})
+
+test('CLI link, install codex, doctor, live TUI activation, remove codex, and unlink complete end-to-end', { timeout: 90000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-install-e2e-'))
+  const checkout = await fixtureCheckout(dir)
+  const tmpBin = join(dir, 'bin'), home = join(dir, 'home'), cfg = join(dir, 'codex')
+  const project = join(dir, 'project'), temporary = join(dir, 'tmp')
+  for (const folder of [tmpBin, home, cfg, project, temporary]) await mkdir(folder)
+  const env = nativeFixtureEnv(dir, {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: `${tmpBin}${delimiter}${process.env.PATH ?? ''}`,
+    ANTIGRAVITY_APP_DATA_DIR: '',
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    CODEX_HOME: cfg,
+    TMPDIR: temporary,
+    TMUX_TMPDIR: dir,
+    TMUX: '',
+    TMUX_PANE: '',
+    CODEX_THREAD_ID: '',
+    VARGUS_LOCAL_TEST_KEY: 'local-test-only',
+    NO_PROXY: '127.0.0.1,localhost',
+    no_proxy: '127.0.0.1,localhost',
+  })
+  let posts = 0
+  const provider = createServer(async (req, res) => {
+    if (req.method !== 'POST') { res.end('{}'); return }
+    let text = ''; for await (const part of req) text += String(part)
+    const request = JSON.parse(text)
+    const title = request.text?.format !== undefined
+    const id = `e2e_${++posts}`
+    const events = [
+      { type: 'response.created', response: { id } },
+      { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', id: `msg_${id}`,
+        content: [{ type: 'output_text', text: title ? JSON.stringify({ title: 'Install e2e test' }) : 'INSTALL E2E RESPONSE' }] } },
+      { type: 'response.completed', response: { id, usage: { input_tokens: 42424, input_tokens_details: { cached_tokens: 40000 },
+        output_tokens: 777, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 43201 } } },
+    ]
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' })
+    res.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+  })
+  provider.listen(0, '127.0.0.1'); await once(provider, 'listening')
+  const port = (provider.address() as { port: number }).port
+  await writeFile(join(cfg, 'config.toml'), `model = "gpt-6.1-sol"
+model_provider = "local_mock"
+model_reasoning_effort = "low"
+model_context_window = 200000
+check_for_update_on_startup = false
+[features]
+plugins = false
+[tui]
+status_line = ["model-with-reasoning", "current-dir", "thread-id"]
+screen_reader_detection_done = true
+[tui.model_availability_nux]
+"gpt-6.1-sol" = 99
+[model_providers.local_mock]
+name = "Local test"
+base_url = "http://127.0.0.1:${port}/v1"
+env_key = "VARGUS_LOCAL_TEST_KEY"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = false
+[projects.${JSON.stringify(project)}]
+trust_level = "trusted"
+`)
+  const tmuxDirectory = join(dir, `tmux-${process.getuid?.() ?? 'user'}`)
+  await mkdir(tmuxDirectory, { mode: 0o700 })
+  const socket = join(tmuxDirectory, 'default')
+  const tmux = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args], { env })).stdout.replace(/\n$/, '')
+  let pane = ''
+  const screen = () => tmux('capture-pane', '-p', '-t', pane)
+  const row = async () => {
+    try { return (await tmux('show-options', '-p', '-v', '-t', pane, '@vargus_line')).replace(/#\[[^\]]*\]/g, '') } catch { return '' }
+  }
+  const wait = async (read: () => Promise<string>, match: RegExp) => {
+    let got = ''; const until = Date.now() + 15000
+    do { got = await read(); if (match.test(got)) return got; await delay(100) } while (Date.now() < until)
+    assert.match(got, match, await screen()); return got
+  }
+  const submit = async (text: string) => {
+    const buffer = `vargus-e2e-${process.pid}-${Date.now()}`
+    await tmux('set-buffer', '-b', buffer, text)
+    await tmux('paste-buffer', '-p', '-d', '-b', buffer, '-t', pane)
+    if (text !== '/exit') {
+      const literal = text.replace(/\s+/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      await wait(async () => (await screen()).replace(/\s+/g, ''), new RegExp(literal))
+    }
+    await delay(200)
+    await tmux('send-keys', '-t', pane, 'Enter')
+  }
+  try {
+    const profileLine = `export PATH=${quote(env.PATH!)}\n`
+    await writeFile(join(home, '.profile'), profileLine)
+    await writeFile(join(home, '.bashrc'), profileLine)
+    await exec(join(checkout, 'bin', 'vargus'), ['link', '--dir', tmpBin], { env })
+    const linked = join(tmpBin, 'vargus')
+    await exec(linked, ['install', 'codex', '--home', cfg], { env })
+    const hooksJson = JSON.parse(await readFile(join(cfg, 'hooks.json'), 'utf8'))
+    assert.equal(hooksJson.hooks.SessionStart[0].hooks[0].command, `"${linked}" hook session-start`)
+
+    const doctorBefore = JSON.parse((await exec(linked, ['doctor', '--json'], { env })).stdout)
+    assert.equal(doctorBefore.ok, true)
+    assert.equal(doctorBefore.launcher.status, 'ok')
+    assert.equal(doctorBefore.hosts.codex.status, 'ok')
+
+    await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'test', '-x', '157', '-y', '40', 'sleep 120')
+    pane = await tmux('display-message', '-p', '#{pane_id}')
+    await tmux('set-window-option', 'remain-on-exit', 'on')
+    const launch = ['env', `HOME=${home}`, `PATH=${env.PATH}`, `CODEX_HOME=${cfg}`, `TMPDIR=${temporary}`,
+      `TMUX_TMPDIR=${dir}`, 'VARGUS_LOCAL_TEST_KEY=local-test-only',
+      'NO_PROXY=127.0.0.1,localhost', 'no_proxy=127.0.0.1,localhost',
+      'codex', '--no-daemon', '--no-alt-screen', '-C', project].map(quote).join(' ')
+    await tmux('respawn-pane', '-k', '-t', pane, launch)
+    await wait(screen, /Trust all and continue/)
+    await tmux('send-keys', '-t', pane, 'Down', 'Enter')
+    await wait(screen, /Ask Codex/)
+    await delay(700)
+    const footer = async () => {
+      const text = await screen()
+      return text.slice(text.lastIndexOf('Ask Codex to do anything') + 'Ask Codex to do anything'.length)
+    }
+    await wait(footer, /sol.*project.*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)
+
+    await submit('Trigger installed startup hooks.')
+    await wait(screen, /INSTALL E2E RESPONSE/)
+    await wait(row, /sol:low/)
+    await wait(footer, /for shortcuts/)
+
+    await submit('!vargus off')
+    await wait(row, /^$/)
+    await wait(footer, /sol.*project.*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)
+
+    await submit('/exit')
+    await wait(() => tmux('display-message', '-p', '-t', pane, '#{pane_dead}'), /^1$/)
+
+    await exec(linked, ['remove', 'codex', '--home', cfg], { env })
+    assert.deepEqual(JSON.parse(await readFile(join(cfg, 'hooks.json'), 'utf8')), { hooks: {} })
+    await assert.rejects(lstat(join(cfg, 'vargus', 'autostart')), { code: 'ENOENT' })
+
+    const doctorAfter = JSON.parse((await exec(linked, ['doctor', '--json'], { env })).stdout)
+    assert.equal(doctorAfter.ok, true)
+    assert.equal(doctorAfter.hosts.codex.status, 'not-installed')
+
+    await exec(join(checkout, 'bin', 'vargus'), ['unlink', '--dir', tmpBin], { env })
+    await assert.rejects(lstat(linked), { code: 'ENOENT' })
+  } finally {
+    await tmux('kill-server').catch(() => {})
     provider.closeAllConnections(); await new Promise<void>(done => provider.close(() => done()))
     await removeNativeFixture(dir)
   }
