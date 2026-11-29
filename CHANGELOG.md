@@ -6,6 +6,70 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-29
+
+VArgus 1.0.0 stabilizes the user-facing CLI, `vargus.jsonc` configuration,
+colour themes, and cross-host visual grammar across Claude Code, OmO Native,
+Antigravity CLI, and Codex CLI. Host adapters continue tracking upstream host
+builds, including Claude's early-access mod API and version-sensitive Codex
+TUI/rollout formats.
+
+### Added
+
+- Live `vargus.jsonc` hot-reload across all four hosts: 1-second raw-content
+  polling in Claude Code, Codex CLI, and OmO Native, and per-invocation reads in
+  Antigravity CLI, while preserving explicit override layers (`--config` and
+  `--theme`, OmO `/vargus config`, and Claude locked settings and `/config`
+  picker edits).
+- Partial or full `customTheme` overrides in `vargus.jsonc` (with optional
+  `"polarity": "dark" | "light"` and per-token `#rrggbb` fallback to base
+  `"theme"`), previewable via `vargus themes` and `vargus themes custom`, plus
+  width-fitted `[CONFIG ERR] vargus.jsonc: <reason>` status-line error tips with
+  automatic recovery on fix or deletion.
+- `vargus link|unlink [--dir BIN_DIR]` PATH launcher management (atomic POSIX
+  symlinks and Windows `@echo off` forwarding `vargus.cmd`, refusing unrelated
+  commands and other checkouts on `unlink`).
+- Read-only `vargus doctor [--json]` reporting VArgus version, Node
+  (`>=24.12.0`), `vargus.jsonc` syntax errors and semantic warnings (unknown or
+  retired options, unknown themes, invalid types or thresholds, and malformed
+  `customTheme` entries), PATH launcher state, and setup health across all four
+  hosts.
+- Symmetric `vargus remove antigravity` and `vargus remove claude`, plus
+  `<CODEX_HOME>/vargus/autostart` cleanup on `vargus remove codex`.
+- `vargus agent-guide` for LLM-assisted setup, `vargus --version` / `-V`, `-h`
+  help alias across subcommands, and per-host `vargus install|remove <host> --help`.
+- Scoped per-host and tier npm test scripts (`test:shared`, `test:outputs`,
+  `test:tmux`, `test:antigravity`, `test:omo`, `test:codex`, `test:codex:e2e`,
+  `test:claude:node`) and cross-platform GitHub Actions CI
+  (`.github/workflows/ci.yml`) running `npm run test:local` on Linux, macOS,
+  and Windows.
+
+### Changed
+
+- Streamlined top-level `vargus --help` and added host-scoped guidance when
+  Codex-only `on|off|status|reload` run outside Codex.
+- Updated host installers: Antigravity follows absolute
+  `ANTIGRAVITY_APP_DATA_DIR`, preserves `padding` and `stack_with_default`, and
+  warns when bare `vargus` is missing or mismatched on `PATH`; Codex writes the
+  resolved `PATH` launcher path when pointing to this checkout; OmO uses locked
+  atomic writes with Windows `ComSpec` `.cmd` handling.
+- Reorganized tests by tier and host (`tests/outputs/tmux/`, `tests/codex/e2e/`,
+  split Antigravity and OmO suites, Node-based `tests/claude/manifest.test.mts`)
+  and converted `tests/run-node.mts` and `tests/run-claude.mts` to strict
+  TypeScript, leaving zero JavaScript files in the repository.
+- Refreshed host setup guides, `DESIGN.md` live-evidence summary table, and
+  package/plugin metadata.
+
+### Fixed
+
+- Guarded `vargus tmux-reset --help` / `-h` (and extra arguments) so help no
+  longer invokes `reset()`, and added `--help` / `-h` usage output for
+  `vargus statusline` and `vargus hook`.
+- Included Codex `workerVersion` 7 in the legacy `!vargus off` live-request
+  allowlist.
+- Added the Node executable directory to the Windows launcher forwarder test
+  subprocess so `cmd.exe` resolves `node`.
+
 ## [0.9.0] - 2026-11-28
 
 ### Added
@@ -588,7 +652,8 @@ or subagents work. Needs Claude Code 2.1.299 or later.
   limit's dollars, 256/16-colour conversion, bar gauges, custom themes, label overrides and the
   zh-CN labels.
 
-[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/zhoufanscut/VArgus/compare/v0.9.0...v1.0.0
 [0.9.0]: https://github.com/zhoufanscut/VArgus/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/zhoufanscut/VArgus/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/zhoufanscut/VArgus/compare/v0.7.0...v0.8.0
