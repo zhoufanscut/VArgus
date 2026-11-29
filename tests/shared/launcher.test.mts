@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { main } from '../../src/cli.ts'
 import {
@@ -332,7 +332,8 @@ test('link and unlink manage Windows forwarding vargus.cmd safely', async () => 
     assert.equal(again.state, 'already')
 
     if (process.platform === 'win32') {
-      const { stdout } = await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', join(binDir, 'vargus.cmd'), '--help'], { env })
+      const execEnv = { ...env, PATH: [env.PATH, dirname(process.execPath)].join(delimiter) }
+      const { stdout } = await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', join(binDir, 'vargus.cmd'), '--help'], { env: execEnv })
       assert.match(stdout, /vargus install\|remove/)
     }
 
