@@ -473,3 +473,101 @@ test('Antigravity renders customTheme overlays, keeps stale fallback styled, and
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+
+test('Antigravity parses fractional, non-finite, and string terminal_width identically across normal, configError, and stale paths', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-agy-width-'))
+  try {
+    const cacheDir = join(dir, 'cache')
+    const home = join(dir, 'home')
+    const cwd = join(home, 'demo')
+    const expectedFolder = join('~', 'demo')
+    const transcript = join(home, '.gemini', 'antigravity-cli', 'brain', 'width', '.system_generated', 'logs', 'transcript.jsonl')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(dirname(transcript), { recursive: true })
+    await writeFile(transcript, '{}\n')
+
+    const givenOptions = {
+      folder: true,
+      model: true,
+      rateLimits: false,
+      context: true,
+      tokens: false,
+      session: true,
+      callCounts: false,
+      repo: false,
+      branch: false,
+      status: false,
+    }
+    const runtime = { cacheDir, home, noColor: true, isWsl: false, givenOptions }
+    const basePayload: AntigravityPayload = {
+      conversation_id: 'width',
+      cwd,
+      transcript_path: transcript,
+      model: { display_name: 'Gemini 4 Carbon (High)', effort: 'high' },
+      context_window: { context_window_size: 1000, used_percentage: 20 },
+    }
+
+    const fullNormal = `  ${expectedFolder} | carbon:high | ctx:20%`
+    const fullError = '  [CONFIG ERR] vargus.jsonc: bad json'
+    const fullStale = `${fullNormal} | ⌛stale`
+    const errRuntime = { ...runtime, configError: new SyntaxError('bad json') }
+
+    // Seed row + transcript caches and check normal render width parsing.
+    assert.equal(await renderAntigravityStatusLine(basePayload, runtime), fullNormal)
+    assert.equal(await renderAntigravityStatusLine({ ...basePayload, terminal_width: 25.7 }, runtime), '  carbon:high | ctx:20%')
+    assert.equal(await renderAntigravityStatusLine({ ...basePayload, terminal_width: 22.7 }, runtime), '  carbon:high')
+    for (const ignored of ['10', 0.5, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(
+        await renderAntigravityStatusLine({ ...basePayload, terminal_width: ignored as unknown as number }, runtime),
+        fullNormal,
+        `normal path should ignore terminal_width=${String(ignored)}`,
+      )
+    }
+
+    // configError path: floats floor before subtracting padding; strings, sub-1, and non-finite widths are unconstrained.
+    assert.equal(
+      await renderAntigravityStatusLine({ ...basePayload, terminal_width: 5.5 }, errRuntime),
+      await renderAntigravityStatusLine({ ...basePayload, terminal_width: 5 }, errRuntime),
+    )
+    assert.equal(await renderAntigravityStatusLine({ ...basePayload, terminal_width: 5.5 }, errRuntime), '  [CO')
+    assert.equal(await renderAntigravityStatusLine({ ...basePayload, terminal_width: 24.7 }, errRuntime), '  [CONFIG ERR] vargus...')
+    assert.equal(await renderAntigravityStatusLine({ ...basePayload, terminal_width: 2.7 }, errRuntime), '')
+    for (const ignored of ['24', 0.5, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(
+        await renderAntigravityStatusLine({ ...basePayload, terminal_width: ignored as unknown as number }, errRuntime),
+        fullError,
+        `configError path should ignore terminal_width=${String(ignored)}`,
+      )
+    }
+
+    // Stale fallback path: force collection failure after caching fullNormal.
+    const transcriptCache = cachePath(cacheDir, 'transcript', transcript)
+    const savedTranscript = await readFile(transcriptCache, 'utf8')
+    await writeFile(transcriptCache, JSON.stringify({ ...JSON.parse(savedTranscript), seenSkillsInTurn: 42 }))
+    await appendFile(transcript, '{}\n')
+
+    assert.equal(
+      await renderAntigravityStatusLine({ ...basePayload, terminal_width: 33.7 }, runtime),
+      '  carbon:high | ctx:20% | ⌛stale',
+    )
+    assert.equal(
+      await renderAntigravityStatusLine({ ...basePayload, terminal_width: 32.7 }, runtime),
+      '  carbon:high | ⌛stale',
+    )
+    assert.equal(
+      await renderAntigravityStatusLine({ ...basePayload, terminal_width: 2.7 }, runtime),
+      '  ⌛stale',
+    )
+    for (const ignored of ['10', 0.5, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(
+        await renderAntigravityStatusLine({ ...basePayload, terminal_width: ignored as unknown as number }, runtime),
+        fullStale,
+        `stale path should ignore terminal_width=${String(ignored)}`,
+      )
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+

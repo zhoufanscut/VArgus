@@ -159,15 +159,19 @@ export function collectAntigravityLimits(
   return limits
 }
 
+export function parseTerminalWidth(width: unknown): number | undefined {
+  if (typeof width !== 'number' || !Number.isFinite(width)) return undefined
+  const columns = Math.floor(width)
+  return columns > 0 ? columns : undefined
+}
+
 export function collectAntigravityPayload(payload: AntigravityPayload, env: AntigravityEnv = {}): Values {
   const now = env.now ?? Date.now()
   const cwd = (typeof payload.workspace?.current_dir === 'string' && payload.workspace.current_dir)
     || (typeof payload.cwd === 'string' && payload.cwd)
     || env.fallbackCwd
     || ''
-  const columns = typeof payload.terminal_width === 'number' && Number.isFinite(payload.terminal_width) && payload.terminal_width > 0
-    ? Math.floor(payload.terminal_width)
-    : undefined
+  const columns = parseTerminalWidth(payload.terminal_width)
 
   const session = initialSession()
   const { model, effort } = extractModelAndEffort(payload.model)

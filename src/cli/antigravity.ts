@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import { staleLine, staleParts } from '../render/freshness.ts'
 import { cachePath, defaultCacheDir, readCache, writeCache } from '../hosts/antigravity/cache.ts'
-import { collectAntigravityPayload, type AntigravityPayload } from '../hosts/antigravity/collect.ts'
+import { collectAntigravityPayload, parseTerminalWidth, type AntigravityPayload } from '../hosts/antigravity/collect.ts'
 import { antigravityDisplay } from '../hosts/antigravity/display.ts'
 import { updateAntigravityRate } from '../hosts/antigravity/rate.ts'
 import { collectAntigravitySubagentCounts } from '../hosts/antigravity/subagents.ts'
@@ -41,6 +41,14 @@ function isCachedRowV2(value: unknown): value is CachedRowV2 {
     && (value as { parts: unknown[] }).parts.every(part => typeof part === 'string')
 }
 
+function subtractPadding(columns: number | undefined): number | undefined {
+  return columns !== undefined ? Math.max(0, columns - STATUSLINE_PADDING.length) : undefined
+}
+
+function availableColumns(width: unknown): number | undefined {
+  return subtractPadding(parseTerminalWidth(width))
+}
+
 function sameParts(a: readonly RenderedPart[], b: readonly RenderedPart[]): boolean {
   return a.length === b.length && a.every((part, i) => part.key === b[i]!.key && part.text === b[i]!.text)
 }
@@ -66,8 +74,7 @@ export async function renderAntigravityStatusLine(
     const noColor = runtime.noColor ?? Boolean(process.env.NO_COLOR)
     const options = resolveOptions(runtime.givenOptions ?? {})
     const theme = makeTheme(options.theme, noColor, ANTIGRAVITY_THEME, options.customTheme)
-    const width = payload.terminal_width
-    const columns = width && width > 0 ? Math.max(0, width - STATUSLINE_PADDING.length) : undefined
+    const columns = availableColumns(payload.terminal_width)
     const errLine = configErrorLine(runtime.configError, { t: theme, l: resolveLabels('en'), columns })
     return errLine ? `${STATUSLINE_PADDING}${errLine}` : ''
   }
@@ -86,8 +93,7 @@ export async function renderAntigravityStatusLine(
   try {
     current = await collectLine(payload, runtime)
   } catch (error) {
-    const width = payload.terminal_width
-    const columns = width && width > 0 ? Math.max(0, width - STATUSLINE_PADDING.length) : undefined
+    const columns = availableColumns(payload.terminal_width)
     const style = { t: makeTheme(options.theme, noColor, ANTIGRAVITY_THEME, options.customTheme), l: resolveLabels('en'), isWsl }
     if (isCachedRowV3(previous) || isCachedRowV2(previous)) {
       const stale = staleParts(previous.parts, columns, style)
@@ -122,9 +128,7 @@ async function collectLine(payload: AntigravityPayload, runtime: StatuslineRunti
     now,
     fallbackCwd: runtime.fallbackCwd ?? process.cwd(),
   })
-  if (values.core.columns !== undefined) {
-    values.core.columns = Math.max(0, values.core.columns - STATUSLINE_PADDING.length)
-  }
+  values.core.columns = subtractPadding(values.core.columns)
 
   const collectVcs = options.repo || options.branch || options.status
   const needTranscript = options.tokens || options.session || options.callCounts || collectVcs

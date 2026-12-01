@@ -5,7 +5,7 @@ import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
-import { collectAntigravityPayload, type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
+import { collectAntigravityPayload, parseTerminalWidth, type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
 import { cachePath } from '../../src/hosts/antigravity/cache.ts'
 import {
   readTranscriptState,
@@ -544,4 +544,18 @@ test('readCachedVcs reads SVN working copies outside Git and honours cache inval
     await rm(root, { recursive: true, force: true })
   }
 })
+
+
+test('parseTerminalWidth floors positive finite numbers >= 1 and rejects sub-1, non-finite, and non-numeric values', () => {
+  assert.equal(parseTerminalWidth(80), 80)
+  assert.equal(parseTerminalWidth(1), 1)
+  assert.equal(parseTerminalWidth(20.7), 20)
+  assert.equal(parseTerminalWidth(1.9), 1)
+  for (const invalid of [0.5, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '80', null, undefined, true]) {
+    assert.equal(parseTerminalWidth(invalid), undefined, `expected undefined for ${String(invalid)}`)
+    assert.equal(collectAntigravityPayload({ terminal_width: invalid as unknown as number }).core.columns, undefined)
+  }
+  assert.equal(collectAntigravityPayload({ terminal_width: 20.7 }).core.columns, 20)
+})
+
 
