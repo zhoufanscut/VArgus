@@ -235,17 +235,25 @@ test('codexLine preserves whole fragments containing ` | ` when fitting stale ro
     collector.start(repoDir, 0)
     collector.snapshot()!.session.model = 'gpt-6.1-sol'
     collector.snapshot()!.session.effort = 'high'
-    const opts = resolveCodexOptions({ session: false, callCounts: false, tokens: false, rateLimits: false, branch: false, status: false })
+    const opts = resolveCodexOptions({ session: false, callCounts: false, tokens: false, rateLimits: false, branch: true, status: true })
     const line = codexLine(collector, opts, theme)
     await line(500)
     await ready(collector, repoName)
 
     const liveParts = await line.parts(500)
-    assert.equal(liveParts.at(-1), `repo:${repoName}`)
-    const beforeRepo = liveParts.slice(0, -1).join(' | ')
-    const budget = stringWidth(liveParts.join(' | '))
+    const repoIdx = liveParts.findIndex(part => part.key === 'repo')
+    assert.deepEqual(liveParts[repoIdx], { key: 'repo', text: `repo:${repoName}` })
+    assert.deepEqual(liveParts.slice(repoIdx + 1), [
+      { key: 'branch', text: 'branch:main-base' },
+      { key: 'status', text: '?1' },
+    ])
+    const withoutRepo = liveParts.filter(part => part.key !== 'repo').map(part => part.text).join(' | ')
+    const budget = stringWidth(liveParts.map(part => part.text).join(' | '))
+    // On stale overflow, DROP_ORDER drops repo first and keeps branch + status intact.
     const staleHeld = line.paused(budget, true)
-    assert.equal(staleHeld, `${beforeRepo} | ⌛stale`)
+    assert.equal(staleHeld, `${withoutRepo} | ⌛stale`)
+    // Narrow live width drops VCS and folder before model and context.
+    assert.equal(await line(18), 'sol:high | ctx:0%')
 
     // Folder path containing ` | ` is also dropped as a whole fragment under NO_COLOR.
     const pipeFolderCollector = new CodexCollector('/a | b', undefined)
@@ -255,8 +263,8 @@ test('codexLine preserves whole fragments containing ` | ` when fitting stale ro
       model: false, rateLimits: false, context: false, tokens: false, session: false,
       callCounts: false, repo: false, branch: false, status: false,
     }), theme)
-    assert.deepEqual(await folderLine.parts(20), ['/a | b'])
-    assert.deepEqual(folderLine.pausedParts(20), ['/a | b'])
+    assert.deepEqual(await folderLine.parts(20), [{ key: 'folder', text: '/a | b' }])
+    assert.deepEqual(folderLine.pausedParts(20), [{ key: 'folder', text: '/a | b' }])
     assert.equal(folderLine.paused(14, true), '⌛stale')
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

@@ -2,7 +2,7 @@ import { dataDir, homeDir, DRIVE_PATH } from './paths'
 export { DATA_FOLDER, dataDir, homeDir } from './paths'
 import type { EngineInterface } from 'claude-code'
 
-import { REFRESH_GRACE_MS, staleLine, staleParts, type StaleStyle } from '../../render/freshness'
+import { REFRESH_GRACE_MS, staleLine, staleParts, type Part, type StaleStyle } from '../../render/freshness'
 
 export type Writer = {
   // <data>, absolute, with `/` separators; null when the config folder is
@@ -20,7 +20,7 @@ export type Writer = {
   last: { id: string; text: string; checkedAt: number; columns?: number; stale?: string } | null
   // the write loop while it runs
   running: Promise<void> | null
-  pending: { text: string; columns?: number; style?: StaleStyle; parts?: readonly string[] } | null
+  pending: { text: string; columns?: number; style?: StaleStyle; parts?: readonly Part[] } | null
   // the id of the session that ended, written no more while $.session.id()
   // still gives it (0.75 s after the one resume measured), until another
   // session ends in this process; a resume back to it ends the session in
@@ -59,7 +59,7 @@ export function writeLine(
   text: string,
   columns?: number,
   style?: StaleStyle,
-  parts?: readonly string[],
+  parts?: readonly Part[],
 ): Promise<void> {
   w.pending = { text, columns, style, parts }
   if (!w.running) {

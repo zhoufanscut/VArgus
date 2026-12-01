@@ -5,7 +5,7 @@ import { codexDisplay } from '../../hosts/codex/display.ts'
 import type { CodexOptions } from '../../hosts/codex/options.ts'
 import { pollVcs } from '../../hosts/codex/vcs.ts'
 import { staleParts } from '../../render/freshness.ts'
-import { joinParts, renderParts } from '../../render/index.ts'
+import { joinParts, renderParts, type RenderedPart } from '../../render/index.ts'
 import { makeTheme } from '../../theme/index.ts'
 import { en } from '../../i18n/en.ts'
 import type { FragmentInput } from '../../core/types.ts'
@@ -15,7 +15,7 @@ export function codexLine(collector: CodexCollector, initialOptions: CodexOption
   let t = initialTheme
   let refreshVcs = o.repo || o.branch || o.status ? pollVcs() : undefined
   let confirmed: FragmentInput | undefined
-  const renderFrame = async (width: number, extraCounts?: Counts): Promise<string[]> => {
+  const renderFrame = async (width: number, extraCounts?: Counts): Promise<RenderedPart[]> => {
     const v = collector.snapshot()
     if (!v) return []
     v.core.columns = width
@@ -29,7 +29,7 @@ export function codexLine(collector: CodexCollector, initialOptions: CodexOption
     if (parts.length) confirmed = { ...frame, ...structuredClone({ v: renderedValues, display: frame.display }), o: { ...o } }
     return parts
   }
-  const pausedParts = (width: number): string[] => {
+  const pausedParts = (width: number): RenderedPart[] => {
     if (!confirmed) return []
     return renderParts({ ...confirmed, v: { ...confirmed.v, core: { ...confirmed.v.core, columns: width } } })
   }

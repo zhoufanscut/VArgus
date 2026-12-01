@@ -11,23 +11,38 @@ import { resolveLabels } from '../i18n/index.ts'
 import { readCheckoutOptionsSafe, readOptionsFile } from '../node/options.ts'
 import { detectWsl } from '../node/wsl.ts'
 import { mergeOptionLayers, resolveOptions } from '../options.ts'
-import { configErrorLine, joinParts, renderParts } from '../render/index.ts'
+import { configErrorLine, isFragmentKey, joinParts, renderParts, type RenderedPart } from '../render/index.ts'
 import { makeTheme } from '../theme/index.ts'
 
 export const ANTIGRAVITY_THEME = 'agy-tokyonight'
 export const STATUSLINE_PADDING = '  '
 
-type CachedRow = { version: 2; parts: string[] }
+type CachedRowV2 = { version: 2; parts: string[] }
+type CachedRowV3 = { version: 3; parts: RenderedPart[] }
+type CachedRow = CachedRowV2 | CachedRowV3
 
-function isCachedRow(value: unknown): value is CachedRow {
+function isRenderedPart(value: unknown): value is RenderedPart {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && isFragmentKey((value as { key?: unknown }).key)
+    && typeof (value as { text?: unknown }).text === 'string'
+}
+
+function isCachedRowV3(value: unknown): value is CachedRowV3 {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && (value as { version?: unknown }).version === 3
+    && Array.isArray((value as { parts?: unknown }).parts)
+    && (value as { parts: unknown[] }).parts.every(isRenderedPart)
+}
+
+function isCachedRowV2(value: unknown): value is CachedRowV2 {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     && (value as { version?: unknown }).version === 2
     && Array.isArray((value as { parts?: unknown }).parts)
     && (value as { parts: unknown[] }).parts.every(part => typeof part === 'string')
 }
 
-function sameParts(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((part, i) => part === b[i])
+function sameParts(a: readonly RenderedPart[], b: readonly RenderedPart[]): boolean {
+  return a.length === b.length && a.every((part, i) => part.key === b[i]!.key && part.text === b[i]!.text)
 }
 
 export type StatuslineRuntime = {
@@ -67,14 +82,14 @@ export async function renderAntigravityStatusLine(
     options, noColor, isWsl])
   const file = cachePath(dir, 'row', key)
   const previous = await readCache<CachedRow | string>(file)
-  let current: { parts: string[]; line: string }
+  let current: { parts: RenderedPart[]; line: string }
   try {
     current = await collectLine(payload, runtime)
   } catch (error) {
     const width = payload.terminal_width
     const columns = width && width > 0 ? Math.max(0, width - STATUSLINE_PADDING.length) : undefined
     const style = { t: makeTheme(options.theme, noColor, ANTIGRAVITY_THEME, options.customTheme), l: resolveLabels('en'), isWsl }
-    if (isCachedRow(previous)) {
+    if (isCachedRowV3(previous) || isCachedRowV2(previous)) {
       const stale = staleParts(previous.parts, columns, style)
       if (stale) return STATUSLINE_PADDING + stale
     } else if (typeof previous === 'string' && previous.length > 0) {
@@ -84,13 +99,13 @@ export async function renderAntigravityStatusLine(
     }
     throw error
   }
-  if (!isCachedRow(previous) || !sameParts(previous.parts, current.parts)) {
-    await writeCache(dir, file, { version: 2, parts: current.parts } satisfies CachedRow).catch(() => {})
+  if (!isCachedRowV3(previous) || !sameParts(previous.parts, current.parts)) {
+    await writeCache(dir, file, { version: 3, parts: current.parts } satisfies CachedRowV3).catch(() => {})
   }
   return current.line
 }
 
-async function collectLine(payload: AntigravityPayload, runtime: StatuslineRuntime): Promise<{ parts: string[]; line: string }> {
+async function collectLine(payload: AntigravityPayload, runtime: StatuslineRuntime): Promise<{ parts: RenderedPart[]; line: string }> {
   const now = runtime.now ?? Date.now()
   const home = runtime.home ?? homedir()
   const appDataDir = runtime.appDataDir ?? process.env.ANTIGRAVITY_APP_DATA_DIR

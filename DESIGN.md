@@ -82,12 +82,16 @@ checkout that those integrations still use.
 
 ## Fragments
 
-[The renderer](src/render/index.ts) starts with the folder, model and effort,
-limits, context, tokens, session age and call counts. Repository, branch and
-working-tree status come last. Empty or failed fragments are omitted.
-The renderer drops whole trailing fragments to fit the terminal, keeping the
-first if it is the only one left. Width counts terminal columns. A host output
-can fit the result further, as OmO does at grapheme boundaries.
+[The renderer](src/render/index.ts) displays fragments in a fixed left-to-right
+order: folder, model and effort, limits, context, tokens, session age, call
+counts, repository, branch and working-tree status. Empty or failed fragments
+are omitted. When the row exceeds the terminal width, [the fitter](src/render/parts.ts)
+hides whole fragments monotonically in a fixed built-in drop priority
+(`DROP_ORDER`: `repo`, `branch`, `session`, `callCounts`, `status`, `tokens`,
+`rateLimits`, `folder`, `context`, `model`) while keeping remaining fragments in
+their display order, retaining at least the highest-priority remaining fragment
+on a live row. Width counts terminal columns. A host output can fit the result
+further, as OmO does at grapheme boundaries.
 
 The [folder fragment](src/render/fragments/folder.ts) measures the sanitized,
 home-shortened path before styling. Above `folderFoldThreshold` it folds to
@@ -123,8 +127,7 @@ with no text suffixes and defaults unknown context readings to `ctx:0%` across
 all hosts.
 
 A whole-row freshness warning appends ` | ⌛stale` (` | !:stale` on WSL) to the
-last available readings, using `sep` for the divider and `label` for the marker and text. The [formatter](src/render/freshness.ts) drops trailing
-readings when needed to fit the warning; its structured entry (`renderParts` / `staleParts`) operates directly on rendered fragments so literal ` | ` inside external names is never split even under `NO_COLOR`. Missing individual metrics retain their
+last available readings, using `sep` for the divider and `label` for the marker and text. Live rows use the full width without reserving space for the warning; when stale, the [formatter](src/render/freshness.ts) drops whole readings in the same `DROP_ORDER` priority to fit the warning (falling back to right-to-left trimming for untagged strings, and to the bare stale marker if even one reading cannot fit alongside it). Its structured entry (`renderParts` / `staleParts`) operates directly on rendered `{ key, text }` fragments so literal ` | ` inside external names is never split even under `NO_COLOR`. Missing individual metrics retain their
 own display rules.
 
 ### Config
@@ -782,8 +785,8 @@ one-second timer. A blocked UI needs a later host redraw to show the marker.
 The [command](src/cli/antigravity.ts) runs once per host refresh. It reads
 stdin JSON and emits one ANSI line with two leading spaces, included in the
 width budget. Empty or invalid input can exit successfully with no row.
-Successful rendered fragment parts (cache version 2, with legacy string fallback) for identified conversations are cached alongside the transcript
-and VCS caches so stale trimming on collection failure preserves whole fragments under `NO_COLOR`. A collection exception can reuse that conversation’s row for
+Successful rendered fragment parts (cache version 3 `{ key, text }` entries, with legacy v2 string-array and v1 string fallbacks) for identified conversations are cached alongside the transcript
+and VCS caches so stale trimming on collection failure follows `DROP_ORDER` and preserves whole fragments under `NO_COLOR`. A collection exception can reuse that conversation’s row for
 the same workspace, profile, options and colour mode. With no further invocation
 there is no observer to draw a warning. Lazy dispatch keeps this path
 independent of the Codex and tmux modules.
@@ -1068,7 +1071,7 @@ VantageHUD 0.6.0 is the read-only reference for these rules.
 
 | Rule | Why it matters in VArgus |
 |---|---|
-| Preserve fragment order, label text and terminal-column fitting. | A narrow row keeps the higher-priority fragments and handles wide characters. See [Fragments](#fragments) and [Languages](#languages). |
+| Preserve display fragment order, label text and terminal-column width measurement. | A narrow row keeps the higher-priority fragments (via `DROP_ORDER`) and handles wide characters. See [Fragments](#fragments) and [Languages](#languages). |
 | Use a palette registry with safe lookup and flat status tiers. | Unexpected names fall back to a known palette; VArgus uses two flat tiers (`calm` and `alert`). See [Colours](#colours). |
 | Omit expired quota readings and keep Claude's usage cache separate by provider and config directory. | After an account switch in the same directory, the previous account's cached reading can still appear. See [Usage cache and staleness](#usage-cache-and-staleness). |
 | Pace repository status, resolve the actual worktree and count SVN item and property changes. | Reading status stays bounded and the branch reflects the session's repository. See [Repository readings](#repository-readings). |

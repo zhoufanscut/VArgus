@@ -138,7 +138,7 @@ describe('register: each hook returns what the hooks beneath it answered', () =>
 })
 
 describe('register: the line as the host sets it up', () => {
-  test('a PromptHint viewport 20 columns wide drops whole fragments from the end', NO_VCS, async ($, on) => {
+  test('a narrow PromptHint viewport drops whole fragments in DROP_ORDER and keeps model last', NO_VCS, async ($, on) => {
     const clock = mock.clock(on, { now: 0 })
     const w = world(on, clock)
     await $.session.start(start)
@@ -150,6 +150,21 @@ describe('register: the line as the host sets it up', () => {
     // the row it draws is the one beneath it (the kit stamps its `part`)
     expect((drawn as { children?: unknown }).children).toEqual(['sentinel hint'])
     expect(await line(clock, w)).toBe('~/x | opus | ctx:20%')
+
+    // Narrower viewport drops folder before context and model, then context before model.
+    await $.ui.render({
+      surface: 'terminal', component: 'PromptHint', requestId: 'r2',
+      viewport: { columns: 19, rows: 40 }, props: { isDraft: false, isWorking: false, hint: '' },
+    } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:20%')
+    expect(w.checkIns.at(-1)).toBe('8\nopus | ⌛stale\n')
+
+    await $.ui.render({
+      surface: 'terminal', component: 'PromptHint', requestId: 'r3',
+      viewport: { columns: 10, rows: 40 }, props: { isDraft: false, isWorking: false, hint: '' },
+    } as never)
+    expect(await line(clock, w)).toBe('opus')
+    expect(w.checkIns.at(-1)).toBe('9\n⌛stale\n')
   })
 
   test('without NO_COLOR the line carries colour codes, claude-terracotta by default via auto', NO_VCS, async ($, on) => {

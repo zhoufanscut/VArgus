@@ -110,9 +110,12 @@ test('OmO stale trimming preserves whole fragments containing ` | ` under NO_COL
   const h = host('tui', '/a | b')
   h.load(); h.event('session_start')
   try {
+    // Narrow live width drops session and folder before model and context.
+    assert.deepEqual(h.row?.render(24), ['  sol:high | ctx:25%'])
     h.ctx.getContextUsage = () => { throw new Error('collection failed') }
     h.event('message_end')
     now += 6000
+    assert.deepEqual(h.row?.render(24), [`  sol:high | ${staleMark}`])
     assert.deepEqual(h.row?.render(17), [`  ${staleMark}`])
   } finally {
     h.event('session_shutdown')

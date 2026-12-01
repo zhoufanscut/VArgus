@@ -1,6 +1,5 @@
 import type { Fragment, FragmentInput, Theme } from '../core/types.ts'
 import { en, type Labels } from '../i18n/en.ts'
-import type { Options } from '../options.ts'
 import { calls } from './fragments/calls.ts'
 import { context } from './fragments/context.ts'
 import { folder } from './fragments/folder.ts'
@@ -9,11 +8,14 @@ import { model } from './fragments/model.ts'
 import { session } from './fragments/session.ts'
 import { tokens } from './fragments/tokens.ts'
 import { branch, repo, status } from './fragments/vcs.ts'
+import { DROP_ORDER, fitParts, partText, type FragmentKey, type Part, type RenderedPart } from './parts.ts'
 import { cleanText } from './text.ts'
 import { stringWidth } from './width.ts'
 
-// VantageHUD 0.6.0's order (DESIGN, "Fragments"), each behind its option.
-export const ORDER: readonly (readonly [keyof Options, Fragment])[] = [
+export { DROP_ORDER, isFragmentKey, partText, type FragmentKey, type Part, type RenderedPart } from './parts.ts'
+
+// VantageHUD 0.6.0's display order (DESIGN, "Fragments"), each behind its option.
+export const ORDER: readonly (readonly [FragmentKey, Fragment])[] = [
   ['folder', folder],
   ['model', model],
   ['rateLimits', limits],
@@ -28,30 +30,26 @@ export const ORDER: readonly (readonly [keyof Options, Fragment])[] = [
 
 const SEPARATOR = ' | '
 
-export function joinParts(parts: readonly string[], t?: Theme): string {
-  return parts.join(t ? t.paint('sep', SEPARATOR) : SEPARATOR)
+export function joinParts(parts: readonly Part[], t?: Theme): string {
+  return parts.map(partText).join(t ? t.paint('sep', SEPARATOR) : SEPARATOR)
 }
 
 // Pure: values + options + width → the line's fragments. A fragment that throws
 // is left out, never the line; when the row is too narrow, whole fragments are
-// dropped from the end (DESIGN, "Fragments").
-export function renderParts(f: FragmentInput, order: typeof ORDER = ORDER): string[] {
-  const parts: string[] = []
-  for (const [option, fragment] of order) {
-    if (!f.o[option]) continue
+// dropped in DROP_ORDER while preserving display order (DESIGN, "Fragments").
+export function renderParts(f: FragmentInput, order: typeof ORDER = ORDER): RenderedPart[] {
+  const parts: RenderedPart[] = []
+  for (const [key, fragment] of order) {
+    if (!f.o[key]) continue
     try {
       const text = fragment(f)
-      if (text) parts.push(text)
+      if (text) parts.push({ key, text })
     } catch {
       // this fragment only
     }
   }
   const separator = f.t.paint('sep', SEPARATOR)
-  const columns = f.v.core.columns
-  while (columns !== undefined && parts.length > 1 && stringWidth(parts.join(separator)) > columns) {
-    parts.pop()
-  }
-  return parts
+  return fitParts(parts, f.v.core.columns, separator, { minParts: 1 })
 }
 
 export function render(f: FragmentInput, order: typeof ORDER = ORDER): string {

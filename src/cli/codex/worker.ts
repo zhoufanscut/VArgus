@@ -13,7 +13,7 @@ import { sameOptions } from '../../options.ts'
 import { TmuxOutput } from '../../outputs/tmux/client.ts'
 import { PaneInput } from '../../outputs/tmux/input.ts'
 import { applicationTarget } from '../../outputs/tmux/target.ts'
-import { staleParts } from '../../render/freshness.ts'
+import { staleParts, type Part } from '../../render/freshness.ts'
 import { configErrorLine, joinParts } from '../../render/index.ts'
 import { cleanText } from '../../render/text.ts'
 import { makeTheme, type CustomTheme } from '../../theme/index.ts'
@@ -188,7 +188,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     if (mode === 'on' && (changed || Date.now() >= renderAt || !!hold !== !!paused)) {
       renderAt = Date.now() + 1000
       let line = ''
-      let parts: string[] | undefined
+      let parts: readonly Part[] | undefined
       let width: number | undefined
       paused = undefined
       if (configError && (view || (hold && lastReadings))) {

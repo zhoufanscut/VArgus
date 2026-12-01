@@ -50,7 +50,7 @@ test('a failed Antigravity refresh retains the same conversation’s last row un
 })
 
 
-test('Antigravity row cache v2 preserves whole fragments containing ` | ` under NO_COLOR, falls back on v1 strings, and rejects empty caches', async () => {
+test('Antigravity row cache v3 trims stale rows in DROP_ORDER without splitting ` | `, falls back on v2/v1 caches, and rejects empty caches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vargus-agy-pipe-'))
   try {
     const cacheDir = join(dir, 'cache')
@@ -61,7 +61,7 @@ test('Antigravity row cache v2 preserves whole fragments containing ` | ` under 
     await mkdir(join(folderTranscript, '..'), { recursive: true })
     await writeFile(folderTranscript, '{}\n')
 
-    const folderOptions = { rateLimits: false, tokens: false, session: true, callCounts: false, repo: false, branch: false, status: false }
+    const folderOptions = { model: false, rateLimits: false, context: false, tokens: false, session: true, callCounts: false, repo: false, branch: false, status: false }
     const folderRuntime = { cacheDir, home, noColor: true, isWsl: false, givenOptions: folderOptions }
     const folderPayload: AntigravityPayload = {
       conversation_id: 'folder',
@@ -71,11 +71,11 @@ test('Antigravity row cache v2 preserves whole fragments containing ` | ` under 
       terminal_width: 17,
     }
     const healthyFolder = await renderAntigravityStatusLine(folderPayload, folderRuntime)
-    assert.equal(healthyFolder, `  ${folderLabel} | opus`)
+    assert.equal(healthyFolder, `  ${folderLabel}`)
 
     const folderKey = JSON.stringify([process.env.ANTIGRAVITY_APP_DATA_DIR, home, 'folder', folderCwd, { ...DEFAULTS, ...folderOptions }, true, false])
     const folderRowCache = cachePath(cacheDir, 'row', folderKey)
-    assert.deepEqual(JSON.parse(await readFile(folderRowCache, 'utf8')), { version: 2, parts: [folderLabel, 'opus'] })
+    assert.deepEqual(JSON.parse(await readFile(folderRowCache, 'utf8')), { version: 3, parts: [{ key: 'folder', text: folderLabel }] })
 
     const folderTranscriptCache = cachePath(cacheDir, 'transcript', folderTranscript)
     const savedFolderTranscript = await readFile(folderTranscriptCache, 'utf8')
@@ -88,11 +88,12 @@ test('Antigravity row cache v2 preserves whole fragments containing ` | ` under 
     await mkdir(repoDir)
     await exec('git', ['init', '-q', '-b', 'main'], { cwd: repoDir })
     await exec('git', ['remote', 'add', 'origin', `https://example.invalid/${repoName}.git`], { cwd: repoDir })
+    await writeFile(join(repoDir, 'dirty.txt'), 'x\n')
 
     const repoTranscript = join(home, '.gemini', 'antigravity-cli', 'brain', 'repo', '.system_generated', 'logs', 'transcript.jsonl')
     await mkdir(join(repoTranscript, '..'), { recursive: true })
     await writeFile(repoTranscript, '{}\n')
-    const repoOptions = { ...folderOptions, session: false, tokens: true, repo: true }
+    const repoOptions = { rateLimits: false, tokens: true, session: false, callCounts: false, repo: true, branch: true, status: true }
     const repoRuntime = { ...folderRuntime, givenOptions: repoOptions }
     const repoPayload: AntigravityPayload = {
       conversation_id: 'repo',
@@ -102,29 +103,46 @@ test('Antigravity row cache v2 preserves whole fragments containing ` | ` under 
       terminal_width: 120,
     }
     const beforeRepo = `  ${join('~', 'repo')} | opus:high | ctx:0%`
-    const expectedRepo = `${beforeRepo} | repo:${repoName}`
+    const expectedRepo = `${beforeRepo} | repo:${repoName} | branch:main | ?1`
     assert.equal(await renderAntigravityStatusLine(repoPayload, repoRuntime), expectedRepo)
 
     const repoTranscriptCache = cachePath(cacheDir, 'transcript', repoTranscript)
     await writeFile(repoTranscriptCache, JSON.stringify({ ...JSON.parse(await readFile(repoTranscriptCache, 'utf8')), seenSkillsInTurn: 42 }))
     await appendFile(repoTranscript, '{}\n')
+    // On stale overflow, DROP_ORDER drops repo first and keeps branch + status intact.
     assert.equal(
       await renderAntigravityStatusLine({ ...repoPayload, terminal_width: stringWidth(expectedRepo) }, repoRuntime),
-      `${beforeRepo} | ⌛stale`,
+      `${beforeRepo} | branch:main | ?1 | ⌛stale`,
     )
 
-    // Legacy v1 string row cache falls back on error and upgrades to v2 on recovery.
-    await writeFile(folderRowCache, JSON.stringify('  ~/x | opus'))
+    // Legacy v2 string-array cache falls back on error and upgrades to v3 on recovery.
+    await writeFile(folderRowCache, JSON.stringify({ version: 2, parts: ['~/x', 'opus'] }))
     assert.equal(await renderAntigravityStatusLine(folderPayload, folderRuntime), '  ~/x | ⌛stale')
     await writeFile(folderTranscriptCache, savedFolderTranscript)
     assert.equal(await renderAntigravityStatusLine(folderPayload, folderRuntime), healthyFolder)
-    assert.deepEqual(JSON.parse(await readFile(folderRowCache, 'utf8')), { version: 2, parts: [folderLabel, 'opus'] })
+    assert.deepEqual(JSON.parse(await readFile(folderRowCache, 'utf8')), { version: 3, parts: [{ key: 'folder', text: folderLabel }] })
 
-    // Empty v2 cache rethrows on failure instead of returning blank padding.
-    await writeFile(folderRowCache, JSON.stringify({ version: 2, parts: [] }))
+    // Legacy v1 string row cache falls back on error and upgrades to v3 on recovery.
+    await writeFile(folderRowCache, JSON.stringify('  ~/x | opus'))
     await writeFile(folderTranscriptCache, JSON.stringify({ ...JSON.parse(savedFolderTranscript), seenSkillsInTurn: 42 }))
     await appendFile(folderTranscript, '{}\n')
-    await assert.rejects(() => renderAntigravityStatusLine(folderPayload, folderRuntime))
+    assert.equal(await renderAntigravityStatusLine(folderPayload, folderRuntime), '  ~/x | ⌛stale')
+    await writeFile(folderTranscriptCache, savedFolderTranscript)
+    assert.equal(await renderAntigravityStatusLine(folderPayload, folderRuntime), healthyFolder)
+    assert.deepEqual(JSON.parse(await readFile(folderRowCache, 'utf8')), { version: 3, parts: [{ key: 'folder', text: folderLabel }] })
+
+    // Empty or malformed v3 caches rethrow on failure instead of returning blank or untyped rows.
+    for (const bad of [
+      { version: 3, parts: [] },
+      { version: 3, parts: [{ key: 'bogus', text: '~/x' }] },
+      { version: 3, parts: [{ key: 'folder', text: 123 }] },
+      { version: 3, parts: ['~/x'] },
+    ]) {
+      await writeFile(folderRowCache, JSON.stringify(bad))
+      await writeFile(folderTranscriptCache, JSON.stringify({ ...JSON.parse(savedFolderTranscript), seenSkillsInTurn: 42 }))
+      await appendFile(folderTranscript, '{}\n')
+      await assert.rejects(() => renderAntigravityStatusLine(folderPayload, folderRuntime))
+    }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -225,23 +243,24 @@ test('vargus statusline CLI renders end-to-end with themes, config, NO_COLOR, WS
     const expectedReadings = `${expectedPath} | carbon:high | 5h:4%(4h37m) 7d:39%(5d6h) | ctx:20% | token:12.4k(75.2%)`
     assert.equal(wslLine, `${expectedReadings} | session:24m | T:1`)
 
+    // At 32 columns (30 after leading padding), folder drops before model and context.
     const narrowLine = await renderAntigravityStatusLine({ ...payload, terminal_width: 32 }, {
       home,
       noColor: true,
       cacheDir,
       givenOptions,
     })
-    assert.equal(narrowLine, `${expectedPath} | carbon:high`)
+    assert.equal(narrowLine, '  carbon:high | ctx:20%')
 
-    // `terminal_width` reserves 2 columns for leading padding (`26 - 2 = 24 < 25`),
-    // dropping `| carbon:high` so the indented row never wraps at 26 columns.
-    const tightLine = await renderAntigravityStatusLine({ ...payload, terminal_width: 26 }, {
+    // `terminal_width` reserves 2 columns for leading padding (`22 - 2 = 20 < 21`),
+    // dropping `ctx:20%` and keeping `model` as the last survivor so the indented row never wraps.
+    const tightLine = await renderAntigravityStatusLine({ ...payload, terminal_width: 22 }, {
       home,
       noColor: true,
       cacheDir,
       givenOptions,
     })
-    assert.equal(tightLine, expectedPath)
+    assert.equal(tightLine, '  carbon:high')
 
     // Subprocess check through bin/vargus statusline with --config and --theme.
     const configPath = join(root, 'explicit options.jsonc')

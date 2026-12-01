@@ -1,6 +1,9 @@
 import type { Theme } from '../core/types.ts'
 import { en, type Labels } from '../i18n/en.ts'
+import { fitParts, partText, type Part } from './parts.ts'
 import { stringWidth } from './width.ts'
+
+export type { Part } from './parts.ts'
 
 // Writers normally refresh once per second. A deadline tolerates several missed ticks.
 export const REFRESH_GRACE_MS = 5000
@@ -18,19 +21,17 @@ function staleSep(style: StaleStyle): string {
   return style.t ? style.t.paint('sep', SEPARATOR) : SEPARATOR
 }
 
-// Fit whole non-stale fragments before appending the stale marker so literal ` | `
-// inside external names is never split under NO_COLOR.
-export function staleParts(parts: readonly string[], columns?: number, style: StaleStyle = {}): string {
-  const items = parts.filter(Boolean)
+// Fit whole non-stale fragments in DROP_ORDER (or right-to-left for untagged strings)
+// before appending the stale marker so literal ` | ` inside external names is never
+// split under NO_COLOR.
+export function staleParts(parts: readonly Part[], columns?: number, style: StaleStyle = {}): string {
+  const items = parts.filter(part => partText(part).length > 0)
   if (items.length === 0) return ''
   const label = staleLabel(style)
   const sep = staleSep(style)
   const suffix = sep + label
-  for (let count = items.length; count >= 1; count--) {
-    const candidate = items.slice(0, count).join(sep) + suffix
-    if (columns === undefined || stringWidth(candidate) <= columns) return candidate
-  }
-  return label
+  const kept = fitParts(items, columns, sep, { minParts: 0, suffix })
+  return kept.length > 0 ? kept.map(partText).join(sep) + suffix : label
 }
 
 // Keep whole readings when the extra fragment would overflow the terminal.

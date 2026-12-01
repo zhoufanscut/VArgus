@@ -6,7 +6,8 @@ import type { Fragment, FragmentInput, Values } from '../../src/core/types.ts'
 import { resolveLabels } from '../../src/i18n/index.ts'
 import { en } from '../../src/i18n/en.ts'
 import { DEFAULTS, resolveOptions, type Options } from '../../src/options.ts'
-import { configErrorLine, joinParts, ORDER, render, renderParts } from '../../src/render/index.ts'
+import { configErrorLine, DROP_ORDER, joinParts, ORDER, render, renderParts } from '../../src/render/index.ts'
+import { stringWidth } from '../../src/render/width.ts'
 import { limits } from '../../src/render/fragments/limits.ts'
 import { initialSession } from '../../src/core/session.ts'
 import { displaySession, shortModelName } from '../../src/render/session.ts'
@@ -43,12 +44,83 @@ describe('render', () => {
     assert.equal(render(input(), [['folder', text('a')], ['model', boom], ['context', () => null], ['tokens', text('d')]]), 'a | d')
   })
 
-  test('too narrow: whole fragments dropped from the end; no width: nothing dropped', () => {
-    const order = [['folder', text('aaaa')], ['model', text('bbbb')], ['context', text('cccc')]] as const
-    assert.equal(render(input(undefined), order), 'aaaa | bbbb | cccc')
-    assert.equal(render(input(18), order), 'aaaa | bbbb | cccc')
-    assert.equal(render(input(17), order), 'aaaa | bbbb')
-    assert.equal(render(input(2), order), 'aaaa')
+  test('too narrow: whole fragments drop monotonically in DROP_ORDER while preserving display order; no width: nothing dropped', () => {
+    assert.deepEqual(DROP_ORDER, [
+      'repo', 'branch', 'session', 'callCounts', 'status', 'tokens', 'rateLimits', 'folder', 'context', 'model',
+    ])
+    assert.deepEqual([...DROP_ORDER].sort(), ORDER.map(([key]) => key).sort())
+
+    // Small 3-fragment check: folder drops before context and model, and model is the last survivor.
+    const small = [['folder', text('aaaa')], ['model', text('bbbb')], ['context', text('cccc')]] as const
+    assert.equal(render(input(undefined), small), 'aaaa | bbbb | cccc')
+    assert.equal(render(input(18), small), 'aaaa | bbbb | cccc')
+    assert.equal(render(input(17), small), 'bbbb | cccc')
+    assert.equal(render(input(11), small), 'bbbb | cccc')
+    assert.equal(render(input(10), small), 'bbbb')
+    assert.equal(render(input(2), small), 'bbbb')
+
+    // Full 10-fragment step-down: every step drops the next key in DROP_ORDER without popping back earlier drops.
+    const full = [
+      ['folder', text('~/proj/VArgus')],
+      ['model', text('opus:high')],
+      ['rateLimits', text('5h:4% 7d:39%')],
+      ['context', text('ctx:20%')],
+      ['tokens', text('token:69.5k(99.4%, 48t/s)')],
+      ['session', text('session:24m')],
+      ['callCounts', text('T:73 A:2 S:1')],
+      ['repo', text('repo:VArgus')],
+      ['branch', text('branch:main')],
+      ['status', text('+2 !3')],
+    ] as const
+    const byKey = new Map(full.map(([key, fn]) => [key, fn(input())!]))
+    const expectedLine = (dropped: Set<string>) =>
+      full.filter(([key]) => !dropped.has(key)).map(([key]) => byKey.get(key)!).join(' | ')
+
+    const dropped = new Set<string>()
+    let prev = expectedLine(dropped)
+    // Live row uses full width (does not reserve 10 cols for stale).
+    assert.equal(render(input(stringWidth(prev)), full), prev)
+
+    for (const key of DROP_ORDER.slice(0, -1)) {
+      const tooTightForPrev = stringWidth(prev) - 1
+      dropped.add(key)
+      const next = expectedLine(dropped)
+      assert.equal(render(input(tooTightForPrev), full), next, `dropping ${key} at ${tooTightForPrev} cols`)
+      // Exact width of the next state also fits without dropping further.
+      assert.equal(render(input(stringWidth(next)), full), next, `fitting after dropping ${key}`)
+      prev = next
+    }
+    assert.equal(prev, 'opus:high')
+    assert.equal(render(input(1), full), 'opus:high')
+
+    // Monotonicity: dropping wide `tokens` leaves spare room that could fit `repo` or `session`,
+    // yet previously dropped lower-priority fragments never pop back in.
+    const withTokens = expectedLine(new Set(['repo', 'branch', 'session', 'callCounts', 'status']))
+    const withoutTokens = expectedLine(new Set(['repo', 'branch', 'session', 'callCounts', 'status', 'tokens']))
+    const spareWidth = stringWidth(withTokens) - 1
+    assert.ok(spareWidth >= stringWidth(withoutTokens) + stringWidth(' | repo:VArgus'))
+    assert.equal(render(input(spareWidth), full), withoutTokens)
+
+    // Styled ANSI + wide CJK/emoji: escape sequences count 0 and wide chars count 2 during DROP_ORDER fitting.
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
+    const styledInput = (cols: number) => {
+      const f = input(cols)
+      f.t = makeTheme('graphite', false)
+      return f
+    }
+    const wide: typeof ORDER = [
+      ['folder', ({ t }) => t.bold(t.paint('text', '~/项目🚀'))],
+      ['model', ({ t }) => t.paint('label', 'opus')],
+      ['repo', ({ t }) => t.paint('label', 'repo:') + t.paint('text', '仓库')],
+      ['status', ({ t }) => t.paint('add', '+1')],
+    ]
+    // Widths: '~/项目🚀' (8) | 'opus' (4) | 'repo:仓库' (9) | '+1' (2) + 3 seps (9) = 32 cols
+    assert.equal(stripAnsi(render(styledInput(32), wide)), '~/项目🚀 | opus | repo:仓库 | +1')
+    // Dropping 1 column hides `repo` first (not `status`), matching NO_COLOR parity.
+    assert.equal(stripAnsi(render(styledInput(31), wide)), '~/项目🚀 | opus | +1')
+    assert.equal(render(input(31), wide), '~/项目🚀 | opus | +1')
+    // Dropping below '~/项目🚀 | opus' (15) hides `folder` and keeps `model`.
+    assert.equal(stripAnsi(render(styledInput(14), wide)), 'opus')
   })
 
   test('the stub-free fragments run: folder', () => {
@@ -226,8 +298,22 @@ test('staleParts fits whole fragments under both coloured and NO_COLOR themes wi
   const cases = [
     ['folder', '/home/u/a | b', {}, 15, '⌛stale'],
     ['repo', '/home/u/x', { kind: 'git', repo: ' | foo', branch: 'main' }, 43, '~/x | opus:high | ctx:0% | ⌛stale'],
-    ['worktree', '/home/u/x', { kind: 'git', repo: 'R', branch: 'main', worktree: 'alpha | beta_long_suffix' }, 67, '~/x | opus:high | ctx:0% | repo:R | ⌛stale'],
-    ['wt2', '/home/u/x', { kind: 'git', repo: 'R', branch: 'main', worktree: 'wt | 2' }, 64, '~/x | opus:high | ctx:0% | repo:R | ⌛stale'],
+    ['worktree', '/home/u/x', { kind: 'git', repo: 'R', branch: 'main', worktree: 'alpha | beta_long_suffix' }, 67, '~/x | opus:high | ctx:0% | ⌛stale'],
+    // Drops repo:R first so branch:main(wt:wt | 2) fits alongside ` | ⌛stale`.
+    ['wt2', '/home/u/x', { kind: 'git', repo: 'R', branch: 'main', worktree: 'wt | 2' }, 64, '~/x | opus:high | ctx:0% | branch:main(wt:wt | 2) | ⌛stale'],
+    // Drops repo then branch while keeping compact working-tree status.
+    [
+      'statusSurvivesRepoBranch',
+      '/home/u/x',
+      {
+        kind: 'git',
+        repo: 'my-repo',
+        branch: 'feat/very-long-branch-name',
+        counts: { conflicted: 0, staged: 1, modified: 2, untracked: 0, ahead: 0, behind: 0 },
+      },
+      48,
+      '~/x | opus:high | ctx:0% | +1 !2 | ⌛stale',
+    ],
   ] as const
 
   for (const [name, cwd, vcs, cols, expectedPlain] of cases) {
