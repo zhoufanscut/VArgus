@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -20,7 +21,7 @@ import { makeTheme, type CustomTheme } from '../../theme/index.ts'
 import { detectWsl } from '../../node/wsl.ts'
 import { codexLine } from './line.ts'
 import {
-  backups, footerPath, json, recordPath, replyPath, requestPath, running, save,
+  backups, footerPath, json, recordPath, replyPath, requestPath, running, save, stopPath,
   workerVersion, type FooterBackup, type Running, type Spec,
 } from './state.ts'
 
@@ -71,7 +72,7 @@ export function codexTheme(theme: string, noColor: boolean, custom?: CustomTheme
 
 export async function rowWorker(spec: Spec): Promise<number> {
   const { target, thread } = spec
-  const file = recordPath(target), views = new Views(spec.home, thread, spec.transcript), input = new PaneInput(target)
+  const file = recordPath(target), stopFile = stopPath(spec), views = new Views(spec.home, thread, spec.transcript), input = new PaneInput(target)
   const output = new TmuxOutput(target.socket, target.pane)
   let options = resolveCodexOptions(spec.options), theme = codexTheme(options.theme, !!process.env.NO_COLOR, options.customTheme)
   const isWsl = detectWsl()
@@ -98,6 +99,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
   let identity: 'first' | 'whole' | 'none' = 'none'
   let candidates: View[] = []
   const select = (screen: ViewScreen) => selectedView(screen, candidates, thread, identity)
+  const stopRequested = () => stopping || existsSync(stopFile)
   const stop = () => { stopping = true }
   process.on('SIGTERM', stop); process.on('SIGHUP', stop)
   const syncCheckoutOptions = () => {
@@ -157,7 +159,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     selected = view?.thread
     if (changed) readingError = undefined
     error = undefined
-    if (view) {
+    if (view && !stopRequested()) {
       try {
         const backupFile = footerPath(target, view.thread)
         let backup = await json<FooterBackup>(backupFile)
@@ -185,7 +187,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     if (!view) error = 'View identity is unknown; widen the pane or close the popup and leave the composer empty.'
     const hold = lastReadings && !view ? readingHold(screen) : undefined
     if (mode !== 'on') paused = undefined
-    if (mode === 'on' && (changed || Date.now() >= renderAt || !!hold !== !!paused)) {
+    if (!stopRequested() && mode === 'on' && (changed || Date.now() >= renderAt || !!hold !== !!paused)) {
       renderAt = Date.now() + 1000
       let line = ''
       let parts: readonly Part[] | undefined
@@ -264,7 +266,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     process.send?.({ stage: 'attached' })
     await step()
     process.send?.(await state())
-    while (!stopping && running(target.pid)) {
+    while (!stopRequested() && running(target.pid)) {
       const request = await json<Request>(requestPath(spec))
       if (request) {
         await rm(requestPath(spec), { force: true })
@@ -280,13 +282,13 @@ export async function rowWorker(spec: Spec): Promise<number> {
           await save(replyPath(request.id), await state())
         } catch (e) { await save(replyPath(request.id), { ...await state(), failed: (e as Error).message }) }
       } else await step()
-      if (mode === 'restore' && !(await backups(target)).length) break
-      await delay(250)
+      if (stopRequested() || (mode === 'restore' && !(await backups(target)).length)) break
+      for (let i = 0; i < 5 && !stopRequested() && running(target.pid); i++) await delay(50)
     }
     return 0
   } finally {
     try { if (attached) await output.detach() } finally {
-      await rm(file, { force: true }); await rm(requestPath(spec), { force: true })
+      await rm(file, { force: true }); await rm(requestPath(spec), { force: true }); await rm(stopFile, { force: true })
       if (!running(target.pid)) for (const b of await backups(target)) await rm(footerPath(target, b.thread), { force: true })
     }
     process.off('SIGTERM', stop); process.off('SIGHUP', stop)

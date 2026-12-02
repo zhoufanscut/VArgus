@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { stopWorker } from '../../src/cli/codex/control.ts'
-import { controlRoot, recordPath, save, type Running } from '../../src/cli/codex/state.ts'
+import { controlRoot, recordPath, save, stopPath, type Running } from '../../src/cli/codex/state.ts'
 import { processIsRunning } from '../../src/node/process.ts'
 
 async function spawnFakeWorker(
@@ -147,6 +147,152 @@ test('stopWorker refuses SIGKILL escalation if a new worker replaces the record 
       assert.equal(existsSync(gotTerm), true)
       await save(recordPath(worker.record.target), replacement.record)
       await assert.rejects(stopper, /changed before it could be stopped/)
+      assert.equal(await processIsRunning(worker.pid), true)
+      assert.equal(await processIsRunning(replacement.pid), true)
+    } finally {
+      await stopper.catch(() => {})
+      await replacement.killAndWait()
+      await worker.killAndWait()
+    }
+  })
+})
+
+async function spawnFakeWindowsWorker(
+  dir: string,
+  token: string,
+  mode: 'graceful' | 'ignore-stop',
+): Promise<{
+  pid: number
+  record: Running
+  cleanedFile: string
+  sawStopFile: string
+  closed: Promise<[number | null, NodeJS.Signals | null]>
+  killAndWait: () => Promise<void>
+}> {
+  const target = { socket: join(dir, 'tmux.sock'), pane: '%0', pid: process.pid }
+  const stopFile = stopPath({ token })
+  const recordFile = recordPath(target)
+  const cleanedFile = join(dir, `cleaned-${token}`)
+  const sawStopFile = join(dir, `saw-stop-${token}`)
+  const script = `
+const { existsSync, rmSync, writeFileSync } = require('node:fs')
+process.send('ready')
+setInterval(() => {
+  if (!existsSync(${JSON.stringify(stopFile)})) return
+  writeFileSync(${JSON.stringify(sawStopFile)}, '1')
+  if (${JSON.stringify(mode)} === 'graceful') {
+    writeFileSync(${JSON.stringify(cleanedFile)}, '1')
+    rmSync(${JSON.stringify(recordFile)}, { force: true })
+    rmSync(${JSON.stringify(stopFile)}, { force: true })
+    process.exit(0)
+  }
+}, 25)
+`
+  const child = spawn(process.execPath, ['-e', script, '__row', JSON.stringify({ token })], {
+    cwd: dir,
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
+  let exited = false
+  const closed = new Promise<[number | null, NodeJS.Signals | null]>(resolve => {
+    child.once('exit', (code, signal) => {
+      exited = true
+      resolve([code, signal])
+    })
+  })
+  const killAndWait = async () => {
+    if (!exited) {
+      try { process.kill(child.pid!, 'SIGKILL') } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      }
+      await closed
+    }
+  }
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('message', msg => {
+        if (msg === 'ready') resolve()
+        else reject(new Error(`Unexpected worker message: ${String(msg)}`))
+      })
+      closed.then(([code, signal]) => reject(new Error(`Worker exited before ready (${signal ?? code})`)))
+    })
+    if (child.connected) child.disconnect()
+    const pid = child.pid!
+    const record: Running = { pid, thread: '00000000-0000-0000-0000-000000000001', target, token }
+    await mkdir(controlRoot(), { recursive: true, mode: 0o700 })
+    await save(recordFile, record)
+    return { pid, record, cleanedFile, sawStopFile, closed, killAndWait }
+  } catch (error) {
+    await killAndWait()
+    throw error
+  }
+}
+
+test('stopWorker exits cleanly via stop file on Windows without force-killing', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    const worker = await spawnFakeWindowsWorker(dir, 'win-graceful', 'graceful')
+    try {
+      await stopWorker(worker.record, 3000, 1500)
+      const [code, signal] = await worker.closed
+      assert.equal(code, 0)
+      assert.equal(signal, null)
+      assert.equal(existsSync(worker.cleanedFile), true, 'graceful stop must let worker run its cleanup path')
+      assert.equal(existsSync(stopPath(worker.record)), false)
+      assert.equal(await processIsRunning(worker.pid), false)
+    } finally {
+      await worker.killAndWait()
+    }
+  })
+})
+
+test('stopWorker escalates to forced kill on Windows when a worker ignores the stop file', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    const worker = await spawnFakeWindowsWorker(dir, 'win-stuck', 'ignore-stop')
+    try {
+      await stopWorker(worker.record, 400, 2000)
+      assert.equal(existsSync(worker.sawStopFile), true, 'stop file must be written before forced kill')
+      const [code] = await worker.closed
+      assert.notEqual(code, 0)
+      assert.equal(existsSync(stopPath(worker.record)), false)
+      assert.equal(await processIsRunning(worker.pid), false)
+    } finally {
+      await worker.killAndWait()
+    }
+  })
+})
+
+test('stopWorker refuses to stop a Windows worker whose recorded token changed', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    const worker = await spawnFakeWindowsWorker(dir, 'win-actual', 'graceful')
+    try {
+      await assert.rejects(
+        stopWorker({ ...worker.record, token: 'win-other' }, 300, 300),
+        /changed before it could be stopped/,
+      )
+      assert.equal(existsSync(stopPath({ token: 'win-other' })), false)
+      assert.equal(existsSync(stopPath(worker.record)), false)
+      assert.equal(await processIsRunning(worker.pid), true)
+    } finally {
+      await worker.killAndWait()
+    }
+  })
+})
+
+test('stopWorker refuses forced-kill escalation on Windows if a new worker replaces the record while waiting', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    const worker = await spawnFakeWindowsWorker(dir, 'win-before', 'ignore-stop')
+    const replacement = await spawnFakeWindowsWorker(dir, 'win-replaced', 'graceful')
+    await save(recordPath(worker.record.target), worker.record)
+    const stopper = stopWorker(worker.record, 1500, 2000)
+    stopper.catch(() => {})
+    try {
+      const until = Date.now() + 5000
+      while (!existsSync(worker.sawStopFile) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(existsSync(worker.sawStopFile), true)
+      await save(recordPath(worker.record.target), replacement.record)
+      await assert.rejects(stopper, /changed before it could be stopped/)
+      assert.equal(existsSync(stopPath(worker.record)), false)
       assert.equal(await processIsRunning(worker.pid), true)
       assert.equal(await processIsRunning(replacement.pid), true)
     } finally {

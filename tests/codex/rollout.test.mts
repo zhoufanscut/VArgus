@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, appendFile, rm, mkdir, readFile, utimes, realpath } from 'node:fs/promises'
+import { mkdtemp, writeFile, appendFile, rm, mkdir, readFile, readdir, utimes, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
@@ -10,11 +10,25 @@ import fs from 'node:fs'
 import zlib from 'node:zlib'
 import { syncBuiltinESMExports } from 'node:module'
 import { RolloutReader, findRollout, savedTranscript } from '../../src/hosts/codex/rollout.ts'
+import { codexRead } from '../../src/hosts/codex/read.ts'
 import { cachedModelDefault } from '../../src/hosts/codex/model-defaults.ts'
 import { FooterSettings } from '../../src/hosts/codex/footer.ts'
 import { codexLine } from '../../src/cli/codex/line.ts'
 import { resolveCodexOptions } from '../../src/hosts/codex/options.ts'
+import { processIsRunning } from '../../src/node/process.ts'
 import { makeTheme } from '../../src/theme/index.ts'
+
+async function withoutCodexOnPath<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const empty = join(dir, 'no-codex-bin')
+  await mkdir(empty, { recursive: true })
+  const priorPath = process.env.PATH
+  process.env.PATH = empty
+  try { return await fn() }
+  finally {
+    if (priorPath === undefined) delete process.env.PATH
+    else process.env.PATH = priorPath
+  }
+}
 
 const meta = { type: 'session_meta', payload: { id: 'thread-a', cwd: '/repo', timestamp: '2026-11-08T05:41:17Z' } }
 const amount = { input_tokens: 42424, cached_input_tokens: 40000, output_tokens: 777, total_tokens: 43201 }
@@ -66,7 +80,9 @@ test('rollout polling waits for complete UTF-8 JSONL records and selects the exa
     const file = join(dir, 'sessions', 'rollout-date-thread-a.jsonl')
     await writeFile(file, JSON.stringify(meta) + '\n')
     await writeFile(join(dir, 'sessions', 'rollout-date-thread-b.jsonl'), 'other conversation')
-    assert.equal(await findRollout(dir, 'thread-a'), await realpath(file))
+    assert.equal(await withoutCodexOnPath(dir, () => findRollout(dir, 'thread-a')), await realpath(file))
+    assert.deepEqual((await readdir(dir)).sort(), ['no-codex-bin', 'sessions'],
+      'offline rollout test must not invoke an installed codex binary against the fixture home')
     const r = new RolloutReader(file, 'thread-a', '/repo', dir)
     await r.poll()
     const text = JSON.stringify({ type: 'turn_context', payload: { model: 'model', cwd: '/repo/中文', effort: 'low' } }) + '\n'
@@ -757,7 +773,7 @@ test('RolloutReader replays .jsonl.zst with stat caching, paginated boundaries a
     const utf8Ctx = { type: 'turn_context', payload: { model: 'gpt-6.1-sol', cwd: '/repo/中文', effort: 'low' } }
     await writeFile(cleanZst, zlib.zstdCompressSync(Buffer.from(jsonl([first, utf8Ctx, count]))))
     assert.equal(await savedTranscript(dir, 'thread-a', cleanZst), await realpath(cleanZst))
-    assert.equal(await findRollout(dir, 'thread-a'), await realpath(cleanZst))
+    assert.equal(await withoutCodexOnPath(dir, () => findRollout(dir, 'thread-a')), await realpath(cleanZst))
 
     let defaultLookups = 0
     const reader = new RolloutReader(cleanZst, 'thread-a', '/repo', dir, async () => { defaultLookups++; return 'high' })
@@ -1079,6 +1095,49 @@ test('RolloutReader replays .jsonl.zst with stat caching, paginated boundaries a
   } finally {
     spy.mock.restore()
     syncBuiltinESMExports()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('codexRead fails fast when codex is absent and waits for forced shutdown on Windows', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-codex-read-'))
+  const priorPath = process.env.PATH
+  let childPid: number | undefined
+  try {
+    const startMissing = performance.now()
+    await assert.rejects(
+      withoutCodexOnPath(dir, () => codexRead('config/read', { includeLayers: false, cwd: dir }, dir, dir)),
+      /Could not read saved Codex data|ENOENT/,
+    )
+    assert.ok(performance.now() - startMissing < 900, 'missing codex must not wait for the 1 s Windows EOF grace timer')
+
+    if (process.platform === 'win32') {
+      const bin = join(dir, 'bin'), pidFile = join(dir, 'child.pid'), script = join(dir, 'fake-codex.cjs')
+      await mkdir(bin)
+      await writeFile(script, [
+        `const fs = require('node:fs'), rl = require('node:readline').createInterface({ input: process.stdin })`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))`,
+        `rl.on('line', line => {`,
+        `  const msg = JSON.parse(line)`,
+        `  if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: {} }))`,
+        `  else if (msg.id === 2) console.log(JSON.stringify({ id: msg.id, result: { ok: true } }))`,
+        `})`,
+        `setInterval(() => {}, 1000)`,
+      ].join('\n'))
+      await writeFile(join(bin, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+      process.env.PATH = bin + delimiter + (priorPath ?? '')
+      const reply = await codexRead('config/read', { includeLayers: false, cwd: dir }, dir, dir)
+      assert.deepEqual(reply, { ok: true })
+      childPid = Number((await readFile(pidFile, 'utf8')).trim())
+      assert.ok(Number.isInteger(childPid) && childPid > 0)
+      assert.equal(await processIsRunning(childPid), false, 'taskkill chain must have exited before codexRead returns')
+    }
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH
+    else process.env.PATH = priorPath
+    if (childPid && await processIsRunning(childPid)) {
+      await promisify(execFile)('taskkill.exe', ['/PID', String(childPid), '/T', '/F'], { windowsHide: true }).catch(() => {})
+    }
     await rm(dir, { recursive: true, force: true })
   }
 })

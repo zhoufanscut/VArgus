@@ -250,9 +250,11 @@ export function selectedView<T extends { thread: string; path?: string }>(screen
     }
     // The label can follow configurable items or be right-aligned beside the
     // native shortcuts after those items clear. Titles can contain backticks.
-    const label = [...footer.matchAll(
-      /(?:^| · | for (?:agents|shortcuts) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?\d+% context left)?$)/gm,
-    )].at(-1)
+    const shell = !!draft && composer.startsWith('! ')
+    const labelPattern = shell
+      ? /(?:^| · | for (?:agents|shortcuts) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?Shell mode)?$)/gm
+      : /(?:^| · | for (?:agents|shortcuts) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?\d+% context left)?$)/gm
+    const label = [...footer.matchAll(labelPattern)].at(-1)
     if (label?.[1] === 'Main [default]') return family.find(view => view.thread === root)
     if (label?.[2] && (footer.includes(' for agents') || composer.startsWith('› Viewing sub-agent') || draft)) {
       const matched = family.filter(v => v.path === label[2])

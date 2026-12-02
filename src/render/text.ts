@@ -5,14 +5,17 @@ export function cleanText(text: string): string {
 }
 
 // `~` for a `home` prefix of `cwd`; a home of `/` (or empty) never shortens.
-// In a Windows drive path (`C:\...`) `\` separates too; the rest of the path
-// keeps its own.
+// In a Windows drive path (`C:\...`) matching is case-insensitive across `/`
+// and `\`; the rest of the path keeps its own separators and casing.
 export function shortenHome(cwd: string, home: string | undefined): string {
   const drive = /^[A-Za-z]:/.test(home ?? '')
   const root = (home ?? '').replace(drive ? /[\\/]+$/ : /\/+$/, '')
-  if (root === '') return cwd
+  if (root === '' || cwd.length < root.length) return cwd
+  const matches = drive
+    ? cwd.slice(0, root.length).replaceAll('\\', '/').toLowerCase() === root.replaceAll('\\', '/').toLowerCase()
+    : cwd.startsWith(root)
   const next = cwd[root.length]
-  return cwd.startsWith(root) && (next === undefined || next === '/' || (drive && next === '\\'))
+  return matches && (next === undefined || next === '/' || (drive && next === '\\'))
     ? '~' + cwd.slice(root.length)
     : cwd
 }

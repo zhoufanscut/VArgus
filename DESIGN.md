@@ -94,7 +94,9 @@ on a live row. Width counts terminal columns. A host output can fit the result
 further, as OmO does at grapheme boundaries.
 
 The [folder fragment](src/render/fragments/folder.ts) measures the sanitized,
-home-shortened path before styling. Above `folderFoldThreshold` it folds to
+home-shortened path before styling (for Windows drive homes, prefix matching is
+case-insensitive across `/` and `\`, preserving the remainder's separators and
+casing). Above `folderFoldThreshold` it folds to
 `.../` and the last two components in full only when that drops at least one
 ancestor and is strictly shorter than the home-shortened path. The folded label
 can still exceed the threshold. At 16 columns `~/projects/payments/api` folds.
@@ -414,11 +416,13 @@ require `--pane`, and a non-default server requires `--socket`.
 
 A per-pane lock serializes controls. [State records](src/cli/codex/state.ts)
 hold the target, worker identity and recovery data under the OS temporary
-directory. Before signalling a worker, the control checks its PID and the
-private token in its command line. Stopping a worker sends `SIGTERM`, waits up
-to 6 s, and — after rechecking the same PID and token — escalates to `SIGKILL`
-(waiting up to 2 s) if it does not exit. Attachment ends through `off` or when the
-bound TUI exits.
+directory. Before stopping a worker, the control checks its PID and the
+private token in its command line. Stopping a worker requests graceful exit
+(`SIGTERM` on POSIX, or a token-scoped `.stop` file on Windows because
+`process.kill(..., 'SIGTERM')` calls `TerminateProcess` without running the
+worker's `finally` detach/cleanup), waits up to 6 s, and — after rechecking the
+same PID and token — escalates to `SIGKILL` (waiting up to 2 s) if it does not
+exit. Attachment ends through `off` or when the bound TUI exits.
 
 `reload` validates and replays the root transcript before replacing the worker.
 A recovery record retains the root, options and mode. Flags override retained
@@ -447,7 +451,8 @@ known children. An exact visible UUID can select a known log. The first-field
 exception for clipped footers requires a saved Thread ID in that position and
 a complete ID. Other positions require an unclipped footer with one UUID.
 `session-id` is the legacy alias of `thread-id`. Otherwise selection uses the
-complete contextual Main or agent-path label, with an empty primary composer
+complete contextual Main or agent-path label (including alongside `Shell mode`
+when the composer is in `! ` shell mode), with an empty primary composer
 as the root fallback. Labels in titles, ambiguous agent paths and clipped or
 foreign identifiers cannot establish a different thread.
 

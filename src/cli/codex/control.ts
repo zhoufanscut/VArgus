@@ -17,20 +17,27 @@ import { withControlLock } from '../lock.ts'
 import { startupControl, startupTarget, hasStartupState, startupSuppressed } from './startup.ts'
 import {
   backups, controlRoot, footerPath, footerRoot, json, recordPath, replyPath, requestPath, running,
-  sameTarget, save, workerVersion, type FooterBackup, type Running, type Spec,
+  sameTarget, save, stopPath, workerVersion, type FooterBackup, type Running, type Spec,
 } from './state.ts'
 
 type Recovery = { version: 1; spec: Spec }
 const recoveryPath = (target: Target) => recordPath(target) + '.reload'
 
-async function readRunning(file: string): Promise<Running | undefined> {
-  const r = await json<Running>(file)
-  if (!r || !running(r.pid)) return
+async function matchesWorker(current: Pick<Running, 'pid' | 'token'>): Promise<boolean> {
+  if (!running(current.pid)) return false
   // Retain the original token check when migrating a pre-follow worker.
   try {
-    const args = await applicationArguments(r.pid)
-    return args.includes('__row') && args.includes(`"token":"${r.token}"`) ? r : undefined
-  } catch (error) { if ((error as any).code !== 1) throw error }
+    const args = await applicationArguments(current.pid)
+    return args.includes('__row') && args.includes(`"token":"${current.token}"`)
+  } catch (error) {
+    if ((error as any).code !== 1) throw error
+    return false
+  }
+}
+
+async function readRunning(file: string): Promise<Running | undefined> {
+  const r = await json<Running>(file)
+  return r && await matchesWorker(r) ? r : undefined
 }
 
 export async function stopWorker(current: Running, termTimeoutMs = 6000, killTimeoutMs = 2000): Promise<void> {
@@ -43,21 +50,51 @@ export async function stopWorker(current: Running, termTimeoutMs = 6000, killTim
     }
     return true
   }
-  const signal = async (sig: 'SIGTERM' | 'SIGKILL', timeoutMs: number): Promise<boolean> => {
-    try { process.kill(current.pid, sig) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
-      return false
+  const checkForKill = async (): Promise<boolean> => {
+    const live = await readRunning(file)
+    if (live) {
+      if (live.pid !== current.pid || live.token !== current.token) {
+        throw new Error('VArgus helper changed before it could be stopped; retry.')
+      }
+      return true
     }
+    return matchesWorker(current)
+  }
+  const pollStillOwned = async (): Promise<boolean> => {
+    const live = await json<Running>(file)
+    if (!live) return matchesWorker(current)
+    if (live.pid !== current.pid || live.token !== current.token) return check()
+    return running(current.pid)
+  }
+  const waitStopped = async (timeoutMs: number): Promise<boolean> => {
     const until = Date.now() + timeoutMs
-    while (await check()) {
+    while (await pollStillOwned()) {
       if (Date.now() >= until) return true
       await delay(50)
     }
     return false
   }
+  const signal = async (sig: 'SIGTERM' | 'SIGKILL', timeoutMs: number): Promise<boolean> => {
+    try { process.kill(current.pid, sig) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      return false
+    }
+    return waitStopped(timeoutMs)
+  }
   if (!await check()) return
-  if (await signal('SIGTERM', termTimeoutMs) && await check() && await signal('SIGKILL', killTimeoutMs)) {
-    throw new Error('VArgus did not finish stopping; retry shortly.')
+  const stop = stopPath(current)
+  try {
+    // On Windows process.kill(..., 'SIGTERM') calls TerminateProcess immediately;
+    // request graceful shutdown via a token-scoped stop file first so the worker
+    // runs its finally detach/cleanup before escalating to a forced kill.
+    const aliveAfterGraceful = process.platform === 'win32'
+      ? (await save(stop, { pid: current.pid, token: current.token }), await waitStopped(termTimeoutMs))
+      : await signal('SIGTERM', termTimeoutMs)
+    if (aliveAfterGraceful && await checkForKill() && await signal('SIGKILL', killTimeoutMs)) {
+      throw new Error('VArgus did not finish stopping; retry shortly.')
+    }
+  } finally {
+    if (process.platform === 'win32') await rm(stop, { force: true })
   }
 }
 async function request(current: Running, action: 'on' | 'off'): Promise<Running | undefined> {

@@ -20,6 +20,7 @@ export const recordPath = (target: Target) => join(controlRoot(), createHash('sh
 export const footerRoot = () => join(controlRoot(), 'footers')
 export const footerPath = (target: Target, thread: string) => join(footerRoot(), createHash('sha256').update(JSON.stringify([target.socket, target.pane, target.pid, thread])).digest('hex') + '.json')
 export const requestPath = (r: { token: string }) => join(controlRoot(), r.token + '.request')
+export const stopPath = (r: { token: string }) => join(controlRoot(), r.token + '.stop')
 export const replyPath = (id: string) => join(controlRoot(), id + '.reply')
 export const sameTarget = (a: Target, b: Target) => a.socket === b.socket && a.pane === b.pane && a.pid === b.pid
 export async function json<T>(file: string): Promise<T | undefined> {

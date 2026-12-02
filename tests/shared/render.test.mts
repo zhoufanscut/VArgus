@@ -147,6 +147,8 @@ describe('render', () => {
     assert.equal(label('/var/work/company/platform/services/billing/api'), '.../billing/api')
     assert.equal(label('/work/company/services/payments/api-server'), '.../payments/api-server')
     assert.equal(label('C:\\Users\\u\\company\\platform\\payments\\api', 16, 'C:\\Users\\u'), '.../payments/api')
+    assert.equal(label('c:/users/u/proj', 24, 'C:\\Users\\u'), '~/proj')
+    assert.equal(label('c:/users/u/company/platform/payments/api', 16, 'C:\\Users\\u'), '.../payments/api')
     assert.equal(label('\\\\server\\shared\\platform\\payments\\api', 16), '.../payments/api')
     assert.equal(label('/a/long/directory/a\\b/api', 16), '.../a\\b/api')
     assert.equal(label('/work/company/abcdefghijklmnop/api', 16), '.../abcdefghijklmnop/api')

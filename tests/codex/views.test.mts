@@ -275,6 +275,38 @@ test('context percentages separated from an agent label retain draft identity', 
   assert.equal(selectedView(explicit, family, parent), undefined, 'a foreign ID still blocks Main fallback')
 })
 
+test('Shell mode drafts with contextual agent labels stay selected without admitting footer commands', () => {
+  const parent = 'parent', child = 'child', foreign = '01a10000-0000-0000-0000-000000000000'
+  const family = [{ thread: parent }, { thread: child, path: '/root/child' }]
+  const shellScreen = (footer: string, command = 'echo hi'): ViewScreen => ({
+    lines: ['', '\x1b[1;31m!\x1b[0m ' + command, '', '  ' + footer],
+    x: 2 + command.length, y: 1, visible: true, command: 'codex',
+  })
+  for (const label of ['Main [default]', '`/root/child`']) {
+    for (const separator of [' · ', '    ']) {
+      for (const notice of ['', ' · ⚠ 1 warning · \x1b[1mf2\x1b[0m to view', '    ⚠ 2 warnings · /warnings to view', ' · ⚠ 3 · ctrl+w', ' · ⚠ 4']) {
+        const current = shellScreen(label + separator + 'Shell mode' + notice)
+        assert.equal(selectedView(current, family, parent)?.thread, label === 'Main [default]' ? parent : child)
+        assert.equal(readingHold(current), undefined)
+        assert.equal(codexComposer(current, ''), false)
+        assert.equal(footerThread(current), undefined)
+        assert.deepEqual(footerCandidates(current), [])
+      }
+    }
+  }
+  assert.equal(selectedView(shellScreen('`/root/child` · Main [default] · Shell mode'), family, parent, 'none')?.thread, parent)
+  assert.equal(selectedView(shellScreen('`/root/unknown` · Shell mode'), family, parent), undefined)
+  assert.equal(readingHold(shellScreen('`/root/unknown` · Shell mode')), undefined)
+  assert.equal(selectedView(shellScreen('`/root/chi…` · Shell mode'), family, parent), undefined)
+  assert.equal(readingHold(shellScreen('`/root/chi…` · Shell mode')), undefined)
+  assert.equal(selectedView(shellScreen(foreign + ' · Main [default] · Shell mode'), family, parent), undefined)
+  assert.equal(selectedView(shellScreen('Shell mode'), family, parent), undefined)
+  assert.equal(readingHold(shellScreen('Shell mode')), 'draft')
+  // Outside Shell mode, a title ending in "Shell mode" cannot spoof a contextual label.
+  assert.equal(selectedView(screen('`/root/child` · Shell mode'), family, parent, 'none'), undefined)
+  assert.equal(selectedView(screen('Main [default] · Shell mode', 'Viewing sub-agent — direct input is disabled'), family, parent, 'none'), undefined)
+})
+
 test('descendants returns proper subtree views with cycle safety and excludes foreign roots', () => {
   const views = new Views('/unused', 'root')
   // Insert out of topological order to verify fixed-point closure.
