@@ -12,6 +12,7 @@ import { en } from '../../i18n/en.ts'
 import { OptionsPoller } from '../../node/options.ts'
 import { sameOptions } from '../../options.ts'
 import { TmuxOutput } from '../../outputs/tmux/client.ts'
+import { TMUX_PADDING } from '../../outputs/tmux/format.ts'
 import { PaneInput } from '../../outputs/tmux/input.ts'
 import { applicationTarget } from '../../outputs/tmux/target.ts'
 import { staleParts, type Part } from '../../render/freshness.ts'
@@ -94,6 +95,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
   let mode = spec.mode, selected: string | undefined, error: string | undefined
   let stopping = false, attached = false, optionsAt = 0, refreshAt = 0, renderAt = 0
   let lastConfirmed: string | undefined, readingError: string | undefined, configError: Error | undefined, published = ''
+  let lastOutputLine: string | undefined, lastOutputWidth: number | undefined, lastOutputAt = 0
   let lastReadings: { thread: string; label: string; readFailed: boolean; line: ReturnType<typeof codexLine> } | undefined
   let paused: Running['paused']
   let identity: 'first' | 'whole' | 'none' = 'none'
@@ -107,6 +109,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     if (!polled.changed) return
     if (!polled.ok) {
       configError = polled.error
+      lastOutputLine = undefined
       renderAt = 0
       return
     }
@@ -114,7 +117,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     configError = undefined
     const next = resolveCodexOptions(workerOptions(polled.options, {}, savedOverrides).options)
     if (sameOptions(options, next)) {
-      if (hadError) renderAt = 0
+      if (hadError) { lastOutputLine = undefined; renderAt = 0 }
       return
     }
     options = next
@@ -129,6 +132,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
       if (lastReadings && viewLine === lastReadings.line) updatedLast = true
     }
     if (lastReadings && !updatedLast) lastReadings.line.reconfigure(options, theme)
+    lastOutputLine = undefined
     renderAt = 0
   }
   const state = async (): Promise<Running> => ({ pid: process.pid, thread, transcript: spec.transcript, target, token: spec.token, version: workerVersion,
@@ -189,13 +193,17 @@ export async function rowWorker(spec: Spec): Promise<number> {
     const hold = lastReadings && !view ? readingHold(screen) : undefined
     if (mode !== 'on') paused = undefined
     if (!stopRequested() && mode === 'on' && (changed || Date.now() >= renderAt || !!hold !== !!paused)) {
-      renderAt = Date.now() + 1000
+      const renderStart = Date.now()
+      renderAt = renderStart + 1000
+      const getWidth = async () => screen.windowWidth !== undefined
+        ? Math.max(0, screen.windowWidth - TMUX_PADDING.length) : output.width()
       let line = ''
       let parts: readonly Part[] | undefined
       let width: number | undefined
+      const pauseChanged = !!hold !== !!paused
       paused = undefined
       if (configError && (view || (hold && lastReadings))) {
-        width = await output.width()
+        width = await getWidth()
         line = configErrorLine(configError, { t: theme, l: en, columns: width })
         parts = line ? [line] : []
         if (!view && lastReadings) paused = { thread: lastReadings.thread, label: lastReadings.label }
@@ -212,16 +220,17 @@ export async function rowWorker(spec: Spec): Promise<number> {
           const extraCounts = foldSubagents
             ? await foldDescendantCounts(views.descendants(view.thread), getReader)
             : undefined
-          width = await output.width()
+          width = await getWidth()
           parts = await viewLine.parts(width, extraCounts)
           line = joinParts(parts, theme)
           if (line) lastReadings = { thread: view.thread, label: cleanText(view.path ?? 'main'), line: viewLine, readFailed: false }
         } catch (e) {
           readingError = (e as Error).message
+          lastOutputLine = undefined
           if (lastReadings?.thread === view.thread) lastReadings.readFailed = true
         }
       } else if (hold && lastReadings) {
-        width = await output.width()
+        width = await getWidth()
         const frozenParts = lastReadings.line.pausedParts(width)
         if (frozenParts.length) {
           parts = frozenParts
@@ -235,11 +244,24 @@ export async function rowWorker(spec: Spec): Promise<number> {
       // Transient shell/popup frames must not discard a draft's saved readings.
       const keepFailedReading = attached && readingError && view && lastReadings?.thread === view.thread
       if (line) {
+        const newlyAttached = !attached
         if (!attached) { await output.attach(); attached = true }
-        await output.update(line, width, staleStyle, parts)
+        // On Windows psmux, skip redundant unchanged updates for up to 2 s while
+        // keeping the 5 s freshness deadline comfortably renewed.
+        const skipUnchanged = process.platform === 'win32' && !newlyAttached && !changed && !pauseChanged
+          && line === lastOutputLine && width === lastOutputWidth && renderStart < lastOutputAt + 2000
+        if (!skipUnchanged) {
+          await output.update(line, width, staleStyle, parts)
+          lastOutputLine = line
+          lastOutputWidth = width
+          lastOutputAt = renderStart
+        }
       } else if (attached && !keepFailedReading && codexComposer(screen, '')) {
-        await output.detach(); attached = false; lastReadings = undefined
-      } else if (attached && !keepFailedReading) await output.update('')
+        await output.detach(); attached = false; lastReadings = undefined; lastOutputLine = undefined; lastOutputAt = 0
+      } else if (attached && !keepFailedReading) {
+        await output.update('')
+        lastOutputLine = undefined; lastOutputAt = 0
+      }
       // Thread switches rebuild the terminal surface. Redraw once at a confirmed
       // identity transition, rather than repainting the full client every poll.
       if (view && lastConfirmed !== view.thread) {
@@ -276,15 +298,17 @@ export async function rowWorker(spec: Spec): Promise<number> {
           readingError = undefined
           if (mode === 'on') {
             footerSettings.reset(); optionsAt = 0; refreshAt = 0
-            suppressed.clear(); renderAt = 0
+            suppressed.clear(); lastOutputLine = undefined; lastOutputAt = 0; renderAt = 0
             if (!attached) { await output.attach(); attached = true }
-          } else if (attached) { await output.detach(); attached = false }
+          } else if (attached) { await output.detach(); attached = false; lastOutputLine = undefined; lastOutputAt = 0 }
           await step()
           await save(replyPath(request.id), await state())
         } catch (e) { await save(replyPath(request.id), { ...await state(), failed: (e as Error).message }) }
       } else await step()
       if (stopRequested() || (mode === 'restore' && !(await backups(target)).length)) break
-      for (let i = 0; i < 5 && !stopRequested() && running(target.pid); i++) await delay(50)
+      const steadyPoll = process.platform === 'win32' && mode === 'on' && attached && !!selected && suppressed.has(selected)
+      const ticks = steadyPoll ? 10 : 5
+      for (let i = 0; i < ticks && !stopRequested() && running(target.pid) && !existsSync(requestPath(spec)); i++) await delay(50)
     }
     return 0
   } finally {

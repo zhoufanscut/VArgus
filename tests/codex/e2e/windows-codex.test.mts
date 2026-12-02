@@ -1,12 +1,12 @@
 import { fixtureCheckout } from '../../checkout.mts'
+import { withIsolatedWindowsProfile } from '../../native-fixture.mts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, writeFile, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { applicationProcesses } from '../../../src/outputs/tmux/process.ts'
@@ -23,10 +23,10 @@ async function waitForStatus(run: (...args: string[]) => Promise<string>, status
   assert.equal(await run('show-options', '-v', 'status'), status)
 }
 test('Windows psmux preserves existing custom rows and renders, reloads and restores official Codex', { skip: !windows, timeout: 120000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-test-'))
+  await withIsolatedWindowsProfile('vargus-windows-test-', async ({ dir, tmp: temporary, onCleanup }) => {
   const checkout = await fixtureCheckout(dir)
-  const home = join(dir, 'codex'), project = join(dir, 'project'), temporary = join(dir, 'tmp')
-  for (const folder of [home, project, temporary]) await mkdir(folder)
+  const home = join(dir, 'codex'), project = join(dir, 'project')
+  for (const folder of [home, project]) await mkdir(folder)
   let posts = 0
   const provider = createServer(async (req, res) => {
     if (req.method !== 'POST') { res.end('{}'); return }
@@ -44,6 +44,10 @@ test('Windows psmux preserves existing custom rows and renders, reloads and rest
     res.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
   })
   provider.listen(0, '127.0.0.1'); await once(provider, 'listening')
+  onCleanup(async () => {
+    provider.closeAllConnections()
+    await new Promise<void>(done => provider.close(() => done()))
+  })
   const port = (provider.address() as { port: number }).port
   const config = `model = "gpt-6.1-sol"
 model_provider = "local_mock"
@@ -87,7 +91,8 @@ trust_level = "trusted"
     { cwd: project, windowsHide: true, env: { ...env, VARGUS_CLI_MAIN: '1', CODEX_THREAD_ID: thread }, timeout: 25000 })
   const rawRow = async () => { try { return await run('show-options', '-p', '-v', '-t', pane, '@vargus_line') } catch { return '' } }
   const row = async () => (await rawRow()).replace(/#\[[^\]]*\]/g, '')
-  try {
+  onCleanup(async () => { await run('kill-server') })
+  onCleanup(async () => { if (thread) await control('off') })
     // Trust bypass is confined to this isolated home and these vetted test hooks.
     const script = `& codex --no-daemon --no-alt-screen --dangerously-bypass-hook-trust -C ${quote(project)}`
     await run('new-session', '-d', '-s', 'test', '-x', '180', '-y', '45',
@@ -139,6 +144,8 @@ trust_level = "trusted"
     const first = new TmuxOutput(socket, pane, join(dir, 'owners'))
     const other = await run('new-window', '-d', '-P', '-F', '#{pane_id}')
     const second = new TmuxOutput(socket, other, join(dir, 'owners'))
+    onCleanup(() => first.detach())
+    onCleanup(() => second.detach())
     await first.attach(); await second.attach(); await first.detach()
     assert.equal(await run('show-options', '-v', 'status'), 'on')
     const otherWindow = await run('display-message', '-p', '-t', other, '#{window_id}')
@@ -148,10 +155,5 @@ trust_level = "trusted"
     await second.detach()
     assert.equal(await run('show-options', '-v', 'status'), 'on')
     console.log(JSON.stringify({ windowsNative: true, thread, pane, postsBeforeControls: afterPrompt, postsAfterControls: posts, originalRow: before.status_format[0] }))
-  } finally {
-    if (thread) await control('off').catch(() => {})
-    await run('kill-server').catch(() => {})
-    provider.closeAllConnections(); await new Promise<void>(done => provider.close(() => done()))
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  })
 })

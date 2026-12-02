@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -12,6 +12,7 @@ import { applicationProcesses, applicationArguments } from '../../../src/outputs
 import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
 import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { REFRESH_GRACE_MS } from '../../../src/render/freshness.ts'
+import { removeNativeFixture, snapshotWindowsFixture, withIsolatedWindowsProfile } from '../../native-fixture.mts'
 
 const exec = promisify(execFile)
 const windows = process.platform === 'win32'
@@ -20,6 +21,21 @@ async function waitForStatus(run: (...args: string[]) => Promise<string>, status
   while (await run('show-options', '-v', 'status') !== status && Date.now() < until) await delay(50)
   assert.equal(await run('show-options', '-v', 'status'), status)
 }
+async function withPsmuxServer(prefix: string, fn: (ctx: {
+  dir: string
+  socket: string
+  run: (...args: string[]) => Promise<string>
+  onCleanup: (action: () => Promise<void>) => void
+}) => Promise<void>): Promise<void> {
+  await withIsolatedWindowsProfile(prefix, async ({ dir, onCleanup }) => {
+    const socket = join(dir, 'server')
+    const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
+      { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
+    onCleanup(async () => { await run('kill-server') })
+    await fn({ dir, socket, run, onCleanup })
+  })
+}
+
 test('Windows process queries identify a real Node PID and its JSON worker token', { skip: !windows }, async () => {
   assert.equal((await applicationProcesses()).find(p => p.pid === process.pid)?.command, 'node')
   const token = 'windows-native-token'
@@ -32,12 +48,34 @@ test('Windows process queries identify a real Node PID and its JSON worker token
   } finally { const exit = once(child, 'exit'); child.kill(); await exit }
 })
 
-test('Windows psmux refresh survives tty client names while retaining rendered readings', { skip: !windows, timeout: 15000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-refresh-test-')), socket = join(dir, 'server')
-  const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-    { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.trimEnd()
-  let output: TmuxOutput | undefined
+test('Windows CIM fixture cleanup retains directories with live owned processes and removes them after exit', { skip: !windows, timeout: 20000 }, async () => {
+  const { spawn } = await import('node:child_process')
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-cim-test-'))
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', dir], { windowsHide: true })
   try {
+    const tracked = await snapshotWindowsFixture(dir)
+    assert.ok(tracked.some(p => p.pid === child.pid), `expected child PID ${child.pid} in ${JSON.stringify(tracked)}`)
+    await assert.rejects(removeNativeFixture(dir, { tracked, timeoutMs: 250 }), /Retained fixture .* with live processes/)
+    assert.equal(await stat(dir).then(() => true, () => false), true, 'fixture dir must be retained while child is alive')
+    const exit = once(child, 'exit')
+    child.kill()
+    await exit
+    await removeNativeFixture(dir, { tracked })
+    assert.equal(await stat(dir).then(() => true, () => false), false, 'fixture dir must be removed after confirmed exit')
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit')
+      child.kill()
+      await exit.catch(() => {})
+    }
+    if (await stat(dir).then(() => true, () => false)) {
+      await removeNativeFixture(dir).catch(() => {})
+    }
+  }
+})
+
+test('Windows psmux refresh survives tty client names while retaining rendered readings', { skip: !windows, timeout: 25000 }, async () => {
+  await withPsmuxServer('vargus-windows-refresh-test-', async ({ dir, socket, run, onCleanup }) => {
     await run('new-session', '-d', '-s', 'test')
     const pane = await run('display-message', '-p', '#{pane_id}')
     const hooksBefore = await run('show-hooks')
@@ -49,7 +87,8 @@ test('Windows psmux refresh survives tty client names while retaining rendered r
         return super.command(...args)
       }
     }
-    output = new TtyClientOutput(socket, pane, join(dir, 'state'))
+    const output = new TtyClientOutput(socket, pane, join(dir, 'state'))
+    onCleanup(() => output.detach())
     await output.attach()
     for (const reading of ['FIRST READING', 'SECOND READING']) {
       await output.update(reading)
@@ -66,19 +105,11 @@ test('Windows psmux refresh survives tty client names while retaining rendered r
     await output.detach()
     assert.equal(await run('show-options', '-v', 'status'), 'on')
     assert.equal(await run('show-hooks'), hooksBefore)
-  } finally {
-    await output?.detach().catch(() => {})
-    await run('kill-server').catch(() => {})
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  })
 })
 
 test('Windows built-in bar keeps session/window/right information below the VArgus header and restores scalar options', { skip: !windows, timeout: 40000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-order-test-')), socket = join(dir, 'server')
-  const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-    { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
-  let output: TmuxOutput | undefined
-  try {
+  await withPsmuxServer('vargus-windows-order-test-', async ({ dir, socket, run, onCleanup }) => {
     await run('new-session', '-d', '-s', 'test', '-n', 'ORIGINAL WINDOW', '-x', '160', '-y', '40')
     const pane = await run('display-message', '-p', '#{pane_id}')
     const window = await run('display-message', '-p', '#{window_id}')
@@ -86,7 +117,8 @@ test('Windows built-in bar keeps session/window/right information below the VArg
     await run('set-option', 'status-right', 'RIGHT %H:%M')
     await run('set-option', 'status-left-length', '30')
     await run('set-option', 'status-right-length', '30')
-    output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    onCleanup(() => output.detach())
     await output.attach(); await output.update('VARGUS HEADER')
     let frame = JSON.parse(await run('dump-state'))
     assert.ok(frame.status_left.includes('VARGUS HEADER'))
@@ -129,20 +161,12 @@ test('Windows built-in bar keeps session/window/right information below the VArg
     assert.equal(await run('show-options', '-v', 'status-left'), 'USER NEW LEFT')
     frame = JSON.parse(await run('dump-state'))
     assert.equal(frame.status_lines, 1)
-  } finally {
-    await output?.detach().catch(() => {})
-    await run('kill-server').catch(() => {})
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  })
 })
 
 for (const layout of ['scalar', 'custom', 'multi', 'hidden']) {
 test(`Windows ${layout} window heights follow owners while preserving custom rows, hooks and newer settings`, { skip: !windows, timeout: 45000 }, async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-switch-test-')), socket = join(dir, 'server')
-    const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-      { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
-    const outputs: TmuxOutput[] = []
-    try {
+  await withPsmuxServer('vargus-windows-switch-test-', async ({ dir, socket, run, onCleanup }) => {
       await run('new-session', '-d', '-s', 'test', '-n', 'OWNED')
       const pane = await run('display-message', '-p', '#{pane_id}')
       const window = await run('display-message', '-p', '#{window_id}')
@@ -159,7 +183,8 @@ test(`Windows ${layout} window heights follow owners while preserving custom row
       const normal = layout === 'multi' ? 2 : 1
       await run('set-hook', 'after-select-window', 'set-option @user_hook BEFORE')
       await run('set-hook', '-a', 'after-select-window', 'set-option @user_second "two words"')
-      const first = new TmuxOutput(socket, pane, join(dir, 'state')); outputs.push(first)
+      const first = new TmuxOutput(socket, pane, join(dir, 'state'))
+      onCleanup(() => first.detach())
       await first.attach(); await first.update('FIRST')
       assert.equal(JSON.parse(await run('dump-state')).status_lines, height)
       // A newly selected window must shrink before any helper update.
@@ -185,7 +210,8 @@ test(`Windows ${layout} window heights follow owners while preserving custom row
       // Ownership anywhere in the window keeps its row, even on another pane.
       await run('split-window', '-h', '-t', pane)
       assert.equal(JSON.parse(await run('dump-state')).status_lines, height)
-      const second = new TmuxOutput(socket, plain, join(dir, 'state')); outputs.push(second)
+      const second = new TmuxOutput(socket, plain, join(dir, 'state'))
+      onCleanup(() => second.detach())
       await second.attach(); await second.update('SECOND')
       await run('select-window', '-t', plainWindow)
       await waitForStatus(run, String(height))
@@ -216,21 +242,13 @@ test(`Windows ${layout} window heights follow owners while preserving custom row
       assert.equal(await run('show-options', '-v', 'status'), '4')
       assert.equal(await run('show-options', '-v', 'status-left'), 'NEW LEFT')
       assert.equal(await run('show-options', '-v', 'status-right'), 'NEW RIGHT')
-    } finally {
-      for (const output of outputs) await output.detach().catch(() => {})
-      await run('kill-server').catch(() => {})
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-    }
+  })
 })
 }
 
 test('Windows hook restoration preserves literal indexed names beside real command vectors', { skip: !windows, timeout: 40000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-hooks-test-')), socket = join(dir, 'server')
-  const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-    { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
-  const normalized = (text: string) => text.split('\n').filter(Boolean).sort()
-  let output: TmuxOutput | undefined
-  try {
+  await withPsmuxServer('vargus-windows-hooks-test-', async ({ dir, socket, run, onCleanup }) => {
+    const normalized = (text: string) => text.split('\n').filter(Boolean).sort()
     await run('new-session', '-d', '-s', 'test')
     const pane = await run('display-message', '-p', '#{pane_id}')
     await run('set-hook', 'after-select-window', 'set-option @user USER')
@@ -241,7 +259,8 @@ test('Windows hook restoration preserves literal indexed names beside real comma
       await run('set-hook', `${event}[${event === 'after-select-pane' ? 2 : 0}]`, 'set-option @literal LITERAL')
     }
     const original = normalized(await run('show-hooks'))
-    output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    onCleanup(() => output.detach())
     await output.attach(); await output.update('HOOK OWNER')
     assert.match(await run('show-hooks'), /select-rows\.mjs/)
     await output.detach()
@@ -252,20 +271,12 @@ test('Windows hook restoration preserves literal indexed names beside real comma
     await run('select-window', '-t', window)
     await delay(700)
     assert.deepEqual(normalized(await run('show-hooks')), original)
-  } finally {
-    await output?.detach().catch(() => {})
-    await run('kill-server').catch(() => {})
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  })
 })
 
 test('Windows updates publish only changed cells in one batch without forced refresh and keep shell formatters asynchronous', { skip: !windows, timeout: 90000 }, async t => {
   for (const scenario of ['steady', 'shell', 'bare-alias', 'separator']) {
-    const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-diff-test-')), socket = join(dir, 'server')
-    const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-      { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
-    let output: TmuxOutput | undefined
-    try {
+    await withPsmuxServer('vargus-windows-diff-test-', async ({ dir, socket, run, onCleanup }) => {
       await run('new-session', '-d', '-s', 'test', '-n', 'STABLE WINDOW', '-x', '160', '-y', '40')
       const pane = await run('display-message', '-p', '#{pane_id}')
       const session = await run('display-message', '-p', '#{session_id}')
@@ -283,24 +294,25 @@ test('Windows updates publish only changed cells in one batch without forced ref
           return super.command(...args)
         }
       }
-      const counted = output = new CountedOutput(socket, pane, join(dir, 'state'))
+      const counted = new CountedOutput(socket, pane, join(dir, 'state'))
+      onCleanup(() => counted.detach())
       if (scenario === 'steady') {
         await run('set-option', 'status-right', 'RIGHT CONSTANT')
-        await output.attach()
+        await counted.attach()
         let now = Date.now()
         const clock = t.mock.method(Date, 'now', () => now)
         try {
-          await output.update('UNCHANGED HEADER')
+          await counted.update('UNCHANGED HEADER')
           const before = counted.mutations, refreshes = counted.refreshes
-          await output.update('UNCHANGED HEADER')
+          await counted.update('UNCHANGED HEADER')
           assert.equal(counted.mutations, before, JSON.stringify(counted.mutationArgs.slice(before)))
           assert.equal(counted.refreshes, refreshes)
           now += 1000
-          await output.update('UNCHANGED HEADER')
+          await counted.update('UNCHANGED HEADER')
           assert.equal(counted.mutations, before + 1, 'renew only the deadline across a Unix-second boundary')
           assert.deepEqual(counted.mutationArgs[before], ['set-option', '-p', '-t', `${session}:${pane}`, '@vargus_header_deadline', String(Math.ceil((now + REFRESH_GRACE_MS) / 1000))])
           assert.equal(counted.refreshes, refreshes)
-          await output.update('CHANGED HEADER')
+          await counted.update('CHANGED HEADER')
           assert.equal(counted.mutations, before + 2, 'publish changed values in one command batch')
           const batch = counted.mutationArgs[before + 1]
           assert.equal(batch?.filter(arg => arg === 'set-option').length, 2, JSON.stringify(batch))
@@ -316,8 +328,8 @@ test('Windows updates publish only changed cells in one batch without forced ref
         const configured = scenario === 'bare-alias' ? '#{E:shell_value}' : format
         const option = scenario === 'separator' ? 'window-status-separator' : 'status-right'
         await run('set-option', '-g', option, configured)
-        await output.attach()
-        await output.update('HEADER WITH SLOW ORIGINAL FORMATTER')
+        await counted.attach()
+        await counted.update('HEADER WITH SLOW ORIGINAL FORMATTER')
         assert.equal(await run('show-options', '-v', 'status-left'), '[#S] ')
         assert.equal(await run('show-options', '-v', option), configured)
         const ownedWindow = await run('display-message', '-p', '#{window_id}')
@@ -327,28 +339,20 @@ test('Windows updates publish only changed cells in one batch without forced ref
         await waitForStatus(run, '2')
         assert.equal(await run('show-options', '-v', option), configured)
         // A later edit gets the same safe fallback before template evaluation.
-        await output.detach()
+        await counted.detach()
         await run('set-option', '-g', option, 'PLAIN')
-        await output.attach(); await output.update('TOP HEADER')
+        await counted.attach(); await counted.update('TOP HEADER')
         await run('set-option', '-g', option, configured)
-        await output.update('HEADER AFTER CONFIGURATION CHANGE')
+        await counted.update('HEADER AFTER CONFIGURATION CHANGE')
         assert.equal(await run('show-options', '-v', 'status-left'), '[#S] ')
       }
-    } finally {
-      await output?.detach().catch(() => {})
-      await run('kill-server').catch(() => {})
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-    }
+    })
   }
 })
 
 test('Windows preserves expanded-empty custom slots and retries a partially assigned owned slot', { skip: !windows, timeout: 40000 }, async () => {
   for (const scenario of ['custom', 'partial']) {
-    const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-slot-test-')), socket = join(dir, 'server')
-    const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-      { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.trimEnd()
-    let output: TmuxOutput | undefined
-    try {
+    await withPsmuxServer('vargus-windows-slot-test-', async ({ dir, socket, run, onCleanup }) => {
       await run('new-session', '-d', '-s', 'test')
       const pane = await run('display-message', '-p', '#{pane_id}')
       if (scenario === 'custom') {
@@ -356,7 +360,8 @@ test('Windows preserves expanded-empty custom slots and retries a partially assi
         await run('set-option', '@future', 'POSITIVE CONTROL')
         assert.equal(JSON.parse(await run('dump-state')).status_format[1], 'POSITIVE CONTROL')
         await run('set-option', '@future', '')
-        output = new TmuxOutput(socket, pane, join(dir, 'state'))
+        const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+        onCleanup(() => output.detach())
         await assert.rejects(output.attach(), /existing inactive status slot/)
         await run('set-option', '@future', 'PRESERVED ORIGINAL EXPRESSION')
         assert.equal(JSON.parse(await run('dump-state')).status_format[1], 'PRESERVED ORIGINAL EXPRESSION')
@@ -373,7 +378,8 @@ test('Windows preserves expanded-empty custom slots and retries a partially assi
         await assert.rejects(new InterruptedOutput(socket, pane, join(dir, 'state')).attach(), /CONTROLLED SETUP INTERRUPTION/)
         assert.equal(await run('show-options', '-v', 'status'), 'on')
         assert.deepEqual(await Promise.all(scalars.map(option => run('show-options', '-v', option))), before)
-        output = new TmuxOutput(socket, pane, join(dir, 'state'))
+        const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+        onCleanup(() => output.detach())
         await output.attach(); await output.update('RETRIED OWNED ROW'); await output.detach()
         assert.equal(await run('show-options', '-v', 'status'), 'on')
         // A later edit can also expand empty. It must survive shutdown
@@ -384,27 +390,20 @@ test('Windows preserves expanded-empty custom slots and retries a partially assi
         await run('set-option', '@future', 'PRESERVED USER EDIT')
         assert.equal(JSON.parse(await run('dump-state')).status_format[1], 'PRESERVED USER EDIT')
       }
-    } finally {
-      await output?.detach().catch(() => {})
-      await run('kill-server').catch(() => {})
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-    }
+    })
   }
 })
 
-test('Windows window-local bar formats and styles retain native rendering before attachment and after later edits', { skip: !windows, timeout: 20000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-local-test-')), socket = join(dir, 'server')
-  const run = async (...args: string[]) => (await exec('tmux', ['-S', socket, ...args],
-    { windowsHide: true, env: { ...process.env, TMUX: '' } })).stdout.replace(/\r?\n$/, '')
-  let output: TmuxOutput | undefined
-  try {
+test('Windows window-local bar formats and styles retain native rendering before attachment and after later edits', { skip: !windows, timeout: 30000 }, async () => {
+  await withPsmuxServer('vargus-windows-local-test-', async ({ dir, socket, run, onCleanup }) => {
     await run('new-session', '-d', '-s', 'test', '-n', 'LOCAL WINDOW')
     const pane = await run('display-message', '-p', '#{pane_id}')
     const window = await run('display-message', '-p', '#{window_id}')
     await run('set-window-option', '-t', window, 'automatic-rename', 'off')
     const left = await run('show-options', '-v', 'status-left')
     await run('set-window-option', '-t', window, 'window-status-current-format', 'CUSTOM LOCAL #W')
-    output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+    onCleanup(() => output.detach())
     await output.attach(); await output.update('APPENDED HEADER')
     assert.equal(await run('show-options', '-v', 'status-left'), left)
     let frame = JSON.parse(await run('dump-state'))
@@ -424,11 +423,7 @@ test('Windows window-local bar formats and styles retain native rendering before
     assert.match(frame.status_format[1], /LATER APPENDED HEADER/)
     await output.detach()
     assert.equal(await run('show-options', '-v', 'status'), 'on')
-  } finally {
-    await output?.detach().catch(() => {})
-    await run('kill-server').catch(() => {})
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  }
+  })
 })
 
 async function withIsolatedPsmuxProfile(prefix: string, fn: (ctx: {
@@ -436,56 +431,20 @@ async function withIsolatedPsmuxProfile(prefix: string, fn: (ctx: {
   home: string
   tmp: string
   run: (...args: string[]) => Promise<string>
+  onCleanup: (action: () => Promise<void>) => void
 }) => Promise<void>): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
-  const home = join(dir, 'home')
-  const tmp = join(dir, 'tmp')
-  await mkdir(home, { recursive: true })
-  await mkdir(tmp, { recursive: true })
-  const saved = {
-    USERPROFILE: process.env.USERPROFILE,
-    HOME: process.env.HOME,
-    HOMEDRIVE: process.env.HOMEDRIVE,
-    HOMEPATH: process.env.HOMEPATH,
-    TEMP: process.env.TEMP,
-    TMP: process.env.TMP,
-    TMPDIR: process.env.TMPDIR,
-    TMUX: process.env.TMUX,
-    TMUX_PANE: process.env.TMUX_PANE,
-    VOLTA_HOME: process.env.VOLTA_HOME,
-  }
-  if (!process.env.VOLTA_HOME && process.env.LOCALAPPDATA) {
-    process.env.VOLTA_HOME = join(process.env.LOCALAPPDATA, 'Volta')
-  }
-  process.env.USERPROFILE = home
-  process.env.HOME = home
-  process.env.HOMEDRIVE = home.slice(0, 2)
-  process.env.HOMEPATH = home.slice(2)
-  process.env.TEMP = tmp
-  process.env.TMP = tmp
-  process.env.TMPDIR = tmp
-  process.env.TMUX = ''
-  process.env.TMUX_PANE = ''
-  const run = async (...args: string[]) => (await exec('tmux', args, { windowsHide: true, timeout: 10000 })).stdout.replace(/\r?\n$/, '')
-  try {
-    await fn({ dir, home, tmp, run })
-  } finally {
-    for (const session of ['alpha', 'beta']) await run('kill-session', '-t', session).catch(() => {})
-    await run('kill-server').catch(() => {})
-    await delay(800)
-    for (const [key, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
-  }
+  await withIsolatedWindowsProfile(prefix, async ({ dir, home, tmp, onCleanup }) => {
+    const run = async (...args: string[]) => (await exec('tmux', args, { windowsHide: true, timeout: 10000 })).stdout.replace(/\r?\n$/, '')
+    onCleanup(async () => {
+      for (const session of ['alpha', 'beta']) await run('kill-session', '-t', session).catch(() => {})
+      await run('kill-server').catch(() => {})
+    })
+    await fn({ dir, home, tmp, run, onCleanup })
+  })
 }
 
 test('Windows multi-session psmux isolates status bars, hooks, snapshots and send-keys across concurrent sessions', { skip: !windows, timeout: 60000 }, async () => {
-  await withIsolatedPsmuxProfile('vargus-windows-multi-test-', async ({ dir, run }) => {
-    let alphaOut: TmuxOutput | undefined
-    let betaOut: TmuxOutput | undefined
-    try {
+  await withIsolatedPsmuxProfile('vargus-windows-multi-test-', async ({ dir, run, onCleanup }) => {
       await run('new-session', '-d', '-s', 'alpha', '-n', 'W_ALPHA', '-x', '120', '-y', '30')
       await run('split-window', '-h', '-t', 'alpha')
       await run('new-session', '-d', '-s', 'beta', '-n', 'W_BETA', '-x', '100', '-y', '25')
@@ -497,8 +456,10 @@ test('Windows multi-session psmux isolates status bars, hooks, snapshots and sen
       assert.notEqual(alphaSid, betaSid)
 
       const stateRoot = join(dir, 'state')
-      alphaOut = new TmuxOutput(sock, '%1', stateRoot, alphaSid)
-      betaOut = new TmuxOutput(sock, '%1', stateRoot, betaSid)
+      const alphaOut = new TmuxOutput(sock, '%1', stateRoot, alphaSid)
+      const betaOut = new TmuxOutput(sock, '%1', stateRoot, betaSid)
+      onCleanup(() => alphaOut.detach())
+      onCleanup(() => betaOut.detach())
 
       // Make %1 active for the status_left header checks (split-window made %2 active).
       await run('-S', sock, 'select-pane', '-t', `${alphaSid}:@1.%1`)
@@ -550,17 +511,11 @@ test('Windows multi-session psmux isolates status bars, hooks, snapshots and sen
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), 'on')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status-left'), '[#S] ')
       assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /select-rows\.mjs/)
-    } finally {
-      await alphaOut?.detach().catch(() => {})
-      await betaOut?.detach().catch(() => {})
-    }
   })
 })
 
 test('Windows vargus tmux-reset resolves canonical socket and session inside a default psmux pane without disturbing another session', { skip: !windows, timeout: 60000 }, async () => {
-  await withIsolatedPsmuxProfile('vargus-windows-reset-test-', async ({ dir, run }) => {
-    let betaOut: TmuxOutput | undefined
-    try {
+  await withIsolatedPsmuxProfile('vargus-windows-reset-test-', async ({ dir, run, onCleanup }) => {
       await run('new-session', '-d', '-s', 'alpha', '-x', '120', '-y', '30')
       await run('new-session', '-d', '-s', 'beta', '-x', '120', '-y', '30')
       const rows = (await run('list-panes', '-a', '-F', '#{socket_path}|#{session_id}|#{session_name}|#{window_id}|#{pane_id}')).split('\n').filter(Boolean)
@@ -577,7 +532,8 @@ test('Windows vargus tmux-reset resolves canonical socket and session inside a d
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), '2')
 
       // Keep a live attachment in beta while resetting alpha.
-      betaOut = new TmuxOutput(sock, '%1', undefined, betaSid)
+      const betaOut = new TmuxOutput(sock, '%1', undefined, betaSid)
+      onCleanup(() => betaOut.detach())
       await betaOut.attach()
       await betaOut.update('LIVE BETA')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2')
@@ -605,8 +561,5 @@ test('Windows vargus tmux-reset resolves canonical socket and session inside a d
       assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2', 'resetting alpha must not disturb beta')
       assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /LIVE BETA/)
-    } finally {
-      await betaOut?.detach().catch(() => {})
-    }
   })
 })

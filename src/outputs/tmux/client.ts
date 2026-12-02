@@ -33,6 +33,55 @@ const NATIVE_LEFT_LENGTH = '65535'
 const NATIVE_PRESENT = '#{m/r:[^ ],#{P:#{@vargus_owner}}}'
 const nativeQuote = (value: string) => '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"'
 const powershellQuote = (value: string) => "'" + value.replaceAll("'", "''") + "'"
+const NATIVE_APPEND_ROOTS = ['status-left', 'status-right', 'window-status-format', 'window-status-current-format',
+  'window-status-separator', 'status-left-style', 'status-right-style', 'window-status-style',
+  'window-status-current-style', 'window-status-bell-style', 'window-status-activity-style', 'window-status-last-style']
+
+type NativeSnapshot = {
+  options: Map<string, string>
+  windowGlobal: Map<string, string>
+  windows: string[]
+  present: boolean
+  windowWidth: number
+}
+
+function parseOptionLines(text: string, stripOuterQuotes: boolean): Map<string, string> {
+  const options = new Map<string, string>()
+  for (const line of text.split(/\r?\n/)) {
+    const at = line.indexOf(' ')
+    if (at <= 0) continue
+    const raw = line.slice(at + 1)
+    const value = stripOuterQuotes && raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')
+      ? raw.slice(1, -1) : raw
+    options.set(line.slice(0, at), value)
+  }
+  return options
+}
+
+function nativeHeightChanges(native: NonNullable<State['native']>, options: Map<string, string>, present: boolean): [string, string][] {
+  const changes: [string, string][] = []
+  const current = options.get('status') ?? ''
+  const active = String(native.index + 1)
+  if (current === native.status || current === active) {
+    const desired = present ? active : native.status
+    if (current !== desired) changes.push(['status', desired])
+  }
+  const base = native.base
+  if (base && (options.get('@vargus_native_layout') ?? '') === base.sharedMark) {
+    // Restore the actual native scalar bar in plain windows. Rebuilding it
+    // with format trimming would count style markup as visible characters.
+    for (const [option, original, applied] of [
+      ['status-left', base.left, base.appliedHeader ?? '#{@vargus_header}'],
+      ['status-left-length', base.leftLength, NATIVE_LEFT_LENGTH],
+      ['status-right-length', base.rightLength, '0'],
+    ]) {
+      const value = options.get(option!) ?? ''
+      const desired = present ? applied! : original!
+      if ((value === original || value === applied) && value !== desired) changes.push([option!, desired])
+    }
+  }
+  return changes
+}
 
 // Session options are shared, but content belongs to the active pane. A short
 // filesystem lock serializes launches/exits from separate VArgus processes.
@@ -173,30 +222,71 @@ export class TmuxOutput {
     return writeFile(join(this.directory, 'state.json'), JSON.stringify(state), { mode: 0o600 })
   }
 
-  private async nativeAppendRequired(left: string): Promise<boolean> {
-    const options = new Map<string, string>()
-    const add = (text: string) => {
-      for (const line of text.split('\n')) {
-        const at = line.indexOf(' ')
-        if (at > 0) options.set(line.slice(0, at), line.slice(at + 1))
+  private async nativeOptionsSnapshot(mode: 'full' | 'session' | 'status'): Promise<NativeSnapshot> {
+    const tag = randomUUID().replaceAll('-', '').slice(0, 12)
+    const winPrefix = `__vargus_win_${tag}__`
+    const metaPrefix = `__vargus_meta_${tag}__|`
+    const args: string[] = []
+    const push = (...cmd: string[]) => { if (args.length) args.push(';'); args.push(...cmd) }
+    if (mode !== 'status') push('show-options', ...this.sessionArgs())
+    if (mode === 'full') {
+      // Place list-windows between session and global-window listings so both
+      // sections split cleanly without adding an extra separator command.
+      push('list-windows', ...this.sessionArgs(), '-F', `${winPrefix}#{window_id}`)
+      push('show-options', '-w', '-g', ...this.sessionArgs())
+    }
+    push('display-message', '-p', ...this.sessionArgs(), `${metaPrefix}${NATIVE_PRESENT}|#{window_width}`)
+    // psmux 3.4.0's show-options listing flattens numeric status heights (2..5)
+    // to "status on"; show-options -v status returns the exact value.
+    push('show-options', '-v', ...this.sessionArgs(), 'status')
+    const text = await this.command(...args)
+    const sessionLines: string[] = []
+    const windowGlobalLines: string[] = []
+    const windows: string[] = []
+    let sawWindow = false
+    let sawMeta = false
+    let present = false
+    let windowWidth = 0
+    let status: string | undefined
+    for (const line of text.split(/\r?\n/)) {
+      if (sawMeta) {
+        if (line) { status = line; break }
+      } else if (line.startsWith(metaPrefix)) {
+        sawMeta = true
+        const parts = line.slice(metaPrefix.length).split('|')
+        present = parts[0] === '1'
+        windowWidth = Number(parts[1])
+      } else if (mode === 'full' && line.startsWith(winPrefix)) {
+        sawWindow = true
+        const id = line.slice(winPrefix.length)
+        if (id) windows.push(id)
+      } else if (sawWindow) {
+        windowGlobalLines.push(line)
+      } else if (mode !== 'status') {
+        sessionLines.push(line)
       }
     }
-    add(await this.command('show-options', ...this.sessionArgs()))
+    // psmux 3.4.0 wraps string values in show-options with one outer pair of
+    // double quotes without escaping internal quotes; show-options -w -g is unquoted.
+    const options = parseOptionLines(sessionLines.join('\n'), true)
+    if (status !== undefined) options.set('status', status)
+    return {
+      options,
+      windowGlobal: parseOptionLines(windowGlobalLines.join('\n'), false),
+      windows,
+      present,
+      windowWidth,
+    }
+  }
+
+  private async nativeAppendRequired(left: string, snapshot?: Pick<NativeSnapshot, 'options' | 'windowGlobal' | 'windows'>): Promise<boolean> {
+    const snap = snapshot ?? await this.nativeOptionsSnapshot('full')
+    const options = new Map(snap.options)
     // psmux's session listing omits some global window options, including
     // the separator and bell/last styles. The global window table is complete.
-    add(await this.command('show-options', '-w', '-g', ...this.sessionArgs()))
+    for (const [key, value] of snap.windowGlobal) options.set(key, value)
     options.set('status-left', left)
-    const roots = ['status-left', 'status-right', 'window-status-format', 'window-status-current-format',
-      'window-status-separator', 'status-left-style', 'status-right-style', 'window-status-style',
-      'window-status-current-style', 'window-status-bell-style', 'window-status-activity-style', 'window-status-last-style']
-    const pending = roots.map(name => options.get(name) ?? '')
-    const windows = await this.command('list-windows', ...this.sessionArgs(), '-F', '#{window_id}')
-    for (const window of windows.split('\n').filter(Boolean)) {
-      const local = await this.command('show-options', '-w', '-t', this.windowTarget(window))
-      // psmux's E:window-status-* lookup reads global values. Let its native
-      // renderer retain window-local formats/styles instead of rebuilding them.
-      if (local.split('\n').some(line => roots.some(name => line.startsWith(name + ' ')))) return true
-    }
+    const pending = NATIVE_APPEND_ROOTS.map(name => options.get(name) ?? '')
     const seen = new Set<string>()
     while (pending.length) {
       const value = pending.pop()!
@@ -209,20 +299,47 @@ export class TmuxOutput {
         if (next !== undefined) pending.push(next)
       }
     }
-    return false
+    if (!snap.windows.length) return false
+    const hasLocalOverride = (text: string) =>
+      text.split(/\r?\n/).some(line => NATIVE_APPEND_ROOTS.some(name => line.startsWith(name + ' ')))
+    // psmux's E:window-status-* lookup reads global values. Let its native
+    // renderer retain window-local formats/styles instead of rebuilding them.
+    const args: string[] = []
+    for (const window of snap.windows) {
+      if (args.length) args.push(';')
+      args.push('show-options', '-w', '-t', this.windowTarget(window))
+    }
+    try {
+      return hasLocalOverride(await this.command(...args))
+    } catch {
+      // A window may have closed between list-windows and the batched query.
+      for (const window of snap.windows) {
+        try {
+          if (hasLocalOverride(await this.command('show-options', '-w', '-t', this.windowTarget(window)))) return true
+        } catch { /* window closed */ }
+      }
+      return false
+    }
   }
 
   private async restoreNativeBase(base: NativeBase): Promise<void> {
+    const options = parseOptionLines(await this.command('show-options', ...this.sessionArgs()), true)
+    const args: string[] = []
+    const set = (option: string, value: string) => {
+      if (args.length) args.push(';')
+      args.push('set-option', ...this.sessionArgs(), option, value)
+    }
     for (const [option, applied, original] of [
       ['status-left', base.appliedHeader ?? '#{@vargus_header}', base.left],
       ['status-left-length', NATIVE_LEFT_LENGTH, base.leftLength],
       ['status-right-length', '0', base.rightLength],
       ['@vargus_original_left', base.left, base.priorLeftAlias],
       ...(base.sharedMark ? [['@vargus_native_layout', base.sharedMark, base.priorLayout ?? '']] : []),
-    ]) if (await this.command('show-options', '-v', ...this.sessionArgs(), option!) === applied) await this.command('set-option', ...this.sessionArgs(), option!, original!)
+    ]) if ((options.get(option!) ?? '') === applied) set(option!, original!)
     if (base.sharedMark) for (const [option, original] of [
       ['@vargus_line', base.priorSharedLine ?? ''], ['@vargus_header', base.priorSharedHeader ?? ''],
-    ]) if ((await this.command('show-options', '-v', ...this.sessionArgs(), option!)).endsWith(base.sharedMark)) await this.command('set-option', ...this.sessionArgs(), option!, original!)
+    ]) if ((options.get(option!) ?? '').endsWith(base.sharedMark)) set(option!, original!)
+    if (args.length) await this.command(...args)
   }
 
   private async nativeAppendFallback(): Promise<void> {
@@ -234,6 +351,7 @@ export class TmuxOutput {
         await this.save(state)
       }
       this.nativeBase = undefined
+      if (this.nativeRows) delete this.nativeRows.base
       this.published.clear()
     })
   }
@@ -279,6 +397,22 @@ export class TmuxOutput {
       if (await this.command('show-options', '-p', '-v', '-t', target, '@vargus_owner') !== owner.token) return
       const inherited = (value: string | undefined) => value === undefined || (process.platform === 'win32'
         && (value === '' || (!!owner.inheritedMark && value.endsWith(owner.inheritedMark))))
+      if (process.platform === 'win32') {
+        const args: string[] = []
+        const push = (...cmd: string[]) => { if (args.length) args.push(';'); args.push(...cmd) }
+        if (owner.priorFreshness) for (const name of freshnessOptions) {
+          const prior = owner.priorFreshness[name]
+          if (prior === undefined) push('set-option', '-p', '-u', '-t', target, name)
+          else push('set-option', '-p', '-t', target, name, prior)
+        }
+        if (inherited(owner.priorLine)) push('set-option', '-p', '-u', '-t', target, '@vargus_line')
+        else push('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
+        if (inherited(owner.priorHeader)) push('set-option', '-p', '-u', '-t', target, '@vargus_header')
+        else push('set-option', '-p', '-t', target, '@vargus_header', owner.priorHeader!)
+        push('set-option', '-p', '-u', '-t', target, '@vargus_owner')
+        await this.command(...args)
+        return
+      }
       if (owner.priorFreshness) for (const name of freshnessOptions) {
         const prior = owner.priorFreshness[name]
         if (prior === undefined) await this.command('set-option', '-p', '-u', '-t', target, name)
@@ -286,10 +420,6 @@ export class TmuxOutput {
       }
       if (inherited(owner.priorLine)) await this.command('set-option', '-p', '-u', '-t', target, '@vargus_line')
       else await this.command('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
-      if (process.platform === 'win32') {
-        if (inherited(owner.priorHeader)) await this.command('set-option', '-p', '-u', '-t', target, '@vargus_header')
-        else await this.command('set-option', '-p', '-t', target, '@vargus_header', owner.priorHeader!)
-      }
       await this.command('set-option', '-p', '-u', '-t', target, '@vargus_owner')
     } catch { /* the pane may already have been closed */ }
   }
@@ -311,35 +441,17 @@ export class TmuxOutput {
   }
 
   private async selectNativeHeight(native: NonNullable<State['native']>): Promise<void> {
-    // psmux's #{status} loses the numeric height. Read the option itself so
-    // a user's later height is respected, including custom multi-row bars.
-    const current = await this.command('show-options', '-v', ...this.sessionArgs(), 'status')
-    const active = String(native.index + 1)
-    const present = await this.command('display-message', '-p', ...this.sessionArgs(), NATIVE_PRESENT) === '1'
+    // psmux's #{status} and show-options listing lose numeric heights; read
+    // show-options -v status (plus session options when reconciling a scalar bar).
+    const snap = await this.nativeOptionsSnapshot(native.base ? 'session' : 'status')
+    const changes = nativeHeightChanges(native, snap.options, snap.present)
+    if (!changes.length) return
     const args: string[] = []
-    const set = (option: string, value: string) => {
+    for (const [option, value] of changes) {
       if (args.length) args.push(';')
       args.push('set-option', ...this.sessionArgs(), option, value)
     }
-    if (current === native.status || current === active) {
-      const desired = present ? active : native.status
-      if (current !== desired) set('status', desired)
-    }
-    const base = native.base
-    if (base && await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout') === base.sharedMark) {
-      // Restore the actual native scalar bar in plain windows. Rebuilding it
-      // with format trimming would count style markup as visible characters.
-      for (const [option, original, applied] of [
-        ['status-left', base.left, base.appliedHeader ?? '#{@vargus_header}'],
-        ['status-left-length', base.leftLength, NATIVE_LEFT_LENGTH],
-        ['status-right-length', base.rightLength, '0'],
-      ]) {
-        const value = await this.command('show-options', '-v', ...this.sessionArgs(), option!)
-        const desired = present ? applied! : original!
-        if ((value === original || value === applied) && value !== desired) set(option!, desired)
-      }
-    }
-    if (args.length) await this.command(...args)
+    await this.command(...args)
   }
 
   // A native hook callback joins the same lock as helper attachment/cleanup.
@@ -488,10 +600,11 @@ export class TmuxOutput {
       if (state?.owners.some(owner => owner.pane === this.pane)) throw new Error('VArgus is already running in this pane.')
       try {
         if (!state) {
-          const status = await this.command('show-options', '-A', '-v', '-t', this.session, 'status')
-          const rows = status === 'off' ? 0 : status === 'on' ? 1 : Number(status)
-          if (rows >= 5) throw new Error('tmux already uses its maximum status rows; VArgus did not change them.')
           if (process.platform === 'win32') {
+            const snap = await this.nativeOptionsSnapshot('full')
+            const status = snap.options.get('status') ?? 'on'
+            const rows = status === 'off' ? 0 : status === 'on' ? 1 : Number(status)
+            if (rows >= 5) throw new Error('tmux already uses its maximum status rows; VArgus did not change them.')
             // psmux 3.4.0 renders status-format[] but cannot read its raw values
             // through show-options. Append after the existing rows; do not shift
             // or reconstruct those formats from expanded display text.
@@ -501,18 +614,18 @@ export class TmuxOutput {
             if (existing && !await this.nativeSlotOwned(index)) throw new Error('psmux has an existing inactive status slot; VArgus did not overwrite its raw format.')
             let base: NativeBase | undefined
             if (rows <= 1 && !live.status_format[0]) {
-              const left = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-left')
-              if (!await this.nativeAppendRequired(left)) {
-              const leftLength = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-left-length')
-              const rightLength = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-right-length')
-              const priorLeftAlias = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_original_left')
+              const left = snap.options.get('status-left') ?? ''
+              if (!await this.nativeAppendRequired(left, snap)) {
+              const leftLength = snap.options.get('status-left-length') ?? ''
+              const rightLength = snap.options.get('status-right-length') ?? ''
+              const priorLeftAlias = snap.options.get('@vargus_original_left') ?? ''
               const flagStyle = '#[#{?window_bell_flag,#{E:window-status-bell-style},#{?window_activity_flag,#{E:window-status-activity-style},#{?window_last_flag,#{E:window-status-last-style},default}}}]'
               const inactive = '#[#{E:window-status-style}]' + flagStyle + '#[range=window|#{window_index}]#{E:window-status-format}#[range=none]#{E:window-status-separator}'
               const active = '#[#{E:window-status-current-style}]#[range=window|#{window_index}]#{E:window-status-current-format}#[range=none]#{E:window-status-separator}'
               const template = `#[align=left]#[#{E:status-left-style}]#{=${leftLength}:#{E:@vargus_original_left}}#[default]#{W:${inactive},${active}}#[align=right]#[#{E:status-right-style}]#{=${rightLength}:#{T:status-right}}#[default]`
-              const priorSharedLine = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_line')
-              const priorSharedHeader = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_header')
-              const priorLayout = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout')
+              const priorSharedLine = snap.options.get('@vargus_line') ?? ''
+              const priorSharedHeader = snap.options.get('@vargus_header') ?? ''
+              const priorLayout = snap.options.get('@vargus_native_layout') ?? ''
               const sharedMark = `#[fg=#${randomUUID().replaceAll('-', '').slice(0, 6)}]`
               base = { appliedHeader: NATIVE_HEADER, left, leftLength, rightLength, priorLeftAlias, template, sharedMark, priorSharedLine, priorSharedHeader, priorLayout }
               }
@@ -522,19 +635,26 @@ export class TmuxOutput {
             if (!existing) {
               // Publish ownership before the first assignment. A setup failure
               // can then identify and reuse the reserved slot on its next try.
-              await this.command('set-option', ...this.sessionArgs(), '@vargus_native_row', String(index))
+              await this.command('set-option', ...this.sessionArgs(), '@vargus_native_row', String(index),
+                ';', 'set-option', ...this.sessionArgs(), `status-format[${index}]`, NATIVE_ROW)
+            } else {
+              await this.command('set-option', ...this.sessionArgs(), `status-format[${index}]`, NATIVE_ROW)
             }
-            await this.command('set-option', ...this.sessionArgs(), `status-format[${index}]`, NATIVE_ROW)
             if (base) {
-              await this.command('set-option', ...this.sessionArgs(), '@vargus_original_left', base.left)
-              await this.command('set-option', ...this.sessionArgs(), 'status-left', NATIVE_HEADER)
-              await this.command('set-option', ...this.sessionArgs(), 'status-left-length', NATIVE_LEFT_LENGTH)
-              await this.command('set-option', ...this.sessionArgs(), 'status-right-length', '0')
-              await this.command('set-option', ...this.sessionArgs(), '@vargus_native_layout', base.sharedMark!)
+              await this.command(
+                'set-option', ...this.sessionArgs(), '@vargus_original_left', base.left, ';',
+                'set-option', ...this.sessionArgs(), 'status-left', NATIVE_HEADER, ';',
+                'set-option', ...this.sessionArgs(), 'status-left-length', NATIVE_LEFT_LENGTH, ';',
+                'set-option', ...this.sessionArgs(), 'status-right-length', '0', ';',
+                'set-option', ...this.sessionArgs(), '@vargus_native_layout', base.sharedMark!,
+              )
             }
             await this.command('set-option', ...this.sessionArgs(), 'status', String(index + 1))
             await this.installNativeRows(state)
           } else {
+          const status = await this.command('show-options', '-A', '-v', '-t', this.session, 'status')
+          const rows = status === 'off' ? 0 : status === 'on' ? 1 : Number(status)
+          if (rows >= 5) throw new Error('tmux already uses its maximum status rows; VArgus did not change them.')
           const originals: string[] = []
           for (let i = 0; i < rows; i++) originals.push(await this.command('show-options', '-A', '-v', '-t', this.session, `status-format[${i}]`))
           const backup = await this.local()
@@ -591,14 +711,22 @@ export class TmuxOutput {
           }
         }
         const paneTarget = this.paneTarget()
-        try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
-        if (process.platform === 'win32') try { this.owner.priorHeader = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_header') } catch { /* unset */ }
         this.owner.priorFreshness = {}
-        for (const name of freshnessOptions) {
-          try {
-            const value = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
-            if (value || process.platform !== 'win32') this.owner.priorFreshness[name] = value
-          } catch { /* no pane-local override */ }
+        if (process.platform === 'win32') {
+          const paneOptions = parseOptionLines(await this.command('show-options', '-p', '-t', paneTarget), false)
+          this.owner.priorLine = paneOptions.get('@vargus_line')
+          this.owner.priorHeader = paneOptions.get('@vargus_header')
+          for (const name of freshnessOptions) {
+            const value = paneOptions.get(name)
+            if (value) this.owner.priorFreshness[name] = value
+          }
+        } else {
+          try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
+          for (const name of freshnessOptions) {
+            try {
+              this.owner.priorFreshness[name] = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
+            } catch { /* no pane-local override */ }
+          }
         }
         this.owner.inheritedMark = state.native?.base?.sharedMark
         state.owners.push(this.owner)
@@ -633,11 +761,22 @@ export class TmuxOutput {
 
   async update(ansi: string, availableWidth?: number, staleStyle?: StaleStyle, parts?: readonly Part[]): Promise<void> {
     const changes: { pane?: string; option: string; value: string }[] = []
-    // NativeBase is immutable for an attachment and captured under its lock.
-    // A render must not read the shared JSON while another owner saves it.
-    if (this.nativeBase?.sharedMark && await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout') !== this.nativeBase.sharedMark) this.nativeBase = undefined
-    if (this.nativeBase && await this.nativeAppendRequired(this.nativeBase.left)) await this.nativeAppendFallback()
-    const columns = availableWidth ?? await this.width()
+    let nativeSnap: NativeSnapshot | undefined
+    let fellBack = false
+    if (process.platform === 'win32') {
+      nativeSnap = await this.nativeOptionsSnapshot(this.nativeBase ? 'full' : this.nativeRows?.base ? 'session' : 'status')
+      // NativeBase is immutable for an attachment and captured under its lock.
+      // A render must not read the shared JSON while another owner saves it.
+      if (this.nativeBase?.sharedMark && (nativeSnap.options.get('@vargus_native_layout') ?? '') !== this.nativeBase.sharedMark) {
+        this.nativeBase = undefined
+        if (this.nativeRows) delete this.nativeRows.base
+      }
+      if (this.nativeBase && await this.nativeAppendRequired(this.nativeBase.left, nativeSnap)) {
+        await this.nativeAppendFallback()
+        fellBack = true
+      }
+    }
+    const columns = availableWidth ?? (nativeSnap ? Math.max(0, nativeSnap.windowWidth - TMUX_PADDING.length) : await this.width())
     const stale = parts ? staleParts(parts, columns, staleStyle) : staleLine(ansi, columns, staleStyle)
     if (this.nativeBase) {
       const base = this.nativeBase
@@ -650,7 +789,7 @@ export class TmuxOutput {
       const original = await this.command('display-message', '-p', ...this.sessionArgs(), base.template)
       changes.push({ pane: this.pane, option: '@vargus_line', value: original })
       if (base.sharedMark) {
-        const activeWidth = Number(await this.command('display-message', '-p', ...this.sessionArgs(), '#{window_width}'))
+        const activeWidth = nativeSnap!.windowWidth
         changes.push({ option: '@vargus_header', value: ' '.repeat(activeWidth) + base.sharedMark })
         changes.push({ option: '@vargus_line', value: original + base.sharedMark })
       }
@@ -663,8 +802,10 @@ export class TmuxOutput {
     await this.publish(changes)
     if (process.platform === 'win32') {
       // Some psmux pane-targeted window routes omit the selection hook.
-      // The normal render tick also reconciles height without reading JSON.
-      if (this.nativeRows) await this.locked(() => this.selectNativeHeight(this.nativeRows!))
+      // Reconcile under the lifecycle lock only when the snapshot shows drift.
+      if (this.nativeRows && (fellBack || nativeHeightChanges(this.nativeRows, nativeSnap!.options, nativeSnap!.present).length > 0)) {
+        await this.locked(() => this.selectNativeHeight(this.nativeRows!))
+      }
       return
     }
     const clients = await this.command('list-clients', '-t', this.session, '-F', '#{client_name}')

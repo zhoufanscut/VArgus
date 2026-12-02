@@ -82,8 +82,9 @@ Or merge this entry into `%USERPROFILE%\.gemini\antigravity-cli\settings.json`:
 
 Invoking `vargus` from PATH avoids shell-specific `%USERPROFILE%` expansion and
 `cmd.exe /c` outer-quote stripping when `--config "C:\\path\\to\\vargus.json"` is appended.
-Windows `bin\vargus.cmd` execution is covered by CLI tests; live Windows `agy` rendering
-has not yet been verified on a Windows machine.
+Windows `bin\vargus.cmd` execution is covered by CLI tests, and live Windows
+`agy` 1.5.21 rendering and `--config` path forwarding with spaces were verified
+on 2026-12-02.
 
 ### Agent setup inside agy
 
@@ -209,8 +210,9 @@ the background title request can trigger an early refresh, and typing in the
 composer while waiting for the first token can pull that step's reading toward
 end-to-end speed.
 
-Live rendering checks used `agy` 1.5.8 on Linux on 2026-11-14 and `agy` 1.5.14 on
-Linux on 2026-11-22 (for live `t/s` rendering and burst preservation). The macOS
-`agy` 1.5.9 checks on 2026-11-16 covered setup access. See
+Live rendering checks used `agy` 1.5.8 on Linux on 2026-11-14, `agy` 1.5.14 on
+Linux on 2026-11-22 (for live `t/s` rendering and burst preservation), and `agy`
+1.5.21 on Windows on 2026-12-02. The macOS `agy` 1.5.9 checks on 2026-11-16
+covered setup access. See
 [DESIGN.md](../DESIGN.md#antigravity-cli-native-statusline) for platform and
 verification details.

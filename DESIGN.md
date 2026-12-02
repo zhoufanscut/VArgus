@@ -660,7 +660,24 @@ psmux 3.4.0 cannot read back every raw status format. The adapter validates
 its own slot before reuse and keeps unknown slots intact. It restores only
 owned scalar values and row heights. Native window callbacks and the render
 tick reconcile height under the lifecycle lock. This preserves user hooks
-and handles window changes that bypass a callback. The platform-independent
+and handles window changes that bypass a callback. Because each `tmux.exe`
+spawn and `;` subcommand on Windows psmux incurs process and IPC overhead,
+the adapter batches session/global-window/window-list/metadata reads (adding
+`show-options -v status` because psmux's `show-options` listing flattens
+numeric heights `2`..`5` to `on`), batches per-window `show-options -w`
+checks with a per-window fallback if a window closes mid-check, batches
+setup/restore/`clearOwner` option writes, and skips lock acquisition in
+`update()` when the snapshot shows height and scalar options already
+reconciled. On Windows, `PaneInput.snapshot()` also exposes single-pane
+`dump-state` `layout.cols` as `windowWidth` (falling back to `output.width()`
+on splits), and the Codex worker skips redundant unchanged `output.update()`
+calls for up to 2 s (well within `REFRESH_GRACE_MS = 5000 ms`) while relaxing
+steady-state `dump-state` polling to 500 ms (keeping 250 ms during footer
+suppression/restoration and 50 ms IPC/stop checks). On a 3-window Windows
+psmux 3.4.0 scalar bar (2026-12-02), this reduced `attach()` from 3,709 ms /
+50 spawns to ~2.2 s / 22 spawns and steady-state `update()` (+1 s) from
+1,108 ms / 17 spawns to ~450 ms / 4 spawns (~170 ms / 2 spawns in appended
+mode, 0 locks when reconciled). The platform-independent
 [psmux contract tests](tests/outputs/tmux/psmux-mock.test.mts) exercise these
 branches through fixtures. [Windows psmux](tests/outputs/tmux/psmux-windows.test.mts)
 and [Codex](tests/codex/e2e/windows-codex.test.mts) tests exercise the real
@@ -1171,7 +1188,13 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   without decompressing compressed children. A later run in the `includeSubagents`
   fixture (Linux, Codex 0.172.0, tmux 3.5a) also reloaded the Codex worker under
   `WSLENV` vs `WSL_DISTRO_NAME` to check icons/text counts and stale markers in
-  tmux. Model choice,
+  tmux. Both POSIX and Windows native suites verify process exit before deleting
+  temporary fixture directories via [tests/native-fixture.mts](tests/native-fixture.mts):
+  POSIX inspects `ps xeww` for `VARGUS_NATIVE_FIXTURE`, while Windows isolates
+  `USERPROFILE`/`HOME`/`TEMP` (preserving `VOLTA_HOME`) and inspects CIM
+  `Win32_Process` with a self-PID command-line positive control, matching
+  fixture paths, `<home>\.psmux\*.pid` FILETIMEs (within 1 ms WMI rounding
+  tolerance), and live descendants before removing `dir`. Model choice,
   billing and different provider timing need their own evidence.
 - `npm run test:claude` type-checks against generated types. The
   [runner](tests/run-claude.mts) stages the plugin manifests, sources, README,
@@ -1214,7 +1237,21 @@ did not start Codex.
 Separately, on 2026-11-26 the [native Windows fixture](tests/codex/e2e/windows-codex.test.mts)
 ran Codex 0.172.0 with a localhost provider and its executable first on `PATH`.
 Hook activation, row rendering, reload and restoration passed under an isolated
-profile. This was a targeted TUI check, not a full psmux suite pass.
+profile. On 2026-12-02 on Windows 10.0.26300 (PowerShell 7.6.10, Node 24.21.0,
+psmux 3.4.0, Codex 0.172.0 with `--no-daemon`), both the full
+[Windows psmux](tests/outputs/tmux/psmux-windows.test.mts) and
+[Windows Codex](tests/codex/e2e/windows-codex.test.mts) suites passed with
+CIM-verified cleanup, and live isolated scalar-bar probes covered
+`includeSubagents` folding, subagent switching (`Alt+Right`), ordinary drafts,
+Shell mode (`!`) with a spawned subagent (`/root/first`), `/btw` side chats
+(`| ⌛stale`), graceful `.stop` reloads, concurrent multi-session isolation
+(`alpha` `$0:%1` + `beta` `$1:%1`), and `vargus tmux-reset` inside a default
+psmux pane. Shared-daemon mode could not start from an elevated Windows
+terminal (`start the Windows daemon from a non-elevated terminal`) and still
+needs a non-elevated live check. Also on 2026-12-02, live Windows `agy` 1.5.21
+verified in-session `vargus statusline` rendering (`row`, `transcript`, `rate`,
+and `vcs` caches updating cleanly) and verbatim `cmd.exe` `--config` path
+forwarding with spaces.
 
 On Linux on 2026-11-20, a checkout installed with `vargus install claude`
 ran in Claude Code 2.1.323 with a saved native `model: true` and a shared
@@ -1236,9 +1273,9 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 |---|---|---|
 | Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17. | Engine fixtures cover later logic separately from those host probes. |
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
-| Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10. Follow-up attached-client checks exercised window switching and a new window on 2026-11-13; native Windows 0.172.0 targeted TUI fixture and detached psmux 3.4.0 scalar-header check ran on 2026-11-26. | Shared-daemon mode and native draft and sibling navigation need their own live evidence. |
+| Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
-| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. | Live macOS rendering and Windows TUI rendering need their own checks. |
+| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. | Live macOS rendering needs its own check. |
 
 Keep evidence with its host build, platform and scope when revising these
 contracts.

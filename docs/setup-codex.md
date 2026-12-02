@@ -391,13 +391,16 @@ psmux sessions are targeted independently by session ID, and `vargus tmux-reset`
 resolves the current pane's canonical socket and session automatically. This behavior is
 enabled by default. After upgrading an already shared attachment, stop every
 VArgus helper in that session and turn it on again, or restart the session.
-Native Windows checks used Codex 0.167.0, Node.js 24.21.0 and psmux 3.4.0 with
-a local mock provider on 2026-11-10. They cover automatic startup, token display,
-`on/status/reload/off`, preserving a custom first row and
-sharing the added row between two owners. Attached-client checks cover keyboard
-window switching and creating a new window; native regressions cover custom
-heights, hidden bars, user hooks and restoration. Windows subagent navigation and draft
-scenarios and shared-daemon mode need their own live verification. The native
-TUI rig uses `--no-daemon`; an independent real-TUI probe also verified `!` shell
-controls and that a normal prompt after manual off leaves the row off. See
+Native Windows checks used Codex 0.167.0 through 0.172.0, Node.js 24.21.0 and
+psmux 3.4.0 with a local mock provider (most recently 2026-12-02). They cover
+automatic startup, token and `includeSubagents` display, `on/status/reload/off`,
+subagent navigation (`Alt+Right`), ordinary drafts, Shell mode (`!`) with
+subagents, `/btw` side chats, multi-session isolation, `tmux-reset`, preserving
+a custom first row, and sharing the added row between two owners.
+Attached-client checks cover keyboard window switching and creating a new
+window; native regressions cover custom heights, hidden bars, user hooks and
+restoration. Windows shared-daemon mode still needs its own non-elevated live
+verification. The native TUI rig uses `--no-daemon`; an independent real-TUI
+probe also verified `!` shell controls and that a normal prompt after manual
+off leaves the row off. See
 [DESIGN.md](../DESIGN.md#native-windows-codex-and-psmux) for the native bar details.

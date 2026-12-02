@@ -5,7 +5,7 @@ import type { Target } from './target.ts'
 import { applicationName, tmuxFields, splitTmuxFields } from './process.ts'
 
 const exec = promisify(execFile)
-export type PaneSnapshot = { lines: string[]; x: number; y: number; width: number; visible: boolean; command: string }
+export type PaneSnapshot = { lines: string[]; x: number; y: number; width: number; visible: boolean; command: string; windowWidth?: number }
 type NativeLayout = { type: string; id?: number; children?: NativeLayout[]; cursor_col?: number; cursor_row?: number;
   cols?: number; hide_cursor?: boolean; copy_mode?: boolean; view_offset?: number;
   rows_v2?: { runs: { text: string; flags: number }[] }[] }
@@ -52,8 +52,9 @@ export class PaneInput {
         const modifiers = [0, ...(run.flags & 1 ? [2] : []), ...(run.flags & 2 ? [1] : []), ...(run.flags & 16 ? [7] : [])]
         return `\x1b[${modifiers.join(';')}m${run.text}`
       }).join('').replace(/ +(?=(?:\x1b\[[0-9;]*m)*$)/g, '') + '\x1b[0m')
+      const windowWidth = state.layout.type === 'leaf' && typeof state.layout.cols === 'number' ? state.layout.cols : undefined
       return { lines, x: pane.cursor_col!, y: pane.cursor_row!, width: pane.cols!,
-        visible: pane.hide_cursor === false && !pane.copy_mode && !pane.view_offset, command: this.target.command ?? 'unknown' }
+        visible: pane.hide_cursor === false && !pane.copy_mode && !pane.view_offset, command: this.target.command ?? 'unknown', windowWidth }
     }
     const text = await this.tmux('capture-pane', '-p', '-e', '-t', this.target.pane, ';',
       'display-message', '-p', '-t', this.target.pane, tmuxFields('#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{cursor_flag}\t#{pane_current_command}'))

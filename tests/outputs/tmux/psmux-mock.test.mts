@@ -47,8 +47,9 @@ class NativeServer {
     const separator = args.indexOf(';')
     if (separator >= 0) {
       if (args[0] === 'set-hook') throw new Error('psmux hook writes must be separate requests')
-      await this.command(...args.slice(0, separator))
-      return this.command(...args.slice(separator + 1))
+      const first = await this.command(...args.slice(0, separator))
+      const rest = await this.command(...args.slice(separator + 1))
+      return [first, rest].filter(Boolean).join('\n')
     }
     const [command, ...flags] = args
     const targetAt = flags.indexOf('-t')
@@ -60,12 +61,21 @@ class NativeServer {
       if (option === '#{window_width}') return '80'
       if (option === '#{m/r:[^ ],#{P:#{@vargus_owner}}}') return this.value('@vargus_owner', this.activePane) ? '1' : '0'
       if (option === '#{@vargus_line}' || option.startsWith('#{?#{&&:')) return this.expand(option)
+      if (option.includes('#{m/r:[^ ],#{P:#{@vargus_owner}}}') || option.includes('#{window_width}')) {
+        return option
+          .replaceAll('#{m/r:[^ ],#{P:#{@vargus_owner}}}', this.value('@vargus_owner', this.activePane) ? '1' : '0')
+          .replaceAll('#{window_width}', '80')
+      }
       this.templates++
       return 'ORIGINAL INFO'
     }
     if (command === 'dump-state') return JSON.stringify({ status_format: this.formats.map(format =>
       this.expand(format)) })
-    if (command === 'list-windows') return [...this.localOptions.keys()].join('\n')
+    if (command === 'list-windows') {
+      const fmtAt = flags.indexOf('-F')
+      const fmt = fmtAt >= 0 ? flags[fmtAt + 1]! : '#{window_id}'
+      return [...this.localOptions.keys()].map(id => fmt.replaceAll('#{window_id}', id)).join('\n')
+    }
     if (command === 'show-hooks') return [...this.hooks].flatMap(([event, commands]) => commands.map((command, i) =>
       `${event}${commands.length > 1 ? `[${i}]` : ''} -> ${command}`)).join('\n')
     if (command === 'set-hook') {
@@ -83,13 +93,18 @@ class NativeServer {
     if (command === 'refresh-client') return ''
     if (command === 'show-options') {
       if (flags.includes('-v')) return flags.includes('-p') ? this.value(option, target) : this.options.get(option) ?? this.windowOptions.get(option) ?? ''
+      if (flags.includes('-p')) {
+        const entries = this.panes.get(target)
+        return entries ? [...entries].map(([key, value]) => `${key} ${value}`).join('\n') : ''
+      }
       if (flags.includes('-w')) {
-        const entries = flags.includes('-g') ? this.windowOptions : this.localOptions.get(target)!
+        const entries = flags.includes('-g') ? this.windowOptions : this.localOptions.get(target)
+        if (!entries) throw new Error(`psmux: can't find window: ${target}`)
         return [...entries].map(([key, value]) => `${key} ${value}`).join('\n')
       }
-      // Plain ShowOptions omits the global separator and bell/last styles.
+      // Plain ShowOptions omits the global separator and bell/last styles, and flattens numeric status (2..5) to "on".
       return [...this.options, ...[...this.windowOptions].filter(([key]) => !['window-status-separator', 'window-status-bell-style', 'window-status-last-style'].includes(key))]
-        .map(([key, value]) => `${key} "${value}"`).join('\n')
+        .map(([key, value]) => `${key} "${key === 'status' && /^[2-5]$/.test(value) ? 'on' : value}"`).join('\n')
     }
     if (command === 'set-option') {
       const separator = flags.indexOf(';')
@@ -371,8 +386,9 @@ test('native multi-session targeting routes every psmux command explicitly by se
   const dispatch = async (args: string[]): Promise<string> => {
     const separator = args.indexOf(';')
     if (separator >= 0) {
-      await dispatch(args.slice(0, separator))
-      return dispatch(args.slice(separator + 1))
+      const first = await dispatch(args.slice(0, separator))
+      const rest = await dispatch(args.slice(separator + 1))
+      return [first, rest].filter(Boolean).join('\n')
     }
     const targetAt = args.indexOf('-t')
     assert.ok(targetAt > 0, `expected explicit -t session target on Windows psmux command: ${args.join(' ')}`)
@@ -426,5 +442,65 @@ test('native multi-session targeting routes every psmux command explicitly by se
     await alpha.detach().catch(() => {})
     await beta.detach().catch(() => {})
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('native updates batch reads, skip reconciled height checks, preserve quoted options, and survive closed windows', async t => {
+  let now = 100000
+  const clock = t.mock.method(Date, 'now', () => now)
+  const r = await rig()
+  r.server.localOptions.set('@2', new Map())
+  r.server.options.set('status-left', 'LEFT "quoted" \\ ')
+  const calls: string[][] = []
+  let dropWindowOnce = false
+  class TrackedOutput extends TmuxOutput {
+    override async command(...args: string[]): Promise<string> {
+      calls.push(args)
+      const res = await r.server.command(...args)
+      if (dropWindowOnce && args.includes('list-windows')) {
+        dropWindowOnce = false
+        r.server.localOptions.delete('@2')
+      }
+      return res
+    }
+  }
+  const output = new TrackedOutput('native-test', '%0', r.root)
+  try {
+    await output.attach()
+    await output.update('STEADY READING')
+
+    calls.length = 0
+    await output.update('STEADY READING')
+    assert.equal(calls.length, 3, `expected 3 batched read commands with no write on same-second update: ${JSON.stringify(calls)}`)
+
+    now += 1000
+    calls.length = 0
+    await output.update('STEADY READING')
+    assert.equal(calls.length, 4, `expected 3 batched reads + 1 deadline write on +1s update: ${JSON.stringify(calls)}`)
+
+    // Closed window between list-windows and batched show-options -w must not crash,
+    // and must still inspect remaining windows for local overrides.
+    dropWindowOnce = true
+    r.server.localOptions.get('@1')!.set('window-status-format', 'LOCAL OVERRIDE')
+    await output.update('AFTER WINDOW CLOSE')
+    assert.equal(r.server.options.get('status-left'), 'LEFT "quoted" \\ ')
+    assert.match(r.server.value('@vargus_line', '%0'), /AFTER WINDOW CLOSE/)
+
+    // Appended mode uses 1 read command when same-second and 2 (+1 write) across seconds.
+    calls.length = 0
+    await output.update('AFTER WINDOW CLOSE')
+    assert.equal(calls.length, 1, `expected 1 batched read in appended mode same-second: ${JSON.stringify(calls)}`)
+    now += 1000
+    calls.length = 0
+    await output.update('AFTER WINDOW CLOSE')
+    assert.equal(calls.length, 2, `expected 1 batched read + 1 deadline write in appended mode +1s: ${JSON.stringify(calls)}`)
+
+    await output.detach()
+    assert.equal(r.server.options.get('status-left'), 'LEFT "quoted" \\ ')
+    assert.equal(r.server.options.get('status'), 'on')
+  } finally {
+    clock.mock.restore()
+    await output.detach().catch(() => {})
+    await r.close()
   }
 })
