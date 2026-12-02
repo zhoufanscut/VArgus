@@ -17,6 +17,7 @@ import {
 export const MAX_SUBAGENT_DEPTH = 8
 export const MAX_SUBAGENT_TRANSCRIPTS = 64
 export const SUBAGENT_BUDGET_MS = 400
+const SUBAGENT_CONCURRENCY = 4
 
 export type SubagentCollectInput = {
   rootTranscriptPath: string
@@ -119,24 +120,39 @@ export async function collectAntigravitySubagentCounts(input: SubagentCollectInp
   enqueue(rootSpawns, 1, rootChildContext)
 
   let readCount = 0
-  for (let head = 0; head < queue.length; head++) {
-    if (readCount >= maxTranscripts) break
-    if (nowMs() - startMs >= budgetMs) break
-    const { id, depth, context } = queue[head]!
-    const candidate = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl')
-    const childPath = resolveContainedTranscriptCandidate(candidate, id)
-    if (!childPath) continue
-    readCount += 1
-    let child: TranscriptState
-    try {
-      child = await readTranscriptState(childPath, input.cacheDir, context)
-    } catch {
-      continue
+  let head = 0
+  let budgetExhausted = false
+  while (head < queue.length && readCount < maxTranscripts && !budgetExhausted) {
+    const wave: Array<{ id: string; depth: number; context: TranscriptReadContext; childPath: string }> = []
+    while (head < queue.length && wave.length < SUBAGENT_CONCURRENCY && readCount < maxTranscripts) {
+      if (nowMs() - startMs >= budgetMs) {
+        budgetExhausted = true
+        break
+      }
+      const item = queue[head++]!
+      const candidate = join(brainDir, item.id, '.system_generated', 'logs', 'transcript.jsonl')
+      const childPath = resolveContainedTranscriptCandidate(candidate, item.id)
+      if (!childPath) continue
+      readCount += 1
+      wave.push({ ...item, childPath })
     }
-    total = addCounts(total, child.counts)
-    const nested = listSpawns(child)
-    if (nested.length > 0 && depth < maxDepth) {
-      enqueue(nested, depth + 1, context)
+    if (wave.length === 0) break
+    const results = await Promise.all(wave.map(async item => {
+      try {
+        return await readTranscriptState(item.childPath, input.cacheDir, item.context)
+      } catch {
+        return null
+      }
+    }))
+    for (let i = 0; i < wave.length; i++) {
+      const child = results[i]
+      if (!child) continue
+      total = addCounts(total, child.counts)
+      const nested = listSpawns(child)
+      const depth = wave[i]!.depth
+      if (nested.length > 0 && depth < maxDepth) {
+        enqueue(nested, depth + 1, wave[i]!.context)
+      }
     }
   }
 

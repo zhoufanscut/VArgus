@@ -36,6 +36,12 @@ const powershellQuote = (value: string) => "'" + value.replaceAll("'", "''") + "
 const NATIVE_APPEND_ROOTS = ['status-left', 'status-right', 'window-status-format', 'window-status-current-format',
   'window-status-separator', 'status-left-style', 'status-right-style', 'window-status-style',
   'window-status-current-style', 'window-status-bell-style', 'window-status-activity-style', 'window-status-last-style']
+const NATIVE_WINDOW_CHECK_MS = 10_000
+const NATIVE_ROW_HOOKS = [
+  'after-select-window', 'after-new-window', 'after-kill-pane',
+  'after-break-pane', 'after-join-pane', 'after-swap-pane',
+  'window-unlinked', 'pane-exited', 'client-attached',
+] as const
 
 type NativeSnapshot = {
   options: Map<string, string>
@@ -92,6 +98,8 @@ export class TmuxOutput {
   private attached = false
   private nativeBase: NativeBase | undefined
   private nativeRows: State['native']
+  private nativeWindowsKey = ''
+  private nativeWindowCheckedAt = -Infinity
   private published = new Map<string, string>()
 
   private socket: string
@@ -146,9 +154,14 @@ export class TmuxOutput {
       await this.command('refresh-client', ...this.sessionArgs())
       return
     }
-    for (const client of (await this.command('list-clients', '-t', this.pane, '-F', '#{client_name}')).split('\n').filter(Boolean)) {
-      await this.command('refresh-client', '-t', client)
+    const clients = (await this.command('list-clients', '-t', this.pane, '-F', '#{client_name}')).split('\n').filter(Boolean)
+    if (!clients.length) return
+    const args: string[] = []
+    for (const client of clients) {
+      if (args.length) args.push(';')
+      args.push('refresh-client', '-t', client)
     }
+    await this.command(...args)
   }
 
   private async initialize(): Promise<void> {
@@ -280,8 +293,7 @@ export class TmuxOutput {
     }
   }
 
-  private async nativeAppendRequired(left: string, snapshot?: Pick<NativeSnapshot, 'options' | 'windowGlobal' | 'windows'>): Promise<boolean> {
-    const snap = snapshot ?? await this.nativeOptionsSnapshot('full')
+  private nativeGlobalAppendRequired(left: string, snap: Pick<NativeSnapshot, 'options' | 'windowGlobal'>): boolean {
     const options = new Map(snap.options)
     // psmux's session listing omits some global window options, including
     // the separator and bell/last styles. The global window table is complete.
@@ -300,13 +312,17 @@ export class TmuxOutput {
         if (next !== undefined) pending.push(next)
       }
     }
-    if (!snap.windows.length) return false
+    return false
+  }
+
+  private async nativeWindowAppendRequired(windows: readonly string[]): Promise<boolean> {
+    if (!windows.length) return false
     const hasLocalOverride = (text: string) =>
       text.split(/\r?\n/).some(line => NATIVE_APPEND_ROOTS.some(name => line.startsWith(name + ' ')))
     // psmux's E:window-status-* lookup reads global values. Let its native
     // renderer retain window-local formats/styles instead of rebuilding them.
     const args: string[] = []
-    for (const window of snap.windows) {
+    for (const window of windows) {
       if (args.length) args.push(';')
       args.push('show-options', '-w', '-t', this.windowTarget(window))
     }
@@ -314,13 +330,18 @@ export class TmuxOutput {
       return hasLocalOverride(await this.command(...args))
     } catch {
       // A window may have closed between list-windows and the batched query.
-      for (const window of snap.windows) {
+      for (const window of windows) {
         try {
           if (hasLocalOverride(await this.command('show-options', '-w', '-t', this.windowTarget(window)))) return true
         } catch { /* window closed */ }
       }
       return false
     }
+  }
+
+  private async nativeAppendRequired(left: string, snapshot?: Pick<NativeSnapshot, 'options' | 'windowGlobal' | 'windows'>): Promise<boolean> {
+    const snap = snapshot ?? await this.nativeOptionsSnapshot('full')
+    return this.nativeGlobalAppendRequired(left, snap) || await this.nativeWindowAppendRequired(snap.windows)
   }
 
   private async restoreNativeBase(base: NativeBase): Promise<void> {
@@ -352,6 +373,8 @@ export class TmuxOutput {
         await this.save(state)
       }
       this.nativeBase = undefined
+      this.nativeWindowsKey = ''
+      this.nativeWindowCheckedAt = -Infinity
       if (this.nativeRows) delete this.nativeRows.base
       this.published.clear()
     })
@@ -398,30 +421,21 @@ export class TmuxOutput {
       if (await this.command('show-options', '-p', '-v', '-t', target, '@vargus_owner') !== owner.token) return
       const inherited = (value: string | undefined) => value === undefined || (process.platform === 'win32'
         && (value === '' || (!!owner.inheritedMark && value.endsWith(owner.inheritedMark))))
-      if (process.platform === 'win32') {
-        const args: string[] = []
-        const push = (...cmd: string[]) => { if (args.length) args.push(';'); args.push(...cmd) }
-        if (owner.priorFreshness) for (const name of freshnessOptions) {
-          const prior = owner.priorFreshness[name]
-          if (prior === undefined) push('set-option', '-p', '-u', '-t', target, name)
-          else push('set-option', '-p', '-t', target, name, prior)
-        }
-        if (inherited(owner.priorLine)) push('set-option', '-p', '-u', '-t', target, '@vargus_line')
-        else push('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
-        if (inherited(owner.priorHeader)) push('set-option', '-p', '-u', '-t', target, '@vargus_header')
-        else push('set-option', '-p', '-t', target, '@vargus_header', owner.priorHeader!)
-        push('set-option', '-p', '-u', '-t', target, '@vargus_owner')
-        await this.command(...args)
-        return
-      }
+      const args: string[] = []
+      const push = (...cmd: string[]) => { if (args.length) args.push(';'); args.push(...cmd) }
       if (owner.priorFreshness) for (const name of freshnessOptions) {
         const prior = owner.priorFreshness[name]
-        if (prior === undefined) await this.command('set-option', '-p', '-u', '-t', target, name)
-        else await this.command('set-option', '-p', '-t', target, name, prior)
+        if (prior === undefined) push('set-option', '-p', '-u', '-t', target, name)
+        else push('set-option', '-p', '-t', target, name, prior)
       }
-      if (inherited(owner.priorLine)) await this.command('set-option', '-p', '-u', '-t', target, '@vargus_line')
-      else await this.command('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
-      await this.command('set-option', '-p', '-u', '-t', target, '@vargus_owner')
+      if (inherited(owner.priorLine)) push('set-option', '-p', '-u', '-t', target, '@vargus_line')
+      else push('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
+      if (process.platform === 'win32') {
+        if (inherited(owner.priorHeader)) push('set-option', '-p', '-u', '-t', target, '@vargus_header')
+        else push('set-option', '-p', '-t', target, '@vargus_header', owner.priorHeader!)
+      }
+      push('set-option', '-p', '-u', '-t', target, '@vargus_owner')
+      await this.command(...args)
     } catch { /* the pane may already have been closed */ }
   }
 
@@ -504,15 +518,18 @@ export class TmuxOutput {
   private async installNativeRows(state: State): Promise<void> {
     const native = state.native!
     const file = join(this.directory, 'select-rows.mjs')
-    await writeFile(file, `import { TmuxOutput } from ${JSON.stringify(pathToFileURL(import.meta.filename).href)}\n`
-      + `await TmuxOutput.selectNativeRows(${[this.socket, this.session, this.directory].map(value => JSON.stringify(value)).join(', ')})\n`, { mode: 0o600 })
+    const cacheDir = join(this.stateRoot, 'node-cache')
+    await writeFile(file,
+      `import { enableCompileCache } from 'node:module'\n`
+      + `try { enableCompileCache(${JSON.stringify(cacheDir)}) } catch {}\n`
+      + `const { TmuxOutput } = await import(${JSON.stringify(pathToFileURL(import.meta.filename).href)})\n`
+      + `await TmuxOutput.selectNativeRows(${[this.socket, this.session, this.directory].map(value => JSON.stringify(value)).join(', ')})\n`,
+      { mode: 0o600 })
     native.rows = { command: `run-shell -b ${nativeQuote(`& ${powershellQuote(process.execPath)} ${powershellQuote(file)}`)}`, hooks: [], prior: {} }
     // psmux has one hook table per server/session. Indexed names are literal;
     // append to its command vector instead, and remove only our exact command.
     const before = await this.command('show-hooks', ...this.sessionArgs())
-    for (const event of ['after-select-window', 'after-new-window', 'after-select-pane', 'after-kill-pane',
-      'after-split-window', 'after-break-pane', 'after-join-pane', 'after-swap-pane', 'after-rotate-window',
-      'window-unlinked', 'pane-exited', 'client-attached']) {
+    for (const event of NATIVE_ROW_HOOKS) {
       const entries = this.nativeHookEntries(before, event)
       // A vector already mixed with colliding literal names is unreadable.
       // Leave it alone; normal rendering still reconciles window height.
@@ -599,6 +616,8 @@ export class TmuxOutput {
         if (!state.owners.length) { await this.restore(state); state = undefined }
       }
       if (state?.owners.some(owner => owner.pane === this.pane)) throw new Error('VArgus is already running in this pane.')
+      let attachedWindowsKey = ''
+      let attachedWindowCheckedAt = -Infinity
       try {
         if (!state) {
           if (process.platform === 'win32') {
@@ -617,6 +636,8 @@ export class TmuxOutput {
             if (rows <= 1 && !live.status_format[0]) {
               const left = snap.options.get('status-left') ?? ''
               if (!await this.nativeAppendRequired(left, snap)) {
+              attachedWindowsKey = snap.windows.join('\0')
+              attachedWindowCheckedAt = Date.now()
               const leftLength = snap.options.get('status-left-length') ?? ''
               const rightLength = snap.options.get('status-right-length') ?? ''
               const priorLeftAlias = snap.options.get('@vargus_original_left') ?? ''
@@ -668,11 +689,14 @@ export class TmuxOutput {
             // Keep a custom bar's format expansion (including shell jobs) in
             // tmux; VArgus never evaluates or reconstructs its rendered text.
             state.windowRows = { emptyHooks: [], status, active, aliases, hooks: [], command: [] }
-            for (const [name, value] of aliases) await this.command('set-option', '-t', this.session, name, value)
+            const setupArgs: string[] = []
+            const pushSetup = (...cmd: string[]) => { if (setupArgs.length) setupArgs.push(';'); setupArgs.push(...cmd) }
+            for (const [name, value] of aliases) pushSetup('set-option', '-t', this.session, name, value)
             const original = (i: number) => aliases[i] ? `#{E:${aliases[i]![0]}}` : ''
-            for (let i = 0; i <= rows; i++) await this.command('set-option', '-t', this.session,
+            for (let i = 0; i <= rows; i++) pushSetup('set-option', '-t', this.session,
               `status-format[${i}]`, `#{?${present},${i === 0 ? ROW : original(i - 1)},${original(i)}}`)
-            await this.command('set-option', '-t', this.session, 'status', active)
+            pushSetup('set-option', '-t', this.session, 'status', active)
+            await this.command(...setupArgs)
             const allowed = `#{||:#{==:#{status},${status}},#{==:#{status},${active}}}`
             const choose = `if-shell -F -t '${this.session}' '${present}' "set-option -t '${this.session}' status ${active}" "set-option -t '${this.session}' status ${status}"`
             state.windowRows.command = [allowed, choose]
@@ -734,6 +758,8 @@ export class TmuxOutput {
         state.owners.push(this.owner)
         await this.save(state)
         this.nativeBase = state.native?.base
+        this.nativeWindowsKey = attachedWindowsKey
+        this.nativeWindowCheckedAt = attachedWindowCheckedAt
         this.nativeRows = state.native?.rows ? state.native : undefined
         this.published.clear()
         this.attached = true
@@ -743,6 +769,8 @@ export class TmuxOutput {
         if (process.platform === 'win32' && state?.native) {
           this.attached = false
           this.nativeBase = undefined
+          this.nativeWindowsKey = ''
+          this.nativeWindowCheckedAt = -Infinity
           this.nativeRows = undefined
           this.published.clear()
           await this.clearOwner(this.owner)
@@ -771,11 +799,27 @@ export class TmuxOutput {
       // A render must not read the shared JSON while another owner saves it.
       if (this.nativeBase?.sharedMark && (nativeSnap.options.get('@vargus_native_layout') ?? '') !== this.nativeBase.sharedMark) {
         this.nativeBase = undefined
+        this.nativeWindowsKey = ''
+        this.nativeWindowCheckedAt = -Infinity
         if (this.nativeRows) delete this.nativeRows.base
       }
-      if (this.nativeBase && await this.nativeAppendRequired(this.nativeBase.left, nativeSnap)) {
-        await this.nativeAppendFallback()
-        fellBack = true
+      if (this.nativeBase) {
+        let needAppend = this.nativeGlobalAppendRequired(this.nativeBase.left, nativeSnap)
+        if (!needAppend) {
+          const now = Date.now()
+          const windowsKey = nativeSnap.windows.join('\0')
+          if (windowsKey !== this.nativeWindowsKey || now < this.nativeWindowCheckedAt || now >= this.nativeWindowCheckedAt + NATIVE_WINDOW_CHECK_MS) {
+            needAppend = await this.nativeWindowAppendRequired(nativeSnap.windows)
+            if (!needAppend) {
+              this.nativeWindowsKey = windowsKey
+              this.nativeWindowCheckedAt = now
+            }
+          }
+        }
+        if (needAppend) {
+          await this.nativeAppendFallback()
+          fellBack = true
+        }
       }
     }
     const columns = availableWidth ?? (nativeSnap ? Math.max(0, nativeSnap.windowWidth - TMUX_PADDING.length) : await this.width())
@@ -810,8 +854,14 @@ export class TmuxOutput {
       }
       return
     }
-    const clients = await this.command('list-clients', '-t', this.session, '-F', '#{client_name}')
-    for (const client of clients.split('\n').filter(Boolean)) await this.command('refresh-client', '-S', '-t', client)
+    const clients = (await this.command('list-clients', '-t', this.session, '-F', '#{client_name}')).split('\n').filter(Boolean)
+    if (!clients.length) return
+    const refreshArgs: string[] = []
+    for (const client of clients) {
+      if (refreshArgs.length) refreshArgs.push(';')
+      refreshArgs.push('refresh-client', '-S', '-t', client)
+    }
+    await this.command(...refreshArgs)
   }
 
   async detach(): Promise<void> {
@@ -826,6 +876,9 @@ export class TmuxOutput {
       else await this.restore(state)
     })
     this.attached = false
+    this.nativeBase = undefined
+    this.nativeWindowsKey = ''
+    this.nativeWindowCheckedAt = -Infinity
     this.nativeRows = undefined
   }
 

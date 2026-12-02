@@ -7,5 +7,9 @@ while [[ -h "$source_path" ]]; do
   [[ "$source_path" = /* ]] || source_path=$source_dir/$source_path
 done
 vargus_root=$(cd -P -- "$(dirname -- "$source_path")/.." && pwd)
+if [[ -z "${NODE_COMPILE_CACHE+x}" ]]; then
+  tmp_base=${TMPDIR:-/tmp}
+  export NODE_COMPILE_CACHE="${tmp_base%/}/vargus-node-cache-${UID:-user}"
+fi
 export VARGUS_CLI_MAIN=1
 exec node "$vargus_root/src/cli.ts" "$@"

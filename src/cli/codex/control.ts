@@ -215,8 +215,8 @@ export async function standalone(args: string[], automatic = false): Promise<num
         if (value?.thread === thread && running(value.target.pid)) addBinding(value)
       }
       if (!name.endsWith('.json')) continue
-      const value = await readRunning(join(controlRoot(), name))
-      if (value?.thread === thread) addBinding(value)
+      const value = await json<Running>(join(controlRoot(), name))
+      if (value?.thread === thread && await matchesWorker(value)) addBinding(value)
     }
     for (const name of await readdir(footerRoot())) {
       if (!name.endsWith('.json')) continue

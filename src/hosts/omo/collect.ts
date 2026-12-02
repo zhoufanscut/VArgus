@@ -48,6 +48,7 @@ export type OmoHistory = {
   agents: Set<string>
   subagentSkills: Map<string, Set<string>>
   spawnReceipts: Map<string, MutableSpawnReceipt>
+  spawnsVersion: number
   usage: Map<string, AssistantUsage>
   latestUsage?: AssistantUsage
   edits: Set<string>
@@ -203,9 +204,7 @@ function agent(state: OmoHistory, value: unknown): void {
   if (hasEpoch && epoch === undefined) {
     receipt.confirmed = true
     addSkillNames(receipt.confirmedSkills, item)
-    return
-  }
-  if (isProvisionalSpawnReceipt(item)) {
+  } else if (isProvisionalSpawnReceipt(item)) {
     if (receipt.confirmedEpochs.has(epoch)) {
       addSkillNames(receipt.confirmedSkills, item)
     } else {
@@ -226,6 +225,7 @@ function agent(state: OmoHistory, value: unknown): void {
       receipt.provisionalRuns.delete(epoch)
     }
   }
+  state.spawnsVersion++
 }
 
 export const omoSettingsReducer: HistoryReducer<OmoSettings> = {
@@ -251,7 +251,7 @@ export type OmoEntryInput = {
 export function createOmoHistory(): OmoHistory {
   return {
     counts: initialCounts(), entries: new Set(), calls: new Set(),
-    agents: new Set(), subagentSkills: new Map(), spawnReceipts: new Map(), usage: new Map(), edits: new Set(),
+    agents: new Set(), subagentSkills: new Map(), spawnReceipts: new Map(), spawnsVersion: 0, usage: new Map(), edits: new Set(),
   }
 }
 
@@ -337,6 +337,10 @@ export function collectOmoAgents(ctx: NativeContext): ReadonlySet<string> {
 
 export function collectOmoSubagentSkills(ctx: NativeContext): OmoSubagentSkillMap {
   return ctx.sessionManager.reduceHistory(omoHistoryReducer).subagentSkills
+}
+
+export function collectOmoHistory(ctx: NativeContext): OmoHistory {
+  return ctx.sessionManager.reduceHistory(omoHistoryReducer)
 }
 
 export function collectOmoSpawns(ctx: NativeContext): OmoSpawnReceiptMap {

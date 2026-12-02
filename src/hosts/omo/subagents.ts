@@ -479,6 +479,31 @@ function consumeJsonlLine(file: JsonlFileState, lineBuf: Buffer): void {
   if (isPlainObject(parsed)) foldOmoEntry(file.state, parsed, `line:${lineIndex}`)
 }
 
+function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const item of a) if (!b.has(item)) return false
+  return true
+}
+
+function sameSubagentSnapshot(a: SubagentSnapshot, b: SubagentSnapshot): boolean {
+  if (a.tokens !== b.tokens || a.tools !== b.tools) return false
+  if (!sameSet(a.taskIds, b.taskIds)) return false
+  if (a.skills.size !== b.skills.size) return false
+  for (const [taskId, names] of a.skills) {
+    const other = b.skills.get(taskId)
+    if (!other || !sameSet(names, other)) return false
+  }
+  if (a.refusedTasks.size !== b.refusedTasks.size) return false
+  for (const [taskId, runs] of a.refusedTasks) {
+    const other = b.refusedTasks.get(taskId)
+    if (!other || runs.length !== other.length) return false
+    for (let i = 0; i < runs.length; i++) {
+      if (runs[i]!.runStartEpoch !== other[i]!.runStartEpoch || runs[i]!.runEpoch !== other[i]!.runEpoch) return false
+    }
+  }
+  return true
+}
+
 // Asynchronous reader for OmO's on-disk `senpi-task` store.
 export class OmoSubagents {
   private readonly resolveOptions: ResolveStateDirOptions | undefined
@@ -654,7 +679,8 @@ export class OmoSubagents {
       const duration = Math.max(0, Date.now() - start)
       this.timing = { start: now, end: now + duration, duration }
       this.hasActive = hasActive
-      this.current = { tokens, tools, taskIds, skills, refusedTasks }
+      const next: SubagentSnapshot = { tokens, tools, taskIds, skills, refusedTasks }
+      if (!sameSubagentSnapshot(this.current, next)) this.current = next
     } catch {
       if (this.isStale(generation)) return
       const duration = Math.max(0, Date.now() - start)

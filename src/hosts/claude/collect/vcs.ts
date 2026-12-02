@@ -157,13 +157,15 @@ async function readGit($: EngineInterface, remote: string | null): Promise<VcsVa
   const out = initialVcs()
   out.kind = 'git'
   out.repo = remote ? repoNameFromUrl(remote) : null
-  const dirRun = await $.process.run([...GIT, 'rev-parse', '--absolute-git-dir'], { env: GIT_ENV })
+  const [dirRun, run] = await Promise.all([
+    $.process.run([...GIT, 'rev-parse', '--absolute-git-dir'], { env: GIT_ENV }),
+    $.process.run([...GIT, 'status', '--porcelain=v2', '--branch'], { env: GIT_ENV }),
+  ])
   const gitDir = dirRun.exitCode === 0 ? dirRun.stdout.trim() : ''
   // A linked worktree's own git dir (`<common>/worktrees/<name>`) holds a
   // `commondir` file; the main one's does not. Read from the file, not by
   // comparing paths, so a symlinked spelling can't tell them apart wrongly.
   if (gitDir && (await $.fs.exists(`${gitDir}/commondir`))) out.worktree = baseName(gitDir)
-  const run = await $.process.run([...GIT, 'status', '--porcelain=v2', '--branch'], { env: GIT_ENV })
   if (run.exitCode !== 0) return out
   // Past 4 MiB of output the counts are those of the part read, a lower
   // bound (the branch headers come first, so ahead/behind stay whole).
@@ -332,8 +334,10 @@ const SVN = ['svn', '--non-interactive'] as const
 
 async function readSvn($: EngineInterface): Promise<VcsValues> {
   const out = initialVcs()
-  const info = await $.process.run([...SVN, 'info', '--xml'])
-  const status = await $.process.run([...SVN, 'status', '--xml'])
+  const [info, status] = await Promise.all([
+    $.process.run([...SVN, 'info', '--xml']),
+    $.process.run([...SVN, 'status', '--xml']),
+  ])
   if (info.exitCode !== 0 && status.exitCode !== 0) return out
   out.kind = 'svn'
   if (info.exitCode === 0) {

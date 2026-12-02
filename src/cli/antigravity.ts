@@ -88,11 +88,12 @@ export async function renderAntigravityStatusLine(
     id, payload.workspace?.current_dir ?? payload.cwd ?? runtime.fallbackCwd ?? process.cwd(),
     options, noColor, isWsl])
   const file = cachePath(dir, 'row', key)
-  const previous = await readCache<CachedRow | string>(file)
+  const previousPromise = readCache<CachedRow | string>(file)
   let current: { parts: RenderedPart[]; line: string }
   try {
     current = await collectLine(payload, runtime)
   } catch (error) {
+    const previous = await previousPromise
     const columns = availableColumns(payload.terminal_width)
     const style = { t: makeTheme(options.theme, noColor, ANTIGRAVITY_THEME, options.customTheme), l: resolveLabels('en'), isWsl }
     if (isCachedRowV3(previous) || isCachedRowV2(previous)) {
@@ -105,6 +106,7 @@ export async function renderAntigravityStatusLine(
     }
     throw error
   }
+  const previous = await previousPromise
   if (!isCachedRowV3(previous) || !sameParts(previous.parts, current.parts)) {
     await writeCache(dir, file, { version: 3, parts: current.parts } satisfies CachedRowV3).catch(() => {})
   }
@@ -152,32 +154,31 @@ async function collectLine(payload: AntigravityPayload, runtime: StatuslineRunti
       }
       const transcript = await readTranscriptState(transcriptPath, cacheDir, transcriptContext)
       if (options.session) values.session.startedAt = transcript.startedAt
-      if (options.tokens || options.callCounts) {
-        values.session.counts = options.includeSubagents && transcript.subagentIds.length > 0
-          ? await collectAntigravitySubagentCounts({
+      mutatingToolsSeen = transcript.mutatingToolsSeen
+      const [counts, rate, vcs] = await Promise.all([
+        (options.tokens || options.callCounts) && options.includeSubagents && transcript.subagentIds.length > 0
+          ? collectAntigravitySubagentCounts({
             rootTranscriptPath: transcriptPath,
             rootId: resolveConversationId(payload),
             rootTranscript: transcript,
             cacheDir,
             context: transcriptContext,
           })
-          : transcript.counts
-      }
-      if (options.tokens && transcript.firstLineHash) {
-        values.session.tokensPerSecond = await updateAntigravityRate(
-          transcriptPath,
-          transcript,
-          payload,
-          cacheDir,
-          now,
-          runtime.observedAt ?? now,
-        )
-      }
-      mutatingToolsSeen = transcript.mutatingToolsSeen
+          : Promise.resolve((options.tokens || options.callCounts) ? transcript.counts : undefined),
+        options.tokens && transcript.firstLineHash
+          ? updateAntigravityRate(transcriptPath, transcript, payload, cacheDir, now, runtime.observedAt ?? now)
+          : Promise.resolve(undefined),
+        collectVcs && values.core.cwd
+          ? readCachedVcs(values.core.cwd, sessionKey, mutatingToolsSeen, cacheDir, now)
+          : Promise.resolve(undefined),
+      ])
+      if (counts !== undefined) values.session.counts = counts
+      if (rate !== undefined) values.session.tokensPerSecond = rate
+      if (vcs !== undefined) values.vcs = vcs
     }
   }
 
-  if (collectVcs && values.core.cwd) {
+  if (collectVcs && values.core.cwd && !sessionKey) {
     values.vcs = await readCachedVcs(
       values.core.cwd,
       sessionKey,

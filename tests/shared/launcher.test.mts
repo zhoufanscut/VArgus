@@ -405,3 +405,29 @@ test('Codex tmux controls fail outside Codex with host guidance and keep thread-
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('POSIX bin/vargus defaults NODE_COMPILE_CACHE under TMPDIR and preserves explicit overrides', { skip: process.platform === 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-bin-cache-'))
+  try {
+    const unsetDir = join(dir, 'unset')
+    const emptyDir = join(dir, 'empty')
+    await mkdir(unsetDir)
+    await mkdir(emptyDir)
+
+    const envUnset: NodeJS.ProcessEnv = { ...process.env, TMPDIR: unsetDir }
+    delete envUnset.NODE_COMPILE_CACHE
+    const res1 = await exec(resolve('bin/vargus'), ['--version'], { env: envUnset, timeout: 10000 })
+    assert.match(res1.stdout, /^vargus /)
+    const created = await readdir(unsetDir)
+    assert.ok(created.some(name => name.startsWith('vargus-node-cache-')), `expected default cache dir in ${JSON.stringify(created)}`)
+
+    const res2 = await exec(resolve('bin/vargus'), ['--version'], {
+      env: { ...process.env, TMPDIR: emptyDir, NODE_COMPILE_CACHE: '' },
+      timeout: 10000,
+    })
+    assert.match(res2.stdout, /^vargus /)
+    assert.deepEqual(await readdir(emptyDir), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

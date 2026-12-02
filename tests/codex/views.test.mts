@@ -454,3 +454,44 @@ test('Views discovers compressed .jsonl.zst logs, handles same-stem transitions 
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('Views.refresh skips older date folders by default while scanning yesterday+today and supports includeOlder', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'vargus-views-date-prune-'))
+  const oldDir = join(home, 'sessions', '2025', '01', '01')
+  const yesterdayDir = join(home, 'sessions', '2026', '12', '01')
+  const todayDir = join(home, 'sessions', '2026', '12', '02')
+  await mkdir(oldDir, { recursive: true })
+  await mkdir(yesterdayDir, { recursive: true })
+  await mkdir(todayDir, { recursive: true })
+  const metaLine = (id: string, parent?: string, path?: string) => JSON.stringify({
+    type: 'session_meta',
+    payload: { id, cwd: '/project', source: parent ? { subagent: { thread_spawn: { parent_thread_id: parent, agent_path: path } } } : 'cli' },
+  }) + '\n'
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const rootFile = join(todayDir, 'rollout-root.jsonl')
+    await writeFile(rootFile, metaLine('root'))
+    await writeFile(join(yesterdayDir, 'rollout-yesterday.jsonl'), metaLine('yesterday', 'root', '/root/yesterday'))
+    await writeFile(join(oldDir, 'rollout-old.jsonl.zst'), zlib.zstdCompressSync(Buffer.from(metaLine('old-restore'))))
+
+    const views = new Views(home, 'root', rootFile)
+    await views.refresh(true)
+    assert.equal(decompressCalls, 0, 'older date directory must be skipped in default on mode')
+    assert.deepEqual(new Set(views.family().map(v => v.thread)), new Set(['root', 'yesterday']))
+    assert.equal(views.known.has('old-restore'), false)
+
+    await views.refresh(true, true)
+    assert.equal(decompressCalls, 1, 'includeOlder=true must discover older compressed rollouts for restore')
+    assert.equal(views.known.has('old-restore'), true)
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
+    await rm(home, { recursive: true, force: true })
+  }
+})

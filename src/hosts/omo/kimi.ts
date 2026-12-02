@@ -36,9 +36,10 @@ export class OmoKimi {
     return windows
   }
 
-  async refresh(provider: string | undefined, now = Date.now()): Promise<void> {
-    if (this.disposed) return
+  async refresh(provider: string | undefined, now = Date.now()): Promise<boolean> {
+    if (this.disposed) return false
     if (provider !== 'kimi-coding') {
+      const changed = this.selected
       if (this.selected) {
         this.controller?.abort()
         this.controller = undefined
@@ -48,29 +49,29 @@ export class OmoKimi {
         this.failures = 0
       }
       this.selected = false
-      return
+      return changed
     }
     this.selected = true
-    if (this.controller || now < this.retryAt) return
+    if (this.controller || now < this.retryAt) return false
     const controller = new AbortController()
     this.controller = controller
     const timeout = setTimeout(() => controller.abort(), 30_000)
     timeout.unref()
     try {
       const auth = await this.resolveAuth()
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted) return false
       const region = auth?.env?.KIMI_CODE_REGION
       const url = region === 'mainland-cn' ? URLS['mainland-cn'] : region === 'global' ? URLS.global : undefined
       if (!auth?.auth.apiKey || !url) {
         this.error = 'auth'
         this.retryAt = now + 120_000
-        return
+        return true
       }
       if (auth.auth.baseUrl && auth.auth.baseUrl.replace(/\/+$/, '') !== url.replace(/\/v1\/usages$/, '')
         && auth.auth.baseUrl.replace(/\/+$/, '') !== url.replace(/\/usages$/, '')) {
         this.error = 'auth'
         this.retryAt = now + 120_000
-        return
+        return true
       }
       // Native fetch with an explicit timeout, cancellation, redirect policy
       // and provider retry cadence keeps this source-only extension dependency-free.
@@ -78,7 +79,7 @@ export class OmoKimi {
         headers: { Authorization: `Bearer ${auth.auth.apiKey}`, Accept: 'application/json' },
         signal: controller.signal, redirect: 'error',
       })
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted) return false
       if (!response.ok) {
         this.error = response.status === 429 ? 'rate_limited' : response.status === 401 || response.status === 403 ? 'auth' : 'network'
         this.failures = response.status === 429 ? this.failures + 1 : 0
@@ -86,26 +87,28 @@ export class OmoKimi {
         const retryMs = /^\s*\d+\s*$/.test(retry) ? Math.min(Number(retry) * 1000, 3_600_000) : 0
         this.retryAt = Date.now() + (response.status === 429
           ? Math.max(Math.min(90_000 * 2 ** (this.failures - 1), 300_000), retryMs) : 120_000)
-        return
+        return true
       }
       const body: unknown = await response.json()
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted) return false
       const usage = parseKimiUsage(body)
       if (!usage) {
         this.error = 'network'
         this.retryAt = Date.now() + 120_000
-        return
+        return true
       }
       const succeededAt = Date.now()
       this.usage = { data: usage, at: succeededAt }
       this.error = null
       this.retryAt = succeededAt + 90_000
       this.failures = 0
+      return true
     } catch (error) {
       if (!(error instanceof Error)) throw error
-      if (this.controller !== controller || this.disposed) return
+      if (this.controller !== controller || this.disposed) return false
       this.error = 'network'
       this.retryAt = Date.now() + 120_000
+      return true
     } finally {
       clearTimeout(timeout)
       if (this.controller === controller) this.controller = undefined

@@ -27,6 +27,8 @@ import {
 } from './state.ts'
 
 type Request = { id: string; action: 'on' | 'off' }
+const IDLE_RENEW_MS = 3000
+const VIEWS_REFRESH_MS = 3000
 
 export class RolloutReaderCache {
   private readers = new Map<string, RolloutReader>()
@@ -93,9 +95,10 @@ export async function rowWorker(spec: Spec): Promise<number> {
   const getReader = (targetView: View): RolloutReader => readers.get(targetView)
   const suppressed = new Set<string>()
   let mode = spec.mode, selected: string | undefined, error: string | undefined
-  let stopping = false, attached = false, optionsAt = 0, refreshAt = 0, renderAt = 0
+  let stopping = false, attached = false, optionsAt = 0, refreshAt = 0, lastViewsRefreshAt = 0, renderAt = 0
   let lastConfirmed: string | undefined, readingError: string | undefined, configError: Error | undefined, published = ''
   let lastOutputLine: string | undefined, lastOutputWidth: number | undefined, lastOutputAt = 0
+  let pendingCount: number | undefined
   let lastReadings: { thread: string; label: string; readFailed: boolean; line: ReturnType<typeof codexLine> } | undefined
   let paused: Running['paused']
   let identity: 'first' | 'whole' | 'none' = 'none'
@@ -137,33 +140,48 @@ export async function rowWorker(spec: Spec): Promise<number> {
   }
   const state = async (): Promise<Running> => ({ pid: process.pid, thread, transcript: spec.transcript, target, token: spec.token, version: workerVersion,
     reload: { version: 1, home: spec.home, options, overrideKeys: spec.overrideKeys },
-    mode, selected, paused, pending: (await backups(target)).length, error })
+    mode, selected, paused, pending: pendingCount ?? (pendingCount = (await backups(target)).length), error })
   const step = async () => {
     if (Date.now() >= optionsAt) {
       syncCheckoutOptions()
       optionsAt = Date.now() + 1000
     }
-    if (Date.now() >= refreshAt) {
-      await views.refresh(mode === 'on' && foldSubagents)
+    let refreshedThisStep = false
+    const refreshViews = async () => {
+      await views.refresh(mode === 'on' && foldSubagents, mode === 'restore')
       if (mode === 'on') await footerSettings.preload(views.family().map(view => view.cwd))
-      refreshAt = Date.now() + 1000
+      lastViewsRefreshAt = Date.now()
+      refreshAt = lastViewsRefreshAt + VIEWS_REFRESH_MS
+      refreshedThisStep = true
     }
-    const saved = mode === 'restore' ? new Map((await backups(target)).map(backup => [backup.thread, backup.selection])) : undefined
+    if (Date.now() >= refreshAt || Date.now() < lastViewsRefreshAt) await refreshViews()
+    const restoreBackups = mode === 'restore' ? await backups(target) : undefined
+    if (restoreBackups !== undefined) pendingCount = restoreBackups.length
+    const saved = restoreBackups ? new Map(restoreBackups.map(backup => [backup.thread, backup.selection])) : undefined
     // A new root replaces the reader, but earlier footer backups still belong
     // to this TUI. Restore those views too; on-mode readings stay in one family.
-    candidates = saved ? views.restoreCandidates(saved.keys()) : views.family()
-    const layouts = saved ? [...saved.values()] : candidates.map(view => {
-      try { return footerSettings.get(view.cwd) } catch { return undefined }
-    })
-    const identities = layouts.map(footerIdentity)
-    identity = identities.length && identities.every(value => value !== 'none')
-      ? identities.every(value => value === 'first') ? 'first' : 'whole' : 'none'
-    const screen = await input.snapshot(), view = select(screen)
+    const updateCandidates = () => {
+      candidates = saved ? views.restoreCandidates(saved.keys()) : views.family()
+      const layouts = saved ? [...saved.values()] : candidates.map(view => {
+        try { return footerSettings.get(view.cwd) } catch { return undefined }
+      })
+      const identities = layouts.map(footerIdentity)
+      identity = identities.length && identities.every(value => value !== 'none')
+        ? identities.every(value => value === 'first') ? 'first' : 'whole' : 'none'
+    }
+    updateCandidates()
+    const screen = await input.snapshot()
+    let view = select(screen)
+    if (!view && !refreshedThisStep && (Date.now() < lastViewsRefreshAt || Date.now() >= lastViewsRefreshAt + 1000)) {
+      await refreshViews()
+      updateCandidates()
+      view = select(screen)
+    }
     const changed = selected !== view?.thread
     selected = view?.thread
     if (changed) readingError = undefined
     error = undefined
-    if (view && !stopRequested()) {
+    if (view && !stopRequested() && (mode === 'restore' || !suppressed.has(view.thread))) {
       try {
         const found = await findFooterBackup(target, view.thread)
         const backupFile = found?.file ?? footerPath(target, view.thread)
@@ -177,12 +195,15 @@ export async function rowWorker(spec: Spec): Promise<number> {
             restoreFooter(selection)
             backup = { target, thread: view.thread, selection }
             await save(backupFile, backup)
+            pendingCount = undefined
           }
           await change(clearFooter, view.thread)
           suppressed.add(view.thread)
         } else if (mode === 'restore' && backup && codexComposer(screen, '')) {
           await change(restoreFooter(backup.selection), view.thread)
           await rm(backupFile, { force: true })
+          saved?.delete(view.thread)
+          if (pendingCount !== undefined) pendingCount = Math.max(0, pendingCount - 1)
           suppressed.delete(view.thread)
         } else if (mode === 'restore' && backup) {
           error = 'Footer restoration paused: leave the composer empty.'
@@ -246,11 +267,14 @@ export async function rowWorker(spec: Spec): Promise<number> {
       if (line) {
         const newlyAttached = !attached
         if (!attached) { await output.attach(); attached = true }
-        // On Windows psmux, skip redundant unchanged updates for up to 2 s while
-        // keeping the 5 s freshness deadline comfortably renewed.
-        const skipUnchanged = process.platform === 'win32' && !newlyAttached && !changed && !pauseChanged
-          && line === lastOutputLine && width === lastOutputWidth && renderStart < lastOutputAt + 2000
-        if (!skipUnchanged) {
+        // Skip redundant unchanged updates for up to 3 s while keeping the 5 s
+        // freshness deadline renewed well within REFRESH_GRACE_MS.
+        const skipUnchanged = !newlyAttached && !changed && !pauseChanged
+          && line === lastOutputLine && width === lastOutputWidth
+          && renderStart >= lastOutputAt && renderStart < lastOutputAt + IDLE_RENEW_MS
+        if (skipUnchanged) {
+          renderAt = Math.min(renderAt, lastOutputAt + IDLE_RENEW_MS)
+        } else {
           await output.update(line, width, staleStyle, parts)
           lastOutputLine = line
           lastOutputWidth = width
@@ -293,6 +317,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
       const request = await json<Request>(requestPath(spec))
       if (request) {
         await rm(requestPath(spec), { force: true })
+        pendingCount = undefined
         try {
           mode = request.action === 'on' ? 'on' : 'restore'
           readingError = undefined
@@ -305,8 +330,8 @@ export async function rowWorker(spec: Spec): Promise<number> {
           await save(replyPath(request.id), await state())
         } catch (e) { await save(replyPath(request.id), { ...await state(), failed: (e as Error).message }) }
       } else await step()
-      if (stopRequested() || (mode === 'restore' && !(await backups(target)).length)) break
-      const steadyPoll = process.platform === 'win32' && mode === 'on' && attached && !!selected && suppressed.has(selected)
+      if (stopRequested() || (mode === 'restore' && (pendingCount !== undefined ? pendingCount === 0 : !(await backups(target)).length))) break
+      const steadyPoll = mode === 'on' && attached && !!selected && suppressed.has(selected)
       const ticks = steadyPoll ? 10 : 5
       for (let i = 0; i < ticks && !stopRequested() && running(target.pid) && !existsSync(requestPath(spec)); i++) await delay(50)
     }

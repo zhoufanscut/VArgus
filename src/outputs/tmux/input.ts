@@ -57,10 +57,12 @@ export class PaneInput {
         visible: pane.hide_cursor === false && !pane.copy_mode && !pane.view_offset, command: this.target.command ?? 'unknown', windowWidth }
     }
     const text = await this.tmux('capture-pane', '-p', '-e', '-t', this.target.pane, ';',
-      'display-message', '-p', '-t', this.target.pane, tmuxFields('#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{cursor_flag}\t#{pane_current_command}'))
+      'display-message', '-p', '-t', this.target.pane, tmuxFields('#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{cursor_flag}\t#{pane_current_command}\t#{window_width}'))
     const lines = text.trimEnd().split('\n')
-    const [x, y, width, visible, command] = splitTmuxFields(lines.pop()!)
-    return { lines, x: Number(x), y: Number(y), width: Number(width), visible: visible === '1', command: this.target.command ?? applicationName(command!) }
+    const [x, y, width, visible, command, winWidth] = splitTmuxFields(lines.pop()!)
+    const parsedWinWidth = Number(winWidth)
+    return { lines, x: Number(x), y: Number(y), width: Number(width), visible: visible === '1', command: this.target.command ?? applicationName(command!),
+      ...(Number.isFinite(parsedWinWidth) && parsedWinWidth > 0 ? { windowWidth: parsedWinWidth } : {}) }
   }
   async submit(text: string, recognizes: (screen: PaneSnapshot, text: string) => boolean): Promise<PaneSnapshot> {
     let screen = await this.snapshot()

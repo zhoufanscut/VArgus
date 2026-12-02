@@ -1143,3 +1143,169 @@ test('OmO token alert threshold switches from 4M (default) to 1M when toggling i
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('OmO idle 1s timer triggers one requestRender per tick without redundant async redraws', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-idle-render-'))
+  const home = join(dir, 'home')
+  const agentDir = join(dir, 'agent')
+  const project = join(dir, 'project')
+  const savedHome = process.env.HOME
+  const savedAgentDir = process.env.OMO_CODING_AGENT_DIR
+  const savedNoColor = process.env.NO_COLOR
+  const hadHome = 'HOME' in process.env
+  const hadAgentDir = 'OMO_CODING_AGENT_DIR' in process.env
+  const hadNoColor = 'NO_COLOR' in process.env
+  t.after(async () => {
+    if (hadHome) process.env.HOME = savedHome
+    else delete process.env.HOME
+    if (hadAgentDir) process.env.OMO_CODING_AGENT_DIR = savedAgentDir
+    else delete process.env.OMO_CODING_AGENT_DIR
+    if (hadNoColor) process.env.NO_COLOR = savedNoColor
+    else delete process.env.NO_COLOR
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await mkdir(home, { recursive: true })
+  await mkdir(project, { recursive: true })
+  process.env.HOME = home
+  process.env.OMO_CODING_AGENT_DIR = agentDir
+  process.env.NO_COLOR = '1'
+
+  let renderCount = 0
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>()
+  const entries: SessionEntry[] = [
+    { id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
+      data: { enabled: true, options: { repo: false, branch: false, status: false, rateLimits: false } } },
+  ]
+  const memo = new Map<object, { state: unknown; through: number }>()
+  const ctx = {
+    modelRegistry: { getProviderAuth: async () => undefined },
+    mode: 'tui', cwd: project, model: { id: 'gpt-6.1-sol', provider: 'test' }, thinkingLevel: 'high',
+    getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
+    sessionManager: {
+      getSessionId: () => 'sess-idle',
+      getEntry: (id: string) => entries.find(e => e.id === id),
+      getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
+      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+        const previous = memo.get(reducer)
+        let state = previous ? previous.state as S : reducer.initial()
+        for (let i = previous?.through ?? 0; i < entries.length; i++) state = reducer.add(state, entries[i]!)
+        memo.set(reducer, { state, through: entries.length })
+        return state
+      },
+    },
+    ui: {
+      setFooter() {},
+      setWidget(_key: string, factory: ((tui: { requestRender(): void }) => unknown) | undefined) {
+        factory?.({ requestRender() { renderCount++ } })
+      },
+      notify() {},
+    },
+  }
+  const api: OmoApi = {
+    on(name, handler) { handlers.set(name, handler as (event: unknown, ctx: unknown) => void); return () => handlers.delete(name) },
+    getSubscriptionLimits: () => [],
+    onSubscriptionLimits: () => () => {},
+    appendEntry() {},
+    registerCommand() {},
+  }
+
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  vargus(api, {})
+  handlers.get('session_start')?.({}, ctx)
+  try {
+    await new Promise(resolveTick => setTimeout(resolveTick, 30))
+    const afterStart = renderCount
+    t.mock.timers.tick(1000)
+    await new Promise(resolveTick => setTimeout(resolveTick, 30))
+    assert.equal(renderCount, afterStart + 1, 'throttled idle subagent scan must not add an extra requestRender')
+  } finally {
+    handlers.get('session_shutdown')?.({}, ctx)
+  }
+})
+
+test('OmO updates mainSpawns when a post-start task spawn arrives with malformed run_epoch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-bad-epoch-'))
+  const home = join(dir, 'home')
+  const agentDir = join(dir, 'agent')
+  const project = join(dir, 'project')
+  const savedHome = process.env.HOME
+  const savedAgentDir = process.env.OMO_CODING_AGENT_DIR
+  const savedNoColor = process.env.NO_COLOR
+  const hadHome = 'HOME' in process.env
+  const hadAgentDir = 'OMO_CODING_AGENT_DIR' in process.env
+  const hadNoColor = 'NO_COLOR' in process.env
+  t.after(async () => {
+    if (hadHome) process.env.HOME = savedHome
+    else delete process.env.HOME
+    if (hadAgentDir) process.env.OMO_CODING_AGENT_DIR = savedAgentDir
+    else delete process.env.OMO_CODING_AGENT_DIR
+    if (hadNoColor) process.env.NO_COLOR = savedNoColor
+    else delete process.env.NO_COLOR
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await mkdir(home, { recursive: true })
+  await mkdir(project, { recursive: true })
+  process.env.HOME = home
+  process.env.OMO_CODING_AGENT_DIR = agentDir
+  process.env.NO_COLOR = '1'
+
+  let widget: { render(width: number): string[] } | undefined
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>()
+  const entries: SessionEntry[] = [
+    { id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
+      data: { enabled: true, options: { repo: false, branch: false, status: false, rateLimits: false } } },
+  ]
+  const memo = new Map<object, { state: unknown; through: number }>()
+  const ctx = {
+    modelRegistry: { getProviderAuth: async () => undefined },
+    mode: 'tui', cwd: project, model: { id: 'gpt-6.1-sol', provider: 'test' }, thinkingLevel: 'high',
+    getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
+    sessionManager: {
+      getSessionId: () => 'sess-bad-epoch',
+      getEntry: (id: string) => entries.find(e => e.id === id),
+      getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
+      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+        const previous = memo.get(reducer)
+        let state = previous ? previous.state as S : reducer.initial()
+        for (let i = previous?.through ?? 0; i < entries.length; i++) state = reducer.add(state, entries[i]!)
+        memo.set(reducer, { state, through: entries.length })
+        return state
+      },
+    },
+    ui: {
+      setFooter() {},
+      setWidget(_key: string, factory: ((tui: { requestRender(): void }) => { render(width: number): string[] }) | undefined) {
+        widget = factory?.({ requestRender() {} })
+      },
+      notify() {},
+    },
+  }
+  const api: OmoApi = {
+    on(name, handler) { handlers.set(name, handler as (event: unknown, ctx: unknown) => void); return () => handlers.delete(name) },
+    getSubscriptionLimits: () => [],
+    onSubscriptionLimits: () => () => {},
+    appendEntry() {},
+    registerCommand() {},
+  }
+
+  vargus(api, {})
+  handlers.get('session_start')?.({}, ctx)
+  try {
+    entries.push({
+      id: 'bad-epoch-spawn', type: 'message', timestamp: '', message: {
+        role: 'toolResult', toolCallId: 'c1', toolName: 'task',
+        details: {
+          mode: 'spawn', task_id: 'st_bad_epoch', run_epoch: -1, status: 'pending', queue_position: 1,
+          skills: { requested: ['audit'], resolved: ['audit'], missing: [] },
+        },
+      },
+    })
+    handlers.get('tool_execution_end')?.({}, ctx)
+    const rendered = widget?.render(200).join('\n') ?? ''
+    assert.match(rendered, /🤖1 ⚡1|A:1 S:1/)
+  } finally {
+    handlers.get('session_shutdown')?.({}, ctx)
+  }
+})

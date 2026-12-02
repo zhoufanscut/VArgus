@@ -3,11 +3,60 @@ import { isCompressedRollout, isRolloutFile, readFirstRolloutLine, rolloutStem }
 // Codex 0.167.0's contextual footer exposes the selected agent path even when
 // configurable items are cleared. This is a versioned UI observation, not an API.
 import { readdir, realpath, stat } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, relative, resolve } from 'node:path'
 
 export type View = { thread: string; file: string; parent?: string; path?: string; cwd: string }
 export type ViewScreen = { lines: string[]; x: number; y: number; visible: boolean; command: string }
 export const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, '')
+
+type DateCutoff = { minY: number; minM: number; minD: number }
+
+function parseDateCutoff(realDir: string, rootRealStem: string | undefined): DateCutoff | undefined {
+  if (!rootRealStem) return undefined
+  const rel = relative(realDir, rootRealStem)
+  const match = /^(\d{4})[\\/](\d{2})[\\/](\d{2})[\\/]/.exec(rel)
+  if (!match) return undefined
+  const y = Number(match[1]), m = Number(match[2]), d = Number(match[3])
+  const base = new Date(Date.UTC(y, m - 1, d))
+  if (base.getUTCFullYear() !== y || base.getUTCMonth() !== m - 1 || base.getUTCDate() !== d) return undefined
+  // Allow one day before the root's UTC folder date so midnight-straddling spawns stay visible.
+  const cutoff = new Date(Date.UTC(y, m - 1, d - 1))
+  return { minY: cutoff.getUTCFullYear(), minM: cutoff.getUTCMonth() + 1, minD: cutoff.getUTCDate() }
+}
+
+async function collectSessionFiles(
+  baseDir: string,
+  cutoff: DateCutoff,
+  rel = '',
+  depth = 0,
+  year?: number,
+  month?: number,
+): Promise<string[]> {
+  const dir = rel ? join(baseDir, rel) : baseDir
+  const entries = await readdir(dir, { withFileTypes: true })
+  const out: string[] = []
+  for (const entry of entries) {
+    const entryRel = rel ? join(rel, entry.name) : entry.name
+    if (entry.isDirectory()) {
+      let nextYear = year
+      let nextMonth = month
+      if (depth === 0 && /^\d{4}$/.test(entry.name)) {
+        nextYear = Number(entry.name)
+        if (nextYear < cutoff.minY) continue
+      } else if (depth === 1 && year !== undefined && /^\d{2}$/.test(entry.name)) {
+        nextMonth = Number(entry.name)
+        if (year * 100 + nextMonth < cutoff.minY * 100 + cutoff.minM) continue
+      } else if (depth === 2 && year !== undefined && month !== undefined && /^\d{2}$/.test(entry.name)) {
+        const day = Number(entry.name)
+        if (year * 10000 + month * 100 + day < cutoff.minY * 10000 + cutoff.minM * 100 + cutoff.minD) continue
+      }
+      out.push(...await collectSessionFiles(baseDir, cutoff, entryRel, depth + 1, nextYear, nextMonth))
+    } else if (isRolloutFile(entry.name)) {
+      out.push(entryRel)
+    }
+  }
+  return out
+}
 
 export class Views {
   readonly known = new Map<string, View>()
@@ -17,25 +66,28 @@ export class Views {
   private home: string
   readonly root: string
   private rootFile: string | undefined
+  private realDir: string | undefined
+  private rootRealStemCache: { stem: string; resolved: boolean } | undefined
   constructor(home: string, root: string, rootFile?: string) {
     this.home = home; this.root = root; this.rootFile = rootFile
   }
-  async refresh(includeCompressed = true): Promise<void> {
+  async refresh(includeCompressed = true, includeOlder = false): Promise<void> {
     const directory = join(this.home, 'sessions')
-    const entries = await readdir(directory, { recursive: true })
+    if (this.rootFile && !this.rootRealStemCache?.resolved) {
+      const altRoot = isCompressedRollout(this.rootFile) ? rolloutStem(this.rootFile) : this.rootFile + '.zst'
+      try { this.rootRealStemCache = { stem: rolloutStem(await realpath(this.rootFile)), resolved: true } }
+      catch {
+        try { this.rootRealStemCache = { stem: rolloutStem(await realpath(altRoot)), resolved: true } }
+        catch { this.rootRealStemCache = { stem: rolloutStem(resolve(this.rootFile)), resolved: false } }
+      }
+    }
+    const rootRealStem = this.rootRealStemCache?.stem
+    const realDir = this.realDir ?? await realpath(directory).then(resolved => (this.realDir = resolved), () => resolve(directory))
+    const cutoff = includeOlder ? undefined : parseDateCutoff(realDir, rootRealStem)
+    const entries = cutoff ? await collectSessionFiles(directory, cutoff) : await readdir(directory, { recursive: true })
     const present = new Set(entries)
     for (const name of this.seen) if (!present.has(name)) this.seen.delete(name)
     for (const name of this.failedCompressed.keys()) if (!present.has(name)) this.failedCompressed.delete(name)
-    let rootRealStem: string | undefined
-    if (this.rootFile) {
-      const altRoot = isCompressedRollout(this.rootFile) ? rolloutStem(this.rootFile) : this.rootFile + '.zst'
-      try { rootRealStem = rolloutStem(await realpath(this.rootFile)) }
-      catch {
-        try { rootRealStem = rolloutStem(await realpath(altRoot)) }
-        catch { rootRealStem = rolloutStem(resolve(this.rootFile)) }
-      }
-    }
-    const realDir = await realpath(directory).catch(() => resolve(directory))
     const rootBase = rootRealStem ? basename(rootRealStem) : undefined
     for (const name of entries) {
       if (!isRolloutFile(name) || this.seen.has(name)) continue

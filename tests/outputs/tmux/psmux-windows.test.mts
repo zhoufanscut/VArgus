@@ -310,10 +310,10 @@ test('Windows hook restoration preserves literal indexed names beside real comma
     const pane = await run('display-message', '-p', '#{pane_id}')
     await run('set-hook', 'after-select-window', 'set-option @user USER')
     await run('set-hook', 'after-select-window[0]', 'set-option @literal LITERAL')
-    for (const event of ['after-select-pane', 'after-new-window']) {
+    for (const event of ['after-kill-pane', 'after-new-window']) {
       await run('set-hook', event, 'set-option @one ONE')
       await run('set-hook', '-a', event, 'set-option @two TWO')
-      await run('set-hook', `${event}[${event === 'after-select-pane' ? 2 : 0}]`, 'set-option @literal LITERAL')
+      await run('set-hook', `${event}[${event === 'after-kill-pane' ? 2 : 0}]`, 'set-option @literal LITERAL')
     }
     const original = normalized(await run('show-hooks'))
     const output = new TmuxOutput(socket, pane, join(dir, 'state'))
@@ -451,36 +451,43 @@ test('Windows preserves expanded-empty custom slots and retries a partially assi
   }
 })
 
-test('Windows window-local bar formats and styles retain native rendering before attachment and after later edits', { skip: !windows, timeout: 30000 }, async () => {
-  await withPsmuxServer('vargus-windows-local-test-', async ({ dir, socket, run, onCleanup }) => {
-    await run('new-session', '-d', '-s', 'test', '-n', 'LOCAL WINDOW')
-    const pane = await run('display-message', '-p', '#{pane_id}')
-    const window = await run('display-message', '-p', '#{window_id}')
-    await run('set-window-option', '-t', window, 'automatic-rename', 'off')
-    const left = await run('show-options', '-v', 'status-left')
-    await run('set-window-option', '-t', window, 'window-status-current-format', 'CUSTOM LOCAL #W')
-    const output = new TmuxOutput(socket, pane, join(dir, 'state'))
-    onCleanup(() => output.detach())
-    await output.attach(); await output.update('APPENDED HEADER')
-    assert.equal(await run('show-options', '-v', 'status-left'), left)
-    let frame = JSON.parse(await run('dump-state'))
-    assert.match(frame.windows[0].tab_text, /CUSTOM LOCAL LOCAL WINDOW/)
-    assert.match(frame.status_format[1], /APPENDED HEADER/)
-    await output.detach()
-    await run('set-window-option', '-u', '-t', window, 'window-status-current-format')
-    await output.attach(); await output.update('TOP HEADER')
-    assert.match(JSON.parse(await run('dump-state')).status_left, /TOP HEADER/)
-    await run('set-window-option', '-t', window, 'window-status-current-format', 'LATER LOCAL #W')
-    await run('set-window-option', '-t', window, 'window-status-current-style', 'fg=red,bold')
-    await output.update('LATER APPENDED HEADER')
-    assert.equal(await run('show-options', '-v', 'status-left'), left)
-    frame = JSON.parse(await run('dump-state'))
-    assert.match(frame.windows[0].tab_text, /LATER LOCAL LOCAL WINDOW/)
-    assert.equal(frame.windows[0].wsc_style, 'fg=red,bold')
-    assert.match(frame.status_format[1], /LATER APPENDED HEADER/)
-    await output.detach()
-    assert.equal(await run('show-options', '-v', 'status'), 'on')
-  })
+test('Windows window-local bar formats and styles retain native rendering before attachment and after later edits', { skip: !windows, timeout: 30000 }, async t => {
+  let now = Date.now()
+  const clock = t.mock.method(Date, 'now', () => now)
+  try {
+    await withPsmuxServer('vargus-windows-local-test-', async ({ dir, socket, run, onCleanup }) => {
+      await run('new-session', '-d', '-s', 'test', '-n', 'LOCAL WINDOW')
+      const pane = await run('display-message', '-p', '#{pane_id}')
+      const window = await run('display-message', '-p', '#{window_id}')
+      await run('set-window-option', '-t', window, 'automatic-rename', 'off')
+      const left = await run('show-options', '-v', 'status-left')
+      await run('set-window-option', '-t', window, 'window-status-current-format', 'CUSTOM LOCAL #W')
+      const output = new TmuxOutput(socket, pane, join(dir, 'state'))
+      onCleanup(() => output.detach())
+      await output.attach(); await output.update('APPENDED HEADER')
+      assert.equal(await run('show-options', '-v', 'status-left'), left)
+      let frame = JSON.parse(await run('dump-state'))
+      assert.match(frame.windows[0].tab_text, /CUSTOM LOCAL LOCAL WINDOW/)
+      assert.match(frame.status_format[1], /APPENDED HEADER/)
+      await output.detach()
+      await run('set-window-option', '-u', '-t', window, 'window-status-current-format')
+      await output.attach(); await output.update('TOP HEADER')
+      assert.match(JSON.parse(await run('dump-state')).status_left, /TOP HEADER/)
+      await run('set-window-option', '-t', window, 'window-status-current-format', 'LATER LOCAL #W')
+      await run('set-window-option', '-t', window, 'window-status-current-style', 'fg=red,bold')
+      now += 10_000
+      await output.update('LATER APPENDED HEADER')
+      assert.equal(await run('show-options', '-v', 'status-left'), left)
+      frame = JSON.parse(await run('dump-state'))
+      assert.match(frame.windows[0].tab_text, /LATER LOCAL LOCAL WINDOW/)
+      assert.equal(frame.windows[0].wsc_style, 'fg=red,bold')
+      assert.match(frame.status_format[1], /LATER APPENDED HEADER/)
+      await output.detach()
+      assert.equal(await run('show-options', '-v', 'status'), 'on')
+    })
+  } finally {
+    clock.mock.restore()
+  }
 })
 
 async function withIsolatedPsmuxProfile(prefix: string, fn: (ctx: {

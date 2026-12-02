@@ -1044,3 +1044,25 @@ test('OmoSubagents excludes admission-exhausted chains, carries refused run fenc
   await writeFile(join(project, '.omo', 'omo.json'), JSON.stringify({ task: { state_dir: join(root, 'other-store') } }))
   assert.equal((await reader.refresh(project, 'root', 110_000)).refusedTasks.size, 0)
 })
+
+test('OmoSubagents preserves snapshot identity on unchanged scans', async t => {
+  const root = await makeTempRoot(t)
+  const home = join(root, 'home')
+  const agentDir = join(root, 'agent')
+  const project = join(root, 'proj')
+  await mkdir(home, { recursive: true })
+  await mkdir(project, { recursive: true })
+
+  const defaultStore = join(agentDir, 'projects', projectStateKey(project), 'senpi-task')
+  await writeTask(defaultStore, 'st_00000001', { parent_session_id: 's1', root_session_id: 's1', status: 'completed' })
+  await writeChildJsonl(defaultStore, 'st_00000001', '001.jsonl', assistantLine({ id: 'a1', input: 100, output: 20 }))
+
+  t.mock.method(Date, 'now', () => 0)
+  const reader = new OmoSubagents({ env: { HOME: home, OMO_CODING_AGENT_DIR: agentDir }, accountHomeDir: home })
+  const snap1 = await reader.refresh(project, 's1', 100_000)
+  assert.equal(snap1.tokens, 120)
+
+  // Forced rescan with no disk changes returns the exact same snapshot reference.
+  const snap2 = await reader.refresh(project, 's1', 102_000, true)
+  assert.equal(snap2, snap1)
+})

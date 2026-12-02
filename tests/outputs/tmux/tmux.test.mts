@@ -7,6 +7,7 @@ import { mkdtemp, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
+import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { nativeFixtureEnv, removeNativeFixture } from '../../native-fixture.mts'
 
 const exec = promisify(execFile)
@@ -265,4 +266,18 @@ test('real tmux: an explicitly empty local hook stays disabled during attachment
     await r.run('select-window', '-t', r.pane)
     for (const event of events) assert.equal(await r.run('show-options', '-v', '-t', 'test', '@' + event), 'ran')
   } finally { await output.detach(); await r.close() }
+})
+
+test('real tmux: PaneInput.snapshot includes windowWidth on POSIX including splits', { timeout: 15000 }, async () => {
+  const r = await rig()
+  try {
+    const input = new PaneInput({ socket: r.socket, pane: r.pane })
+    const initial = await input.snapshot()
+    assert.equal(initial.windowWidth, 157)
+    await r.run('split-window', '-h', '-t', r.pane, 'sleep 120')
+    await r.run('resize-window', '-t', 'test', '-x', '110', '-y', '40')
+    const resized = await input.snapshot()
+    assert.equal(resized.windowWidth, 110)
+    assert.ok(resized.width < 110)
+  } finally { await r.close() }
 })

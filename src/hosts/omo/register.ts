@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import {
   collectOmo,
-  collectOmoSpawns,
+  collectOmoHistory,
   omoSettingsReducer,
   OMO_CONFIG_ENTRY,
   OMO_EDIT_ENTRY,
@@ -72,7 +72,7 @@ export type OmoApi = {
 
 type OptionsSource = {
   read(): Record<string, unknown>
-  sync(): void
+  sync(): boolean
   error(): Error | undefined
 }
 
@@ -87,13 +87,14 @@ export function configuredVargus(file: string): (pi: OmoApi) => void {
       read: () => mergeOptionLayers(checkout, explicit),
       sync: () => {
         const result = poller.poll()
-        if (!result.changed) return
+        if (!result.changed) return false
         if (result.ok) {
           checkout = result.options
           configError = undefined
         } else {
           configError = result.error
         }
+        return true
       },
       error: () => configError,
     })
@@ -141,7 +142,7 @@ function snapshotSpawns(spawns: OmoSpawnReceiptMap): OmoSpawnReceiptMap {
 
 export default function vargus(pi: OmoApi, fileOptions?: Record<string, unknown>): void {
   if (fileOptions !== undefined) {
-    mountExtension(pi, { read: () => fileOptions, sync: () => {}, error: () => undefined })
+    mountExtension(pi, { read: () => fileOptions, sync: () => false, error: () => undefined })
     return
   }
   const poller = new OptionsPoller()
@@ -152,13 +153,14 @@ export default function vargus(pi: OmoApi, fileOptions?: Record<string, unknown>
     read: () => checkout,
     sync: () => {
       const result = poller.poll()
-      if (!result.changed) return
+      if (!result.changed) return false
       if (result.ok) {
         checkout = result.options
         configError = undefined
       } else {
         configError = result.error
       }
+      return true
     },
     error: () => configError,
   })
@@ -204,7 +206,15 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
     let tokensPerSecond: number | undefined
     let lastModelKey = modelKey(ctx.model)
     let values = collectOmo(ctx, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
-    let mainSpawns: OmoSpawnReceiptMap = subagents ? snapshotSpawns(collectOmoSpawns(ctx)) : new Map()
+    let lastSpawnsHistory: unknown
+    let lastSpawnsVersion = -1
+    let mainSpawns: OmoSpawnReceiptMap = new Map()
+    if (subagents) {
+      const initialHistory = collectOmoHistory(ctx)
+      mainSpawns = snapshotSpawns(initialHistory.spawnReceipts)
+      lastSpawnsHistory = initialHistory
+      lastSpawnsVersion = initialHistory.spawnsVersion
+    }
     let checkedAt = Date.now()
     let unsubscribe: () => void = () => {}
     const instance = {
@@ -260,8 +270,7 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         tokensPerSecond = undefined
       },
       syncOptions() {
-        if (disposed) return
-        source.sync()
+        if (disposed || !source.sync()) return
         const next = resolveOptions(mergeOptionLayers(source.read(), sessionOptions))
         if (sameOptions(options, next)) return
         if (next.theme !== options.theme || !sameCustomTheme(next.customTheme, options.customTheme)) {
@@ -278,11 +287,16 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         const wantSub = next.includeSubagents && (next.tokens || next.callCounts)
         if (wantSub && !subagents) {
           subagents = new OmoSubagents()
-          mainSpawns = snapshotSpawns(collectOmoSpawns(instance.ctx))
+          const history = collectOmoHistory(instance.ctx)
+          mainSpawns = snapshotSpawns(history.spawnReceipts)
+          lastSpawnsHistory = history
+          lastSpawnsVersion = history.spawnsVersion
         } else if (!wantSub && subagents) {
           subagents.dispose()
           subagents = undefined
           mainSpawns = new Map()
+          lastSpawnsHistory = undefined
+          lastSpawnsVersion = -1
         }
         if (next.rateLimits && !options.rateLimits) {
           kimi = new OmoKimi(() => instance.ctx.modelRegistry.getProviderAuth('kimi-coding'))
@@ -305,7 +319,15 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         try {
           const nextValues = collectOmo(current, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
           const nextSessionId = subagents ? current.sessionManager.getSessionId() : ''
-          const nextSpawns = subagents ? snapshotSpawns(collectOmoSpawns(current)) : mainSpawns
+          let nextSpawns = mainSpawns
+          if (subagents) {
+            const history = collectOmoHistory(current)
+            if (history !== lastSpawnsHistory || history.spawnsVersion !== lastSpawnsVersion) {
+              nextSpawns = snapshotSpawns(history.spawnReceipts)
+              lastSpawnsHistory = history
+              lastSpawnsVersion = history.spawnsVersion
+            }
+          }
           nextValues.session.tokensPerSecond = tokensPerSecond
           values = nextValues
           mainSpawns = nextSpawns
@@ -316,22 +338,24 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
           return
         }
         if (options.rateLimits && kimi) {
-          void kimi.refresh(current.model?.provider).then(() => {
-            if (disposed || instance.ctx.model?.provider !== 'kimi-coding') return
+          void kimi.refresh(current.model?.provider).then(changed => {
+            if (!changed || disposed || instance.ctx.model?.provider !== 'kimi-coding') return
             output.refresh()
           })
         }
         values.vcs = vcs ? vcs.values : initialVcs()
         if (subagents) {
-          void subagents.refresh(current.cwd, sessionId, Date.now(), forceSubagents).then(() => {
-            if (disposed) return
+          const prevSub = subagents.snapshot
+          void subagents.refresh(current.cwd, sessionId, Date.now(), forceSubagents).then(nextSub => {
+            if (disposed || nextSub === prevSub) return
             output.refresh()
           })
         }
         output.refresh()
         if (vcs && (options.repo || options.branch || options.status)) {
+          const prevVcs = vcs.values
           void vcs.refresh(current.cwd, Date.now(), forceVcs).then(reading => {
-            if (disposed) return
+            if (disposed || reading === prevVcs) return
             values.vcs = reading
             output.refresh()
           })

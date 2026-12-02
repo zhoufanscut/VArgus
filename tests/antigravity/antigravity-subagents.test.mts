@@ -987,3 +987,55 @@ test('Antigravity token alert threshold switches from 4M (default) to 1M (includ
   }
 })
 
+test('Antigravity includeSubagents folds >4 concurrent wave children while isolating corrupt children and preserving maxTranscripts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-wave-'))
+  try {
+    const cacheDir = join(root, 'cache')
+    const home = join(root, 'home')
+    const brainDir = join(home, '.gemini', 'antigravity-cli', 'brain')
+    const writeConv = async (id: string, steps: Record<string, unknown>[]) => {
+      const tr = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl')
+      await mkdir(join(tr, '..'), { recursive: true })
+      await writeFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+      return tr
+    }
+    const children = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6']
+    const rootSteps: Record<string, unknown>[] = [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-24T00:00:00Z' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:01Z', input_tokens: 100, output_tokens: 0,
+        tool_calls: children.map(() => ({ name: 'invoke_subagent', args: { TypeName: '"research"' } })) },
+      ...children.map((id, i) => ({
+        step_index: 2 + i, type: 'GENERIC', created_at: '2026-11-24T00:00:02Z',
+        content: `Created the following subagent:\n{"conversationId":"${id}"}`,
+      })),
+    ]
+    const rootTr = await writeConv('wave-root', rootSteps)
+    for (let i = 0; i < children.length; i++) {
+      const id = children[i]!
+      const tr = await writeConv(id, [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-24T00:00:03Z' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:04Z', input_tokens: 100, output_tokens: 0 },
+      ])
+      if (i === 2) {
+        // Seed and poison c3's cache so it throws on read.
+        await readTranscriptState(tr, cacheDir)
+        const cFile = cachePath(cacheDir, 'transcript', tr)
+        await writeFile(cFile, JSON.stringify({ ...JSON.parse(await readFile(cFile, 'utf8')), seenSkillsInTurn: 99 }))
+        await appendFile(tr, '{}\n')
+      }
+    }
+    const rootState = await readTranscriptState(rootTr, cacheDir)
+    const folded = await collectAntigravitySubagentCounts({
+      rootTranscriptPath: rootTr, rootId: 'wave-root', rootTranscript: rootState, cacheDir,
+    })
+    assert.deepEqual(folded, { tokens: 100 + 5 * 100, tools: 6, agents: 6, skills: 0 })
+
+    const capped = await collectAntigravitySubagentCounts({
+      rootTranscriptPath: rootTr, rootId: 'wave-root', rootTranscript: rootState, cacheDir, maxTranscripts: 5,
+    })
+    assert.deepEqual(capped, { tokens: 100 + 4 * 100, tools: 6, agents: 6, skills: 0 })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+

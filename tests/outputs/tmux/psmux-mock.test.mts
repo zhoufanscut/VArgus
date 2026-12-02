@@ -230,7 +230,7 @@ test('partial native hook installation rolls back while preserving user hooks an
     r.server.hooks.set('after-select-window[1000]', ['set-option @literal INDEXED'])
     const original = structuredClone(r.server.hooks)
     try {
-      r.server.hookFailure = { event: 'after-select-pane', after }
+      r.server.hookFailure = { event: 'after-new-window', after }
       await assert.rejects(output.attach(), /CONTROLLED HOOK FAILURE/)
       assert.deepEqual(r.server.hooks, original)
       assert.deepEqual(await r.states(), [])
@@ -262,12 +262,15 @@ test('native render ticks reconcile window routes without hooks and preserve lat
 
 test('native hook cleanup distinguishes literal indexed names from real vectors and preserves later ambiguity', async () => {
   for (const mode of ['singleton', 'vector', 'ambiguous', 'later']) {
-    const r = await rig(), output = r.output(), event = 'after-select-pane'
+    const r = await rig(), output = r.output(), event = 'after-new-window'
     r.server.hooks.set(event, mode === 'singleton' ? ['set-option @user USER'] : ['set-option @user USER', 'set-option @second SECOND'])
     if (mode !== 'later') r.server.hooks.set(`${event}[${mode === 'vector' ? 2 : 0}]`, ['set-option @literal LITERAL'])
     const original = structuredClone(r.server.hooks)
     try {
       await output.attach(); await output.update('OWNED')
+      for (const skipped of ['after-select-pane', 'after-split-window', 'after-rotate-window']) {
+        assert.equal(r.server.hooks.has(skipped), false, `noisy hook ${skipped} must not be registered`)
+      }
       if (mode === 'ambiguous') assert.ok(!(await r.states())[0].native.rows.hooks.some(([name]: [string]) => name === event))
       if (mode === 'later') r.server.hooks.set(`${event}[0]`, ['set-option @new_literal NEW'])
       await output.detach()
@@ -306,31 +309,78 @@ test('native global separator and flag-style shell formatters use the append lay
   }
 })
 
-test('native window-local bar overrides retain psmux rendering before attachment and when added with two owners', async () => {
-  for (const option of ['window-status-format', 'window-status-current-format', 'window-status-style', 'window-status-current-style', 'window-status-separator']) {
-    const r = await rig(), first = r.output(), second = r.output('%1')
+test('native window-local bar overrides retain psmux rendering before attachment and when added with two owners', async t => {
+  let now = 100_000
+  const clock = t.mock.method(Date, 'now', () => now)
+  try {
+    for (const option of ['window-status-format', 'window-status-current-format', 'window-status-style', 'window-status-current-style', 'window-status-separator']) {
+      const r = await rig(), first = r.output(), second = r.output('%1')
+      try {
+        r.server.localOptions.get('@1')!.set(option, 'CUSTOM LOCAL VALUE')
+        await first.attach(); await first.update('APPENDED')
+        assert.equal(r.server.options.get('status-left'), '[#S] ')
+        assert.equal(r.server.localOptions.get('@1')!.get(option), 'CUSTOM LOCAL VALUE')
+        assert.equal(r.server.templates, 0)
+        await first.detach()
+        r.server.localOptions.get('@1')!.delete(option)
+        await first.attach(); await second.attach(); await first.update('FIRST'); await second.update('SECOND')
+        assert.match(r.server.options.get('status-left')!, /vargus_header/)
+        r.server.localOptions.get('@1')!.set(option, 'LATER LOCAL VALUE')
+        await first.update('WITHIN HOLD')
+        assert.match(r.server.options.get('status-left')!, /vargus_header/)
+        const templates = r.server.templates
+        now += 10_000
+        await first.update('FIRST APPENDED'); await second.update('SECOND APPENDED')
+        assert.equal(r.server.options.get('status-left'), '[#S] ')
+        assert.equal(r.server.templates, templates)
+        assert.match(r.server.value('@vargus_line', '%0'), /FIRST APPENDED/)
+        assert.match(r.server.value('@vargus_line', '%1'), /SECOND APPENDED/)
+        await first.detach()
+        assert.equal(r.server.options.get('status'), 'on')
+        await second.detach()
+        assert.equal(r.server.options.get('status'), 'on')
+      } finally { await first.detach(); await second.detach(); await r.close() }
+    }
+  } finally {
+    clock.mock.restore()
+  }
+})
+
+test('native window-local override check bypasses the 10s hold on window list changes or backward clock steps', async t => {
+  let now = 100_000
+  const clock = t.mock.method(Date, 'now', () => now)
+  try {
+    // 1. Adding a window within the 10s hold checks immediately and falls back to append mode.
+    const rAdd = await rig(), outAdd = rAdd.output()
     try {
-      r.server.localOptions.get('@1')!.set(option, 'CUSTOM LOCAL VALUE')
-      await first.attach(); await first.update('APPENDED')
-      assert.equal(r.server.options.get('status-left'), '[#S] ')
-      assert.equal(r.server.localOptions.get('@1')!.get(option), 'CUSTOM LOCAL VALUE')
-      assert.equal(r.server.templates, 0)
-      await first.detach()
-      r.server.localOptions.get('@1')!.delete(option)
-      await first.attach(); await second.attach(); await first.update('FIRST'); await second.update('SECOND')
-      assert.match(r.server.options.get('status-left')!, /vargus_header/)
-      const templates = r.server.templates
-      r.server.localOptions.get('@1')!.set(option, 'LATER LOCAL VALUE')
-      await first.update('FIRST APPENDED'); await second.update('SECOND APPENDED')
-      assert.equal(r.server.options.get('status-left'), '[#S] ')
-      assert.equal(r.server.templates, templates)
-      assert.match(r.server.value('@vargus_line', '%0'), /FIRST APPENDED/)
-      assert.match(r.server.value('@vargus_line', '%1'), /SECOND APPENDED/)
-      await first.detach()
-      assert.equal(r.server.options.get('status'), 'on')
-      await second.detach()
-      assert.equal(r.server.options.get('status'), 'on')
-    } finally { await first.detach(); await second.detach(); await r.close() }
+      await outAdd.attach(); await outAdd.update('INITIAL')
+      assert.match(rAdd.server.options.get('status-left')!, /vargus_header/)
+      now += 1000
+      rAdd.server.localOptions.set('@2', new Map([['window-status-format', 'NEW WINDOW LOCAL']]))
+      await outAdd.update('AFTER WINDOW ADD')
+      assert.equal(rAdd.server.options.get('status-left'), '[#S] ')
+      assert.match(rAdd.server.value('@vargus_line', '%0'), /AFTER WINDOW ADD/)
+    } finally {
+      await outAdd.detach().catch(() => {})
+      await rAdd.close()
+    }
+
+    // 2. Clock rollback (now < nativeWindowCheckedAt) bypasses the 10s hold.
+    const rBack = await rig(), outBack = rBack.output()
+    try {
+      await outBack.attach(); await outBack.update('BEFORE ROLLBACK')
+      assert.match(rBack.server.options.get('status-left')!, /vargus_header/)
+      rBack.server.localOptions.get('@1')!.set('window-status-style', 'fg=yellow')
+      now -= 500
+      await outBack.update('AFTER CLOCK ROLLBACK')
+      assert.equal(rBack.server.options.get('status-left'), '[#S] ')
+      assert.match(rBack.server.value('@vargus_line', '%0'), /AFTER CLOCK ROLLBACK/)
+    } finally {
+      await outBack.detach().catch(() => {})
+      await rBack.close()
+    }
+  } finally {
+    clock.mock.restore()
   }
 })
 
@@ -471,15 +521,16 @@ test('native updates batch reads, skip reconciled height checks, preserve quoted
 
     calls.length = 0
     await output.update('STEADY READING')
-    assert.equal(calls.length, 3, `expected 3 batched read commands with no write on same-second update: ${JSON.stringify(calls)}`)
+    assert.equal(calls.length, 2, `expected 2 batched read commands with paced window check skipped and no write on same-second update: ${JSON.stringify(calls)}`)
 
     now += 1000
     calls.length = 0
     await output.update('STEADY READING')
-    assert.equal(calls.length, 4, `expected 3 batched reads + 1 deadline write on +1s update: ${JSON.stringify(calls)}`)
+    assert.equal(calls.length, 3, `expected 2 batched reads + 1 deadline write on +1s update: ${JSON.stringify(calls)}`)
 
     // Closed window between list-windows and batched show-options -w must not crash,
-    // and must still inspect remaining windows for local overrides.
+    // and must still inspect remaining windows for local overrides after the 10s pace expires.
+    now += 10_000
     dropWindowOnce = true
     r.server.localOptions.get('@1')!.set('window-status-format', 'LOCAL OVERRIDE')
     await output.update('AFTER WINDOW CLOSE')

@@ -38,7 +38,9 @@ formatting and themes live in shared code.
   Node and shared code. The Claude mod graph uses local modules and the
   `claude-code` API.
 - The Node launcher runs the checkout's TypeScript directly on Node 24.12 or
-  later. Its explicit `.ts` imports and erasable syntax are checked by
+  later, defaulting `NODE_COMPILE_CACHE` under the temporary directory when
+  unset (while respecting explicit overrides, including empty strings on POSIX). Its
+  explicit `.ts` imports and erasable syntax are checked by
   [tsconfig.node.json](tsconfig.node.json). npm packages are development and
   test dependencies.
 
@@ -499,7 +501,12 @@ descendant model defaults. `Views.refresh` treats `<stem>.jsonl` and
 `<stem>.jsonl.zst` as one logical history (preferring `.jsonl` while both
 coexist and switching to `.jsonl.zst` once the plain file disappears, without
 marking it ambiguous) while still rejecting genuinely distinct stems for the
-same thread ID. `RolloutReader` validates RFC 8878 frame, block and checksum spans on the
+same thread ID. During normal `on`-mode refreshes, when the reported root
+rollout sits under a `YYYY/MM/DD/` session subfolder, `Views.refresh` skips
+older date directories more than one day before the root's folder date (with
+the worker polling `Views.refresh` every 3 s in steady state and immediately on
+an unidentified view after 1 s), while `restore` mode scans all dates so older
+backed-up roots stay restorable. `RolloutReader` validates RFC 8878 frame, block and checksum spans on the
 open descriptor and streams each validated data frame through
 `zlib.createZstdDecompress` into the existing JSONL and paginated ordinal parser
 (covering multi-frame and skippable-frame files and catching premature EOF and
@@ -633,7 +640,11 @@ VArgus and preserves later user changes. The last owner releases the added
 layout. Dead-owner pruning on subsequent controls recovers abandoned rows.
 The adapter refuses to overwrite a full status bar or reset a live owner.
 
-Each successful row update publishes a pane-local deadline five seconds ahead,
+On POSIX, `PaneInput.snapshot()` also captures `#{window_width}` and the worker
+applies the same 500 ms steady-state polling (once the active view's footer is
+suppressed) and 3 s unchanged-update skipping (clamped to keep renewals within
+`REFRESH_GRACE_MS`), while `TmuxOutput` batches POSIX setup, client refreshes,
+and `clearOwner` writes into single `;`-separated invocations. Each successful row update publishes a pane-local deadline five seconds ahead,
 rounded up to the next Unix second, and a width-fitted stale row. The status
 format compares that deadline with the multiplexer’s clock on redraw. Held
 draft readings renew the deadline. A read error for the same identified view
@@ -670,19 +681,26 @@ the adapter batches session/global-window/window-list/metadata reads (adding
 `show-options -v status` because psmux's `show-options` listing flattens
 numeric heights `2`..`5` to `on`, and parsing `show-options -p` unquoted
 because psmux 3.4.0 emits unquoted pane-local options only, whereas session
-`show-options` wraps string values in outer `"`), batches per-window `show-options -w`
-checks with a per-window fallback if a window closes mid-check, batches
+`show-options` wraps string values in outer `"`), paces per-window
+`show-options -w` local-override checks in `update()` to every 10 s unless the
+window list changes (while still checking global `#(...)` shell formatters in
+memory on every update) with a per-window fallback if a window closes mid-check,
+registers only the 9 window/ownership-changing hooks (`after-select-window`,
+`after-new-window`, `after-kill-pane`, `after-break-pane`, `after-join-pane`,
+`after-swap-pane`, `window-unlinked`, `pane-exited`, `client-attached`) with
+`enableCompileCache` in `select-rows.mjs`, batches
 setup/restore/`clearOwner` option writes, and skips lock acquisition in
 `update()` when the snapshot shows height and scalar options already
 reconciled. On Windows, `PaneInput.snapshot()` also exposes single-pane
 `dump-state` `layout.cols` as `windowWidth` (falling back to `output.width()`
 on splits), and the Codex worker skips redundant unchanged `output.update()`
-calls for up to 2 s (well within `REFRESH_GRACE_MS = 5000 ms`) while relaxing
+calls for up to 3 s (clamped within `REFRESH_GRACE_MS = 5000 ms`) while relaxing
 steady-state `dump-state` polling to 500 ms (keeping 250 ms during footer
 suppression/restoration and 50 ms IPC/stop checks). On a 3-window Windows
-psmux 3.4.0 scalar bar (2026-12-02), this reduced `attach()` from 3,709 ms /
-50 spawns to ~2.2 s / 22 spawns and steady-state `update()` (+1 s) from
-1,108 ms / 17 spawns to ~450 ms / 4 spawns (~170 ms / 2 spawns in appended
+psmux 3.4.0 scalar bar (2026-12-02, prior to the 10 s window-check pacing,
+3 s idle skip, and 9-hook trim), the initial batching pass reduced `attach()`
+from 3,709 ms / 50 spawns to ~2.2 s / 22 spawns and steady-state `update()` (+1 s)
+from 1,108 ms / 17 spawns to ~450 ms / 4 spawns (~170 ms / 2 spawns in appended
 mode, 0 locks when reconciled). The platform-independent
 [psmux contract tests](tests/outputs/tmux/psmux-mock.test.mts) exercise these
 branches through fixtures. [Windows psmux](tests/outputs/tmux/psmux-windows.test.mts)
@@ -783,7 +801,9 @@ are never split, resetting from offset 0 on inode change or shrink and pruning
 removed/expunged caches. Polling uses a 1-second floor when any matched task is
 non-terminal (`pending`, `running` or `paused`) or forced (`message_end`,
 `tool_execution_end`), a 5-second idle floor when all matched children are
-terminal, and a 10x slow-scan holdoff. At render time, registration reconciles
+terminal, and a 10x slow-scan holdoff, preserving the previous snapshot
+reference on unchanged scans so throttled or unchanged refreshes skip redundant
+redraws (matching VCS and Kimi). At render time, registration reconciles
 main provisional spawn receipts against `refusedTasks`, folds
 subagent tokens, tools and explicitly resolved child task skills (set union of
 `(task_id, skill_name)` pairs across reconciled main-session and child-JSONL
@@ -881,11 +901,13 @@ lazily at most once per unique workspace context (sharing the parent promise for
 same-workspace children and skipping manifest reads on cache hits), carries each
 child's verified `workspaceDirs` (or inherits its spawning parent's workspace
 when `workspaceUris` is absent) into child skill resolution and cache reuse, and
-performs cycle-safe breadth-first traversal over sibling
+performs cycle-safe breadth-first traversal (in bounded waves of 4) over sibling
 `<brainDir>/<childId>/.system_generated/logs/transcript.jsonl` files verified
 through `resolveContainedTranscriptCandidate` (never following raw `file://`
 log URIs from tool text), isolating per-child read/cache errors so a damaged
-child cache cannot trigger `| ⌛stale` on the parent row. Traversal is capped at
+child cache cannot trigger `| ⌛stale` on the parent row, while running
+subagent traversal, rate updates, and cached VCS reads concurrently after root
+transcript state is read. Traversal is capped at
 depth 8, 64 child transcripts, and a 400 ms budget to stay within `agy`'s
 refresh and command-timeout limits. Tokens, tools, agents and skills fold
 recursively across `invoke_subagent` trees; context, cache hit %, output speed

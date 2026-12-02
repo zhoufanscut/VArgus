@@ -1,6 +1,6 @@
 // Read-only adapter for official Codex JSONL history (0.167.0).
 // Hooks document this format as unstable; keep fixtures and live checks current.
-import { open, readdir, realpath } from 'node:fs/promises'
+import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { join, relative, isAbsolute, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { createZstdDecompress } from 'node:zlib'
@@ -118,7 +118,7 @@ export async function readFirstRolloutLine(path: string): Promise<string | undef
     if (!isCompressedRollout(path)) {
       const decoder = new TextDecoder()
       let text = '', offset = 0
-      const buffer = Buffer.allocUnsafe(65536)
+      const buffer = Buffer.allocUnsafe(4096)
       for (;;) {
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
         if (!bytesRead) break
@@ -540,29 +540,40 @@ export class RolloutReader {
     } finally { await file.close() }
   }
 
+  private async readPlainFromOffset(): Promise<void> {
+    const file = await open(this.file, 'r')
+    try {
+      const { size } = await file.stat()
+      if (size < this.offset) {
+        this.failHistory('The Codex transcript was replaced; turn VArgus off and on again.')
+      }
+      this.drainPending()
+      if (size > this.offset) {
+        const buffer = Buffer.alloc(64 * 1024)
+        for (;;) {
+          const { bytesRead } = await file.read(buffer, 0, buffer.length, this.offset)
+          if (!bytesRead) break
+          this.offset += bytesRead
+          this.pending += this.decoder.decode(buffer.subarray(0, bytesRead), { stream: true })
+          this.drainPending()
+        }
+      }
+    } finally { await file.close() }
+  }
+
   async poll(resolveModelDefault = true): Promise<void> {
     if (this.historyError !== undefined) throw new Error(this.historyError)
     if (isCompressedRollout(this.file)) {
       await this.pollCompressed()
+    } else if (this.offset > 0) {
+      const { size } = await stat(this.file)
+      if (size < this.offset) {
+        this.failHistory('The Codex transcript was replaced; turn VArgus off and on again.')
+      }
+      this.drainPending()
+      if (size > this.offset) await this.readPlainFromOffset()
     } else {
-      const file = await open(this.file, 'r')
-      try {
-        const { size } = await file.stat()
-        if (size < this.offset) {
-          this.failHistory('The Codex transcript was replaced; turn VArgus off and on again.')
-        }
-        this.drainPending()
-        if (size > this.offset) {
-          const buffer = Buffer.alloc(64 * 1024)
-          for (;;) {
-            const { bytesRead } = await file.read(buffer, 0, buffer.length, this.offset)
-            if (!bytesRead) break
-            this.offset += bytesRead
-            this.pending += this.decoder.decode(buffer.subarray(0, bytesRead), { stream: true })
-            this.drainPending()
-          }
-        }
-      } finally { await file.close() }
+      await this.readPlainFromOffset()
     }
     if (resolveModelDefault) {
       const v = this.collector.snapshot()
