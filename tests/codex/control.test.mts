@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { stopWorker } from '../../src/cli/codex/control.ts'
-import { controlRoot, recordPath, save, stopPath, type Running } from '../../src/cli/codex/state.ts'
+import { startWorker, stopWorker } from '../../src/cli/codex/control.ts'
+import { controlRoot, recordPath, save, stopPath, type Running, type Spec } from '../../src/cli/codex/state.ts'
 import { processIsRunning } from '../../src/node/process.ts'
 
 async function spawnFakeWorker(
@@ -299,6 +299,156 @@ test('stopWorker refuses forced-kill escalation on Windows if a new worker repla
       await stopper.catch(() => {})
       await replacement.killAndWait()
       await worker.killAndWait()
+    }
+  })
+})
+
+function makeStartSpec(dir: string, token: string): Spec {
+  return {
+    target: { socket: join(dir, 'tmux.sock'), pane: '%0', pid: process.pid },
+    thread: '00000000-0000-0000-0000-000000000001',
+    transcript: join(dir, 'rollout.jsonl'),
+    home: dir,
+    options: {},
+    overrideKeys: [],
+    token,
+    mode: 'on',
+  }
+}
+
+function makeStartupTimeoutScript(
+  pidFile: string,
+  stopFile: string,
+  sawStopFile: string,
+  cleanedFile: string,
+  mode: 'graceful' | 'ignore-stop',
+): string {
+  if (process.platform === 'win32') {
+    return `
+const { existsSync, rmSync, writeFileSync } = require('node:fs')
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+process.send({ stage: 'attached' })
+setInterval(() => {
+  if (!existsSync(${JSON.stringify(stopFile)})) return
+  writeFileSync(${JSON.stringify(sawStopFile)}, '1')
+  if (${JSON.stringify(mode)} === 'graceful') {
+    writeFileSync(${JSON.stringify(cleanedFile)}, '1')
+    rmSync(${JSON.stringify(stopFile)}, { force: true })
+    process.exit(0)
+  }
+}, 25)
+`
+  }
+  return `
+const { writeFileSync } = require('node:fs')
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+process.on('SIGTERM', () => {
+  writeFileSync(${JSON.stringify(sawStopFile)}, '1')
+  if (${JSON.stringify(mode)} === 'graceful') {
+    writeFileSync(${JSON.stringify(cleanedFile)}, '1')
+    process.exit(0)
+  }
+})
+process.send({ stage: 'attached' })
+setInterval(() => {}, 1000)
+`
+}
+
+async function ensurePidExited(pidFile: string): Promise<number | undefined> {
+  if (!existsSync(pidFile)) return undefined
+  const pid = Number((await readFile(pidFile, 'utf8')).trim())
+  if (Number.isInteger(pid) && pid > 0 && await processIsRunning(pid)) {
+    try { process.kill(pid, 'SIGKILL') } catch {}
+    const until = Date.now() + 2000
+    while (await processIsRunning(pid) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return pid
+}
+
+test('startWorker gracefully stops a timed-out worker via .stop on Windows (or SIGTERM on POSIX) and cleans up', { timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    await mkdir(controlRoot(), { recursive: true, mode: 0o700 })
+    const spec = makeStartSpec(dir, 'start-graceful')
+    const pidFile = join(dir, 'pid')
+    const sawStopFile = join(dir, 'saw-stop')
+    const cleanedFile = join(dir, 'cleaned')
+    const script = makeStartupTimeoutScript(pidFile, stopPath(spec), sawStopFile, cleanedFile, 'graceful')
+    try {
+      await assert.rejects(
+        startWorker(spec, { startupTimeoutMs: 1500, graceTimeoutMs: 2500, workerArgs: ['-e', script] }),
+        error => {
+          const e = error as Error & { attached?: boolean; terminated?: boolean }
+          assert.match(e.message, /VArgus startup timed out/)
+          assert.equal(e.attached, true)
+          assert.equal(e.terminated, true)
+          return true
+        },
+      )
+      assert.equal(existsSync(sawStopFile), true, 'graceful stop must be delivered before any kill')
+      assert.equal(existsSync(cleanedFile), true, 'timed-out worker must run its graceful cleanup path')
+      assert.equal(existsSync(stopPath(spec)), false, 'stop file must be cleaned up in finally')
+      const pid = Number((await readFile(pidFile, 'utf8')).trim())
+      assert.equal(await processIsRunning(pid), false)
+    } finally {
+      await ensurePidExited(pidFile)
+    }
+  })
+})
+
+test('startWorker escalates to SIGKILL when a timed-out worker ignores graceful stop', { timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    await mkdir(controlRoot(), { recursive: true, mode: 0o700 })
+    const spec = makeStartSpec(dir, 'start-stuck')
+    const pidFile = join(dir, 'pid')
+    const sawStopFile = join(dir, 'saw-stop')
+    const cleanedFile = join(dir, 'cleaned')
+    const script = makeStartupTimeoutScript(pidFile, stopPath(spec), sawStopFile, cleanedFile, 'ignore-stop')
+    try {
+      await assert.rejects(
+        startWorker(spec, { startupTimeoutMs: 1500, graceTimeoutMs: 400, workerArgs: ['-e', script] }),
+        error => {
+          const e = error as Error & { attached?: boolean; terminated?: boolean }
+          assert.match(e.message, /VArgus startup timed out/)
+          assert.equal(e.attached, true)
+          assert.equal(e.terminated, true)
+          return true
+        },
+      )
+      assert.equal(existsSync(sawStopFile), true, 'graceful stop must be attempted before SIGKILL')
+      assert.equal(existsSync(cleanedFile), false)
+      assert.equal(existsSync(stopPath(spec)), false, 'stop file must be cleaned up in finally')
+      const pid = Number((await readFile(pidFile, 'utf8')).trim())
+      assert.equal(await processIsRunning(pid), false)
+    } finally {
+      await ensurePidExited(pidFile)
+    }
+  })
+})
+
+test('startWorker still escalates to SIGKILL on Windows if writing the .stop file fails', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+  await withTempControlEnv(async dir => {
+    // Omit mkdir(controlRoot()) so save(stopPath(spec), ...) fails with ENOENT.
+    const spec = makeStartSpec(dir, 'start-stop-write-fail')
+    const pidFile = join(dir, 'pid')
+    const sawStopFile = join(dir, 'saw-stop')
+    const cleanedFile = join(dir, 'cleaned')
+    const script = makeStartupTimeoutScript(pidFile, stopPath(spec), sawStopFile, cleanedFile, 'graceful')
+    try {
+      await assert.rejects(
+        startWorker(spec, { startupTimeoutMs: 1500, graceTimeoutMs: 400, workerArgs: ['-e', script] }),
+        error => {
+          const e = error as Error & { attached?: boolean; terminated?: boolean }
+          assert.match(e.message, /VArgus startup timed out/)
+          assert.equal(e.attached, true)
+          assert.equal(e.terminated, true)
+          return true
+        },
+      )
+      assert.equal(existsSync(sawStopFile), false)
+      const pid = Number((await readFile(pidFile, 'utf8')).trim())
+      assert.equal(await processIsRunning(pid), false)
+    } finally {
+      await ensurePidExited(pidFile)
     }
   })
 })

@@ -339,3 +339,45 @@ test('doctor warns on unknown, retired, or invalid vargus.jsonc options while ke
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('doctor reports ok for Codex hooks configured with --session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-doctor-codex-session-'))
+  try {
+    const checkout = await seedCheckout(join(dir, 'co'))
+    const home = join(dir, 'home')
+    const binDir = join(home, '.local', 'bin')
+    const codexDir = join(home, '.codex')
+    await mkdir(join(codexDir, 'vargus', 'autostart'), { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      ANTIGRAVITY_APP_DATA_DIR: '',
+      CLAUDE_CONFIG_DIR: '',
+      CODEX_HOME: codexDir,
+    }
+    if (process.platform === 'win32') env.PATHEXT = '.CMD;.EXE'
+    await linkLauncher({ dir: binDir, checkout, env })
+
+    const hookBin = process.platform === 'win32'
+      ? `& '${join(binDir, 'vargus.cmd')}'`
+      : `"${join(binDir, 'vargus')}"`
+    await writeFile(join(codexDir, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{ matcher: '^(startup|resume|clear|fork)$', hooks: [{ type: 'command', command: `${hookBin} hook session-start --session alpha`, async: true }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${hookBin} hook prompt --session alpha --pane %1`, async: true }] }],
+      },
+    }))
+
+    const report = await collectDoctorReport({
+      checkout,
+      env,
+      resolveOmoDir: async () => { throw new Error('omo unavailable') },
+    })
+    assert.equal(report.ok, true)
+    assert.equal(report.hosts.codex.status, 'ok')
+    assert.match(report.hosts.codex.summary, /startup hooks active/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
-import { mkdtemp, writeFile, readFile, readdir, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -12,7 +12,7 @@ import { applicationProcesses, applicationArguments } from '../../../src/outputs
 import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
 import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { REFRESH_GRACE_MS } from '../../../src/render/freshness.ts'
-import { removeNativeFixture, snapshotWindowsFixture, withIsolatedWindowsProfile } from '../../native-fixture.mts'
+import { removeNativeFixture, sameStartFileTime, snapshotWindowsFixture, withIsolatedWindowsProfile } from '../../native-fixture.mts'
 
 const exec = promisify(execFile)
 const windows = process.platform === 'win32'
@@ -48,28 +48,85 @@ test('Windows process queries identify a real Node PID and its JSON worker token
   } finally { const exit = once(child, 'exit'); child.kill(); await exit }
 })
 
-test('Windows CIM fixture cleanup retains directories with live owned processes and removes them after exit', { skip: !windows, timeout: 20000 }, async () => {
+test('Windows CIM fixture cleanup retains directories with live owned processes (including JSON-escaped paths) and removes them after exit', { skip: !windows, timeout: 30000 }, async () => {
   const { spawn } = await import('node:child_process')
-  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-cim-test-'))
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', dir], { windowsHide: true })
+  for (const mode of ['raw', 'json'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `vargus-windows-cim-${mode}-`))
+    const arg = mode === 'json' ? JSON.stringify({ dir }) : dir
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', arg], { windowsHide: true })
+    try {
+      const tracked = await snapshotWindowsFixture(dir)
+      assert.ok(tracked.some(p => p.pid === child.pid), `${mode}: expected child PID ${child.pid} in ${JSON.stringify(tracked)}`)
+      await assert.rejects(removeNativeFixture(dir, { tracked, timeoutMs: 250 }), /Retained fixture .* with live processes/)
+      assert.equal(await stat(dir).then(() => true, () => false), true, `${mode}: fixture dir must be retained while child is alive`)
+      const exit = once(child, 'exit')
+      child.kill()
+      await exit
+      await removeNativeFixture(dir, { tracked })
+      assert.equal(await stat(dir).then(() => true, () => false), false, `${mode}: fixture dir must be removed after confirmed exit`)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exit = once(child, 'exit')
+        child.kill()
+        await exit.catch(() => {})
+      }
+      if (await stat(dir).then(() => true, () => false)) {
+        await removeNativeFixture(dir).catch(() => {})
+      }
+    }
+  }
+})
+
+test('Windows CIM timestamp checks fail closed on missing FILETIMEs and reject malformed psmux .pid files', { skip: !windows, timeout: 20000 }, async () => {
+  assert.equal(sameStartFileTime('', '134406616998399323'), false)
+  assert.equal(sameStartFileTime('134406616998399323', ''), false)
+  assert.equal(sameStartFileTime('', ''), false)
+  assert.equal(sameStartFileTime('134406616998399323', '134406616998390000'), true)
+  assert.equal(sameStartFileTime('134406616998399323', '134406616998380000'), false)
+  assert.equal(sameStartFileTime('not-a-filetime', 'not-a-filetime'), false)
+
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-windows-badpid-'))
   try {
-    const tracked = await snapshotWindowsFixture(dir)
-    assert.ok(tracked.some(p => p.pid === child.pid), `expected child PID ${child.pid} in ${JSON.stringify(tracked)}`)
-    await assert.rejects(removeNativeFixture(dir, { tracked, timeoutMs: 250 }), /Retained fixture .* with live processes/)
-    assert.equal(await stat(dir).then(() => true, () => false), true, 'fixture dir must be retained while child is alive')
-    const exit = once(child, 'exit')
-    child.kill()
-    await exit
-    await removeNativeFixture(dir, { tracked })
-    assert.equal(await stat(dir).then(() => true, () => false), false, 'fixture dir must be removed after confirmed exit')
+    const home = join(dir, 'home')
+    await mkdir(join(home, '.psmux'), { recursive: true })
+    await writeFile(join(home, '.psmux', 'broken.pid'), `${process.pid}`)
+    await assert.rejects(snapshotWindowsFixture(dir, { psmuxHomes: [home] }), /Invalid psmux pid file without numeric :filetime/)
+    await writeFile(join(home, '.psmux', 'broken.pid'), `${process.pid}:not-numeric`)
+    await assert.rejects(snapshotWindowsFixture(dir, { psmuxHomes: [home] }), /Invalid psmux pid file without numeric :filetime/)
   } finally {
-    if (child.exitCode === null && child.signalCode === null) {
+    await removeNativeFixture(dir)
+  }
+})
+
+test('withIsolatedWindowsProfile preserves primary test errors alongside fixture retention failures via AggregateError', { skip: !windows, timeout: 30000 }, async () => {
+  const { spawn } = await import('node:child_process')
+  let retainedDir = ''
+  let child: ReturnType<typeof spawn> | undefined
+  try {
+    await assert.rejects(
+      withIsolatedWindowsProfile('vargus-windows-agg-test-', async ({ dir }) => {
+        retainedDir = dir
+        child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', JSON.stringify({ dir })], { windowsHide: true })
+        throw new Error('PRIMARY TEST FAILURE')
+      }),
+      error => {
+        assert.ok(error instanceof AggregateError, `expected AggregateError, got ${String(error)}`)
+        assert.equal(error.errors.length, 2)
+        assert.match(String(error.errors[0]), /PRIMARY TEST FAILURE/)
+        assert.match(String(error.errors[1]), /Retained fixture .* with live processes/)
+        return true
+      },
+    )
+    assert.ok(retainedDir)
+    assert.equal(await stat(retainedDir).then(() => true, () => false), true, 'fixture dir must stay retained while leaked child lives')
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
       const exit = once(child, 'exit')
       child.kill()
       await exit.catch(() => {})
     }
-    if (await stat(dir).then(() => true, () => false)) {
-      await removeNativeFixture(dir).catch(() => {})
+    if (retainedDir && await stat(retainedDir).then(() => true, () => false)) {
+      await removeNativeFixture(retainedDir)
     }
   }
 })
@@ -561,5 +618,42 @@ test('Windows vargus tmux-reset resolves canonical socket and session inside a d
       assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2', 'resetting alpha must not disturb beta')
       assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /LIVE BETA/)
+  })
+})
+
+test('Windows psmux preserves quoted pane-local options across attach/detach and leaves no inherited options on a second scalar owner', { skip: !windows, timeout: 40000 }, async () => {
+  await withPsmuxServer('vargus-windows-pane-opts-test-', async ({ dir, socket, run, onCleanup }) => {
+    await run('new-session', '-d', '-s', 'opts', '-x', '120', '-y', '30')
+    const sid = await run('display-message', '-p', '#{session_id}')
+    const pane1 = await run('display-message', '-p', '#{pane_id}')
+    const pane2 = await run('split-window', '-h', '-P', '-F', '#{pane_id}')
+    const target1 = `${sid}:${pane1}`
+    const target2 = `${sid}:${pane2}`
+    const priorLine = 'PRIOR "quoted" LINE'
+    const priorHeader = 'PRIOR "quoted" HEADER'
+    await run('set-option', '-p', '-t', target1, '@vargus_line', priorLine)
+    await run('set-option', '-p', '-t', target1, '@vargus_header', priorHeader)
+
+    const stateRoot = join(dir, 'state')
+    const first = new TmuxOutput(socket, pane1, stateRoot, sid)
+    const second = new TmuxOutput(socket, pane2, stateRoot, sid)
+    onCleanup(() => second.detach())
+    onCleanup(() => first.detach())
+
+    await first.attach()
+    await first.update('OWNER 1')
+    // Confirm psmux 3.4.0 show-options -p returns only pane-local options (not session-inherited ones).
+    assert.equal(await run('show-options', '-p', '-t', target2), '')
+    assert.match(await run('show-options', '-v', '-t', sid, '@vargus_line'), /#\[fg=#[0-9a-f]{6}\]$/)
+
+    await second.attach()
+    await second.update('OWNER 2')
+    await second.detach()
+    assert.equal(await run('show-options', '-p', '-t', target2), '', 'detaching owner 2 must not leave stale inherited options on pane 2')
+
+    await first.detach()
+    assert.equal(await run('show-options', '-p', '-v', '-t', target1, '@vargus_line'), priorLine)
+    assert.equal(await run('show-options', '-p', '-v', '-t', target1, '@vargus_header'), priorHeader)
+    assert.equal(await run('show-options', '-p', '-t', target2), '')
   })
 })

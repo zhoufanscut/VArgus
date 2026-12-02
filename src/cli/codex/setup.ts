@@ -19,7 +19,7 @@ const EVENTS = [
 // Match the installed command and the direct launcher forms in older guides,
 // including options after the hook name. Shell wrappers can be edited by hand.
 const WORD = String.raw`(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s"';&|<>()]+)`
-const INVOCATION = new RegExp(String.raw`^\s*(?:&\s+)?(${WORD})\s+hook\s+(session-start|prompt)(?:\s+--(?:config|socket|pane|theme)\s+${WORD})*\s*$`)
+const INVOCATION = new RegExp(String.raw`^\s*(?:&\s+)?(${WORD})\s+hook\s+(session-start|prompt)(?:\s+--(?:config|socket|pane|session|theme)\s+${WORD})*\s*$`)
 
 export type CodexSetupDeps = {
   env?: NodeJS.ProcessEnv

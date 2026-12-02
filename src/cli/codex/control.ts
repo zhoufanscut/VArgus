@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { rm, mkdir, writeFile, readdir, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -229,9 +229,9 @@ export async function standalone(args: string[], automatic = false): Promise<num
   if (action !== 'on' && !existing && !pane && !socket && !session) {
     if (!thread) {
       if (action === 'reload') {
-        throw new Error("vargus reload is for Codex CLI's tmux/psmux helper only (run !vargus reload inside Codex, or pass --pane and --socket). Edits to vargus.jsonc apply automatically across all four hosts; after code updates, use /reload in OmO, /reload-plugins in Claude Code, or wait for the next refresh in Antigravity CLI.")
+        throw new Error("vargus reload is for Codex CLI's tmux/psmux helper only (run !vargus reload inside Codex, or pass --pane [SESSION:]%ID (or --session SESSION) and --socket). Edits to vargus.jsonc apply automatically across all four hosts; after code updates, use /reload in OmO, /reload-plugins in Claude Code, or wait for the next refresh in Antigravity CLI.")
       }
-      throw new Error(`vargus ${action} is for Codex CLI's tmux/psmux helper only (run !vargus ${action} inside Codex, or pass --pane and --socket). Other hosts use /vargus ${action} in OmO, /statusline in Antigravity CLI, or /config in Claude Code.`)
+      throw new Error(`vargus ${action} is for Codex CLI's tmux/psmux helper only (run !vargus ${action} inside Codex, or pass --pane [SESSION:]%ID (or --session SESSION) and --socket). Other hosts use /vargus ${action} in OmO, /statusline in Antigravity CLI, or /config in Claude Code.`)
     }
     // Off can arrive before the first automatic attachment. Once opted in,
     // remember that intent even though no worker/backup exists to find yet.
@@ -287,7 +287,7 @@ export async function standalone(args: string[], automatic = false): Promise<num
       await removeRecovery(nextTarget)
       console.log(`VArgus helper ${migrating ? 'upgraded' : 'reloaded'}. ${description(reply)}`)
     } catch (error) {
-      await new TmuxOutput(nextTarget.socket, nextTarget.pane, undefined, nextTarget.session).cleanupAbandoned()
+      await new TmuxOutput(nextTarget.socket, nextTarget.pane, undefined, nextTarget.session).cleanupAbandoned().catch(() => {})
       throw new Error(`Reload could not start the replacement: ${(error as Error).message} Footer backups and reload options are retained. Retry !vargus reload; !vargus off restores the footer.`)
     }
     return 0
@@ -342,7 +342,11 @@ export async function standalone(args: string[], automatic = false): Promise<num
     const reply = await startWorker(spec)
     console.log(action === 'on' ? `VArgus is on in ${paneLabel(target)}.${reply.error ? ' ' + reply.error : ''}` : description(reply))
   } catch (error) {
-    if (newBackup && !(error as Error & { attached?: boolean }).attached) await rm(file, { force: true })
+    const startError = error as Error & { attached?: boolean; terminated?: boolean }
+    if (startError.attached || startError.terminated) {
+      await new TmuxOutput(target.socket, target.pane, undefined, target.session).cleanupAbandoned().catch(() => {})
+    }
+    if (newBackup && !startError.attached) await rm(file, { force: true })
     throw error
   }
   return 0
@@ -352,15 +356,46 @@ export async function standalone(args: string[], automatic = false): Promise<num
     automaticIdentity === 'first')
 }
 
-async function startWorker(spec: Spec): Promise<Running> {
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../../cli.ts', import.meta.url)), '__row', JSON.stringify(spec)], {
+export async function stopStartingChild(
+  child: Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode' | 'once' | 'kill'>,
+  spec: Pick<Spec, 'token'>,
+  graceTimeoutMs = 2000,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false
+  const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
+  const stop = stopPath(spec)
+  try {
+    if (platform === 'win32') {
+      await save(stop, { pid: child.pid, token: spec.token }).catch(() => {})
+    } else {
+      child.kill('SIGTERM')
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, graceTimeoutMs)
+      try { await exited } finally { clearTimeout(timer) }
+    }
+  } finally {
+    if (platform === 'win32') await rm(stop, { force: true }).catch(() => {})
+  }
+  return true
+}
+
+export async function startWorker(
+  spec: Spec,
+  options?: { startupTimeoutMs?: number; graceTimeoutMs?: number; workerArgs?: string[] },
+): Promise<Running> {
+  const startupTimeoutMs = options?.startupTimeoutMs ?? 12000
+  const graceTimeoutMs = options?.graceTimeoutMs ?? 2000
+  const workerArgs = options?.workerArgs ?? [fileURLToPath(new URL('../../cli.ts', import.meta.url)), '__row', JSON.stringify(spec)]
+  const child = spawn(process.execPath, workerArgs, {
     detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env: { ...process.env, VARGUS_CLI_MAIN: '1' },
   })
-  let errors = '', attached = false
+  let errors = '', attached = false, terminated = false
   child.stderr!.on('data', chunk => { errors += String(chunk) })
   try {
     const reply = await new Promise<Running>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`VArgus startup timed out. ${errors}`)), 12000)
+      const timer = setTimeout(() => reject(new Error(`VArgus startup timed out. ${errors}`)), startupTimeoutMs)
       child.once('error', error => { clearTimeout(timer); reject(error) })
       child.once('exit', code => { clearTimeout(timer); reject(new Error(`VArgus could not start (${code}). ${errors}`)) })
       child.on('message', value => { attached = true; if ((value as any).stage === 'attached') return; clearTimeout(timer); resolve(value as Running) })
@@ -368,13 +403,9 @@ async function startWorker(spec: Spec): Promise<Running> {
     return reply
   } catch (error) {
     // Wait for detach/runtime cleanup before a retry can acquire the pane lock.
-    if (child.pid && child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
-      child.kill('SIGTERM')
-      const timer = setTimeout(() => child.kill('SIGKILL'), 2000)
-      try { await exited } finally { clearTimeout(timer) }
-    }
-    ;(error as Error & { attached?: boolean }).attached = attached
+    terminated = await stopStartingChild(child, spec, graceTimeoutMs)
+    ;(error as Error & { attached?: boolean; terminated?: boolean }).attached = attached
+    ;(error as Error & { attached?: boolean; terminated?: boolean }).terminated = terminated
     throw error
   } finally { child.stderr!.destroy(); if (child.connected) child.disconnect(); child.unref() }
 }

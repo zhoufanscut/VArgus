@@ -382,12 +382,12 @@ test('Codex tmux controls fail outside Codex with host guidance and keep thread-
   const outsideEnv = { CODEX_THREAD_ID: '' }
   await assert.rejects(
     runCli(['reload'], outsideEnv),
-    /vargus reload is for Codex CLI's tmux\/psmux helper only.*vargus\.jsonc apply automatically.*\/reload.*\/reload-plugins.*Antigravity/,
+    /vargus reload is for Codex CLI's tmux\/psmux helper only.*--pane \[SESSION:\]%ID \(or --session SESSION\) and --socket.*vargus\.jsonc apply automatically.*\/reload.*\/reload-plugins.*Antigravity/,
   )
   for (const action of ['status', 'off'] as const) {
     await assert.rejects(
       runCli([action], outsideEnv),
-      new RegExp(`vargus ${action} is for Codex CLI's tmux/psmux helper only.*/vargus ${action}.*/statusline.*/config`),
+      new RegExp(`vargus ${action} is for Codex CLI's tmux/psmux helper only.*--pane \\[SESSION:\\]%ID \\(or --session SESSION\\) and --socket.*/vargus ${action}.*/statusline.*/config`),
     )
   }
   await assert.rejects(

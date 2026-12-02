@@ -37,7 +37,7 @@ export function resolveTargetCandidates(
     return false
   }
   const sep = platform === 'win32' ? '|' : '\t'
-  const candidates = stdout.trim().split('\n').filter(Boolean).flatMap(line => {
+  const candidates = stdout.trim().split(/\r?\n/).filter(Boolean).flatMap(line => {
     const [path, id, root, foreground, sid, ...nameParts] = line.split(sep)
     if (platform !== 'win32' && applicationName(foreground ?? '') !== command) return []
     const sessionName = nameParts.length ? nameParts.join(sep) : undefined

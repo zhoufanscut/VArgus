@@ -87,6 +87,42 @@ test('Codex setup reuses legacy callbacks and leaves other handlers in their gro
   }
 })
 
+test('Codex setup recognizes, deduplicates, and cleanly removes --session callbacks in POSIX and Windows forms', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vargus-setup-session-'))
+  const path = join(home, 'hooks.json')
+  const other = { type: 'command', command: 'another-program --session alpha' }
+  const initial = { hooks: {
+    SessionStart: [
+      { matcher: 'startup', hooks: [other] },
+      { matcher: '^(startup|resume|clear|fork)$', hooks: [
+        { type: 'command', command: '"/usr/local/bin/vargus" hook session-start --session alpha', async: true, timeout: 30 },
+      ] },
+    ],
+    UserPromptSubmit: [
+      { hooks: [other] },
+      { hooks: [
+        { type: 'command', command: "& 'C:\\My Tools\\vargus.cmd' hook prompt --config \"/some path/options.json\" --session alpha", async: true, timeout: 30 },
+      ] },
+    ],
+  } }
+  try {
+    await mkdir(join(home, 'vargus', 'autostart'), { recursive: true })
+    const raw = JSON.stringify(initial)
+    await writeFile(path, raw)
+    assert.equal(await main(['install', 'codex', '--home', home]), 0)
+    assert.equal(await readFile(path, 'utf8'), raw, 're-install must not append duplicate --session callbacks')
+
+    assert.equal(await main(['remove', 'codex', '--home', home]), 0)
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { hooks: {
+      SessionStart: [{ matcher: 'startup', hooks: [other] }],
+      UserPromptSubmit: [{ hooks: [other] }],
+    } })
+    await assert.rejects(lstat(join(home, 'vargus', 'autostart')), { code: 'ENOENT' })
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('Codex removal leaves both events intact when it would move a retained callback', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vargus-setup-mixed-'))
   const path = join(home, 'hooks.json')

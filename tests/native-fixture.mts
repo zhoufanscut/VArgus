@@ -53,8 +53,9 @@ const windowsCimScript = [
 function dirNeedles(dir: string): string[] {
   const forward = dir.replaceAll('\\', '/').toLowerCase()
   const back = dir.replaceAll('/', '\\').toLowerCase()
+  const jsonBack = back.replaceAll('\\', '\\\\')
   const encoded = encodeURI(forward).toLowerCase()
-  return [...new Set([back, forward, encoded].filter(Boolean))]
+  return [...new Set([back, jsonBack, forward, encoded].filter(Boolean))]
 }
 
 function commandMatchesDir(commandLine: string | null | undefined, needles: readonly string[]): boolean {
@@ -70,11 +71,17 @@ async function readPsmuxPidEntries(psmuxHomes: readonly string[]): Promise<Track
     const names = await readdir(psmuxDir).catch(() => [] as string[])
     for (const name of names) {
       if (!name.endsWith('.pid')) continue
-      const text = (await readFile(join(psmuxDir, name), 'utf8').catch(() => '')).trim()
-      const [pidText, fileTime] = text.split(':')
-      const pid = Number(pidText)
+      const filePath = join(psmuxDir, name)
+      const text = (await readFile(filePath, 'utf8').catch(() => '')).trim()
+      if (!text) continue
+      const parts = text.split(':')
+      const pid = Number(parts[0])
       if (Number.isInteger(pid) && pid > 0) {
-        entries.push({ pid, creationFileTime: fileTime ?? '' })
+        const fileTime = parts[1]
+        if (parts.length !== 2 || !fileTime || !/^\d+$/.test(fileTime)) {
+          throw new Error(`Invalid psmux pid file without numeric :filetime at ${filePath}: ${JSON.stringify(text)}`)
+        }
+        entries.push({ pid, creationFileTime: fileTime })
       }
     }
   }
@@ -101,15 +108,15 @@ async function queryWindowsProcesses(markerDir: string): Promise<{ scanPid: numb
   return { scanPid: scan.child.pid, processes }
 }
 
-function sameStartFileTime(a: string, b: string): boolean {
-  if (!a || !b) return true
+export function sameStartFileTime(a: string, b: string): boolean {
+  if (!a || !b) return false
   try {
     const diff = BigInt(a) - BigInt(b)
     // WMI CIM CreationDate rounds Windows FILETIME to microsecond/millisecond precision,
     // while psmux .pid files record raw 100 ns GetProcessTimes FILETIMEs.
     return diff >= -10_000n && diff <= 10_000n
   } catch {
-    return a === b
+    return false
   }
 }
 
@@ -235,15 +242,24 @@ export async function withIsolatedWindowsProfile(
 
   const cleanups: (() => Promise<void>)[] = []
   const onCleanup = (action: () => Promise<void>) => { cleanups.push(action) }
+  let primaryError: unknown
+  let hasPrimaryError = false
+  let cleanupError: unknown
+  let hasCleanupError = false
   try {
     await fn({ dir, home, tmp, onCleanup })
+  } catch (error) {
+    primaryError = error
+    hasPrimaryError = true
   } finally {
     let tracked: TrackedProcess[] = []
     let snapshotError: unknown
+    let hasSnapshotError = false
     try {
       tracked = await snapshotWindowsFixture(dir, { psmuxHomes: [home] })
     } catch (error) {
       snapshotError = error
+      hasSnapshotError = true
     }
     try {
       for (const action of cleanups.reverse()) await action().catch(() => {})
@@ -253,9 +269,23 @@ export async function withIsolatedWindowsProfile(
         else process.env[key] = value
       }
     }
-    if (snapshotError) throw snapshotError
-    await removeNativeFixture(dir, { tracked, psmuxHomes: [home] })
+    if (hasSnapshotError) {
+      cleanupError = snapshotError
+      hasCleanupError = true
+    } else {
+      try {
+        await removeNativeFixture(dir, { tracked, psmuxHomes: [home] })
+      } catch (error) {
+        cleanupError = error
+        hasCleanupError = true
+      }
+    }
   }
+  if (hasPrimaryError && hasCleanupError) {
+    throw new AggregateError([primaryError, cleanupError], 'Test body and Windows fixture cleanup both failed')
+  }
+  if (hasPrimaryError) throw primaryError
+  if (hasCleanupError) throw cleanupError
 }
 
 async function activeWindowsFixtureProcesses(dir: string, options: RemoveNativeFixtureOptions): Promise<string[]> {

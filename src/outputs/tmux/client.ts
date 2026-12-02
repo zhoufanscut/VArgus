@@ -267,7 +267,8 @@ export class TmuxOutput {
       }
     }
     // psmux 3.4.0 wraps string values in show-options with one outer pair of
-    // double quotes without escaping internal quotes; show-options -w -g is unquoted.
+    // double quotes without escaping internal quotes; show-options -w -g and
+    // show-options -p are unquoted (and -p returns only pane-local options).
     const options = parseOptionLines(sessionLines.join('\n'), true)
     if (status !== undefined) options.set('status', status)
     return {
@@ -466,7 +467,7 @@ export class TmuxOutput {
   }
 
   private nativeHookEntries(text: string, event: string): [string, string][] {
-    return text.split('\n').flatMap(line => {
+    return text.split(/\r?\n/).flatMap(line => {
       const at = line.indexOf(' -> '), name = line.slice(0, at)
       return at >= 0 && (name === event || new RegExp(`^${event}\\[\\d+\\]$`).test(name))
         ? [[name, line.slice(at + 4)] as [string, string]] : []
@@ -713,6 +714,7 @@ export class TmuxOutput {
         const paneTarget = this.paneTarget()
         this.owner.priorFreshness = {}
         if (process.platform === 'win32') {
+          // psmux 3.4.0 show-options -p emits unquoted pane-local options only.
           const paneOptions = parseOptionLines(await this.command('show-options', '-p', '-t', paneTarget), false)
           this.owner.priorLine = paneOptions.get('@vargus_line')
           this.owner.priorHeader = paneOptions.get('@vargus_header')
@@ -764,7 +766,7 @@ export class TmuxOutput {
     let nativeSnap: NativeSnapshot | undefined
     let fellBack = false
     if (process.platform === 'win32') {
-      nativeSnap = await this.nativeOptionsSnapshot(this.nativeBase ? 'full' : this.nativeRows?.base ? 'session' : 'status')
+      nativeSnap = await this.nativeOptionsSnapshot(this.nativeBase ? 'full' : 'status')
       // NativeBase is immutable for an attachment and captured under its lock.
       // A render must not read the shared JSON while another owner saves it.
       if (this.nativeBase?.sharedMark && (nativeSnap.options.get('@vargus_native_layout') ?? '') !== this.nativeBase.sharedMark) {

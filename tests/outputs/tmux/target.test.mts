@@ -258,6 +258,10 @@ describe('tmux target and session state helpers', () => {
     assert.equal(selectApplicationTarget(byPipeName.candidates, byPipeName.descends, 'codex', undefined, 9999).pid, 1001)
     const bySessionFlag = resolveTargetCandidates(winStdout, winTable, 'codex', '%1', 'beta', 'win32')
     assert.equal(selectApplicationTarget(bySessionFlag.candidates, bySessionFlag.descends, 'codex', undefined, 9999).pid, 2001)
+    // CRLF line endings must not leave a trailing \r on the final session_name column.
+    const winCrlf = resolveTargetCandidates(winStdout.replaceAll('\n', '\r\n') + '\r\n', winTable, 'codex', '%1', 'alpha|one', 'win32')
+    assert.deepEqual(winCrlf.candidates.map(c => c.matchesFilter), [true, false])
+    assert.equal(selectApplicationTarget(winCrlf.candidates, winCrlf.descends, 'codex', undefined, 9999).pid, 1001)
     assert.throws(
       () => resolveTargetCandidates(winStdout, winTable, 'codex', 'beta:%1', 'alpha|one', 'win32'),
       /Conflicting session targets/,
@@ -282,6 +286,8 @@ describe('tmux target and session state helpers', () => {
     assert.deepEqual(selectApplicationTarget(res6.candidates, res6.descends, 'codex', '/scratch/socket', 9999), {
       socket: '/scratch/socket', pane: '%0', pid: 810001,
     })
+    const posix6Crlf = resolveTargetCandidates(posix6.replaceAll('\n', '\r\n') + '\r\n', posixTable, 'codex', undefined, 'work', 'linux')
+    assert.deepEqual(posix6Crlf.candidates.map(c => c.matchesFilter), [true, false])
   })
 
   test('TmuxOutput.fromEnvironment rejects missing tmux environment variables', async () => {

@@ -424,7 +424,11 @@ private token in its command line. Stopping a worker requests graceful exit
 `process.kill(..., 'SIGTERM')` calls `TerminateProcess` without running the
 worker's `finally` detach/cleanup), waits up to 6 s, and — after rechecking the
 same PID and token — escalates to `SIGKILL` (waiting up to 2 s) if it does not
-exit. Attachment ends through `off` or when the bound TUI exits.
+exit. A worker that times out during startup uses the same graceful stop path
+(waiting up to 2 s before `SIGKILL` and cleaning up the `.stop` file in
+`finally`), and failed startup runs `cleanupAbandoned()` (ignoring cleanup
+errors so the original startup error is preserved) when the helper attached or
+had to be terminated. Attachment ends through `off` or when the bound TUI exits.
 
 `reload` validates and replays the root transcript before replacing the worker.
 A recovery record retains the root, options and mode. Flags override retained
@@ -664,7 +668,9 @@ and handles window changes that bypass a callback. Because each `tmux.exe`
 spawn and `;` subcommand on Windows psmux incurs process and IPC overhead,
 the adapter batches session/global-window/window-list/metadata reads (adding
 `show-options -v status` because psmux's `show-options` listing flattens
-numeric heights `2`..`5` to `on`), batches per-window `show-options -w`
+numeric heights `2`..`5` to `on`, and parsing `show-options -p` unquoted
+because psmux 3.4.0 emits unquoted pane-local options only, whereas session
+`show-options` wraps string values in outer `"`), batches per-window `show-options -w`
 checks with a per-window fallback if a window closes mid-check, batches
 setup/restore/`clearOwner` option writes, and skips lock acquisition in
 `update()` when the snapshot shows height and scalar options already
@@ -1193,8 +1199,11 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   POSIX inspects `ps xeww` for `VARGUS_NATIVE_FIXTURE`, while Windows isolates
   `USERPROFILE`/`HOME`/`TEMP` (preserving `VOLTA_HOME`) and inspects CIM
   `Win32_Process` with a self-PID command-line positive control, matching
-  fixture paths, `<home>\.psmux\*.pid` FILETIMEs (within 1 ms WMI rounding
-  tolerance), and live descendants before removing `dir`. Model choice,
+  fixture paths (including JSON-escaped `\\` backslashes), `<home>\.psmux\*.pid`
+  FILETIMEs (within 1 ms WMI rounding tolerance, failing closed on missing
+  timestamps and rejecting `.pid` files missing `:filetime`), and live
+  descendants before removing `dir`, propagating both the primary test error and
+  any cleanup failure via `AggregateError`. Model choice,
   billing and different provider timing need their own evidence.
 - `npm run test:claude` type-checks against generated types. The
   [runner](tests/run-claude.mts) stages the plugin manifests, sources, README,
