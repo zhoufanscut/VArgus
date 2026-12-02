@@ -697,11 +697,19 @@ on splits), and the Codex worker skips redundant unchanged `output.update()`
 calls for up to 3 s (clamped within `REFRESH_GRACE_MS = 5000 ms`) while relaxing
 steady-state `dump-state` polling to 500 ms (keeping 250 ms during footer
 suppression/restoration and 50 ms IPC/stop checks). On a 3-window Windows
-psmux 3.4.0 scalar bar (2026-12-02, prior to the 10 s window-check pacing,
-3 s idle skip, and 9-hook trim), the initial batching pass reduced `attach()`
-from 3,709 ms / 50 spawns to ~2.2 s / 22 spawns and steady-state `update()` (+1 s)
-from 1,108 ms / 17 spawns to ~450 ms / 4 spawns (~170 ms / 2 spawns in appended
-mode, 0 locks when reconciled). The platform-independent
+psmux 3.4.0 scalar bar (2026-12-02, Windows 10.0.26300, Node 24.21.0), batching,
+10 s window-check pacing, and the 9-hook trim reduced `attach()` from 3,709 ms /
+50 spawns (~2.2 s / 22 spawns after initial batching) to 2,108 ms median
+(1,928–2,227 ms, 3 runs) / 19 spawns, and steady-state scalar `update()` (+1 s)
+from 1,108 ms / 17 spawns (~450 ms / 4 spawns after initial batching) to 334 ms
+median / 3 spawns within the 10 s hold and 480 ms median / 4 spawns across a
+>10 s window check (176 ms median / 2 spawns in appended mode, 0 locks when
+reconciled), with `detach()` at 1,922 ms median / 22 spawns (including 1 batched
+`clearOwner` write). Warm `node-cache` cut direct `select-rows.mjs` invocation
+latency from 304 ms to 255 ms median (5 runs; 321 ms cold write), and defaulting
+`NODE_COMPILE_CACHE` in `bin/vargus.cmd` cut minimal `vargus statusline` startup
+(interleaved medians of 7 runs) from 261–275 ms to 218–227 ms (196 ms to 132 ms
+invoking `node src/cli.ts statusline` directly). The platform-independent
 [psmux contract tests](tests/outputs/tmux/psmux-mock.test.mts) exercise these
 branches through fixtures. [Windows psmux](tests/outputs/tmux/psmux-windows.test.mts)
 and [Codex](tests/codex/e2e/windows-codex.test.mts) tests exercise the real
@@ -1279,7 +1287,8 @@ ran Codex 0.172.0 with a localhost provider and its executable first on `PATH`.
 Hook activation, row rendering, reload and restoration passed under an isolated
 profile. On 2026-12-02 on Windows 10.0.26300 (PowerShell 7.6.10, Node 24.21.0,
 psmux 3.4.0, Codex 0.172.0 with `--no-daemon`), both the full
-[Windows psmux](tests/outputs/tmux/psmux-windows.test.mts) and
+[Windows psmux](tests/outputs/tmux/psmux-windows.test.mts) (17 cases, including
+9-hook reconciliation and 10 s window-check pacing) and
 [Windows Codex](tests/codex/e2e/windows-codex.test.mts) suites passed with
 CIM-verified cleanup, and live isolated scalar-bar probes covered
 `includeSubagents` folding, subagent switching (`Alt+Right`), ordinary drafts,
@@ -1291,7 +1300,9 @@ terminal (`start the Windows daemon from a non-elevated terminal`) and still
 needs a non-elevated live check. Also on 2026-12-02, live Windows `agy` 1.5.21
 verified in-session `vargus statusline` rendering (`row`, `transcript`, `rate`,
 and `vcs` caches updating cleanly) and verbatim `cmd.exe` `--config` path
-forwarding with spaces.
+forwarding with spaces, and `npm run test:claude` on Windows 10.0.26300 with
+Claude Code 2.1.333 passed `tsc -p .`, staged plugin validation, 160/160 engine
+tests, the Git Bash reader check, and 2/2 manifest tests.
 
 On Linux on 2026-11-20, a checkout installed with `vargus install claude`
 ran in Claude Code 2.1.323 with a saved native `model: true` and a shared
@@ -1311,7 +1322,7 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 
 | Surface | Recorded evidence | Coverage boundary |
 |---|---|---|
-| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17. | Engine fixtures cover later logic separately from those host probes. |
+| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17; Windows 10.0.26300 `npm run test:claude` (validation, 160 engine tests, Git Bash reader, manifests) on Claude Code 2.1.333, 2026-12-02. | Engine fixtures cover later logic separately from those host probes. |
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
 | Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |

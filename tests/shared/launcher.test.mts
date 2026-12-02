@@ -431,3 +431,50 @@ test('POSIX bin/vargus defaults NODE_COMPILE_CACHE under TMPDIR and preserves ex
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Windows bin/vargus.cmd defaults NODE_COMPILE_CACHE under TEMP and preserves explicit overrides', { skip: process.platform !== 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-cmd-cache-'))
+  try {
+    const unsetTemp = join(dir, 'unset temp')
+    const customTemp = join(dir, 'custom-temp')
+    const customCache = join(dir, 'custom cache')
+    const emptyTemp = join(dir, 'empty-temp')
+    for (const folder of [unsetTemp, customTemp, emptyTemp]) await mkdir(folder)
+
+    const comspec = process.env.ComSpec ?? 'cmd.exe'
+    const cmdPath = resolve('bin/vargus.cmd')
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env }
+    for (const key of Object.keys(baseEnv)) {
+      if (/^(node_compile_cache|node_disable_compile_cache|temp|tmp)$/i.test(key)) delete baseEnv[key]
+    }
+
+    const res1 = await exec(comspec, ['/d', '/c', cmdPath, '--version'], {
+      env: { ...baseEnv, TEMP: unsetTemp, TMP: unsetTemp },
+      windowsHide: true,
+      timeout: 10000,
+    })
+    assert.match(res1.stdout, /^vargus /)
+    assert.ok((await readdir(unsetTemp)).includes('vargus-node-cache'))
+    assert.ok((await readdir(join(unsetTemp, 'vargus-node-cache'))).length > 0)
+
+    const res2 = await exec(comspec, ['/d', '/c', cmdPath, '--version'], {
+      env: { ...baseEnv, TEMP: customTemp, TMP: customTemp, NODE_COMPILE_CACHE: customCache },
+      windowsHide: true,
+      timeout: 10000,
+    })
+    assert.match(res2.stdout, /^vargus /)
+    assert.deepEqual(await readdir(customTemp), [])
+    assert.ok((await readdir(customCache)).length > 0)
+
+    // Windows cmd.exe `if not defined` treats an empty value as undefined.
+    const res3 = await exec(comspec, ['/d', '/c', cmdPath, '--version'], {
+      env: { ...baseEnv, TEMP: emptyTemp, TMP: emptyTemp, NODE_COMPILE_CACHE: '' },
+      windowsHide: true,
+      timeout: 10000,
+    })
+    assert.match(res3.stdout, /^vargus /)
+    assert.ok((await readdir(emptyTemp)).includes('vargus-node-cache'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
