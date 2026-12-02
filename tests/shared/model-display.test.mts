@@ -111,6 +111,8 @@ test('OmO shortens known families, keeps variants and preserves unrecognized IDs
     ['deepseek-v4.1-flash', 'deepseek'], ['deepseek/deepseek-v4-pro', 'deepseek-pro'],
     ['qwen3.7-max', 'qwen-max'], ['qwen3.7-plus', 'qwen-plus'], ['qwen3.5-coder', 'qwen-coder'],
     ['google/gemini-2.5-flash-lite', 'gemini-flash-lite'], ['gemini-4-pro', 'gemini-pro'],
+    ['gemini-4-neon', 'neon'], ['claude-3-7-sonnet@20250219', 'sonnet'],
+    ['meta-llama/llama-4-maverick', 'llama-maverick'],
     ['openai-gpt-56-sol', 'sol'], ['openai-gpt-56-sol-pro', 'sol-pro'],
     ['us.amazon.nova-pro-v1:0', 'nova-pro'], ['us.meta.llama4-scout-17b-instruct-v1:0', 'llama-scout'],
     ['us.anthropic.claude-opus-4-5-20251101-v1:0', 'opus'], ['global.moonshotai.kimi-k3', 'kimi'],
@@ -169,4 +171,83 @@ test('OmO speed suffixes follow effort and stay visible when effort is hidden', 
     assert.equal(model(other()), `${name}:high(fast)`)
     v.session.fast = false
   }
+})
+
+test('Claude shortens known Claude and third-party families, strips [1m], and preserves unrecognized IDs', () => {
+  const collector = new CodexCollector('/repo', '/home/u')
+  collector.start('/repo', 0)
+  const v = collector.snapshot()!
+  v.session.effort = 'high'
+  const input = () => ({ v, display: claudeDisplay(v.session), o: DEFAULTS, l: en, t: plain, now: 0 })
+  for (const [id, name] of [
+    // Official Claude forms
+    ['claude-opus-5-5[1m]', 'opus'], ['claude-opus-4-7[1M]', 'opus'], ['claude-sonnet-4-6[1m]', 'sonnet'],
+    ['claude-fable-5-2', 'fable'], ['claude-haiku-4-5-20251001', 'haiku'],
+    ['claude-3-5-sonnet-20241022', 'sonnet'], ['claude-3-7-sonnet@20250219', 'sonnet'],
+    ['claude-opus-4-6@20260205', 'opus'], ['Claude Opus 5.5', 'opus'],
+    ['Claude Opus 4.6 (1M context)', 'opus'], ['Claude 3.7 Sonnet', 'sonnet'],
+    ['Opus 4.6 (1M context)', 'opus'], ['Opus (1M context)', 'opus'], ['Opus 4.6', 'opus'],
+    ['opus[1m]', 'opus'], ['sonnet[1m]', 'sonnet'], ['OPUS[1m]', 'opus'],
+    ['claude-future-6', 'future'], ['claude-v2:1', 'claude-v2:1'], ['claude-2.1', 'claude-2.1'],
+    ['us.anthropic.claude-opus-4-6-v1:0[1m]', 'opus'], ['global.anthropic.claude-sonnet-4-6-v1:0', 'sonnet'],
+    ['anthropic/claude-opus-5-5[1m]', 'opus'],
+    ['arn:aws:bedrock:us-east-1:1:application-inference-profile/x', 'bedrock'],
+    ['arn:aws:bedrock:us-east-1:1:application-inference-profile/x[1m]', 'bedrock'],
+    ['arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-6-v1:0', 'opus'],
+    ['claude-proxy/gemini-4-neon[1m]', 'neon'],
+    // Gemini
+    ['gemini-4-neon[1m]', 'neon'], ['gemini-4-neon', 'neon'],
+    ['gemini-4-carbon[1m]', 'carbon'], ['gemini-4-argon', 'argon'], ['gemini-4-hydrogen', 'hydrogen'],
+    ['google/gemini-4-neon[1m]', 'neon'], ['gemini-4-neon-preview-11-2026', 'neon'],
+    ['gemini-4-neon-001', 'neon'], ['gemini-4-neon@20261101', 'neon'], ['Gemini 4 Neon', 'neon'],
+    ['projects/p/locations/global/publishers/google/models/gemini-4-neon', 'neon'],
+    ['gemini-4-pro[1m]', 'gemini-pro'], ['gemini-3.8-flash', 'gemini-flash'],
+    ['gemini-2.5-pro-preview-05-06', 'gemini-pro'], ['gemini-2.5-pro-exp-03-25', 'gemini-pro'],
+    ['gemini-2.5-pro-001', 'gemini-pro'], ['gemini-2.5-flash-lite-preview-06-17', 'gemini-flash-lite'],
+    ['google/gemini-2.5-flash-lite[1m]', 'gemini-flash-lite'],
+    ['Gemini 2.5 Flash Lite', 'gemini-flash-lite'], ['gemini-flash-latest', 'gemini-flash'],
+    ['gemini-2.5-flash-image', 'gemini-2.5-flash-image'], ['gemini-4-neon-xhigh[1m]', 'gemini-4-neon-xhigh'],
+    // GPT / OpenAI
+    ['gpt-6.1-sol[1m]', 'sol'], ['gpt-6-terra', 'terra'], ['gpt-6-luna', 'luna'], ['gpt-6-astra', 'astra'],
+    ['openai-gpt-56-sol-pro', 'sol-pro'], ['openai/gpt-6.1-sol[1m]', 'sol'],
+    ['gpt-6.1-sol-2026-11-01', 'sol'], ['sol-6.1', 'sol'],
+    ['gpt-4o', 'gpt-4o'], ['gpt-4o[1m]', 'gpt-4o'], ['gpt-4o-mini', 'gpt-4o-mini'],
+    ['gpt-5.4', 'gpt-5.4'], ['gpt-oss-120b', 'gpt-oss-120b'],
+    ['o3', 'o3'], ['o4-mini', 'o4-mini'], ['openai/o4-mini', 'openai/o4-mini'],
+    // Kimi
+    ['kimi-for-coding', 'kimi'], ['kimi-k3[1m]', 'kimi'], ['k3', 'kimi'], ['k3.1-pro', 'kimi'], ['k2.5', 'kimi'],
+    ['kimi-k2-0905-preview', 'kimi'], ['moonshotai/kimi-k3', 'kimi'], ['global.moonshotai.kimi-k3', 'kimi'],
+    ['kimi-k2-thinking', 'kimi-k2-thinking'],
+    // DeepSeek
+    ['deepseek-v4', 'deepseek'], ['deepseek-v4-flash', 'deepseek'], ['deepseek-v4.1-flash', 'deepseek'],
+    ['deepseek-v4-pro[1m]', 'deepseek-pro'], ['deepseek/deepseek-v4-pro', 'deepseek-pro'],
+    ['deepseek-chat', 'deepseek-chat'], ['deepseek-reasoner', 'deepseek-reasoner'],
+    ['deepseek-v3-0324', 'deepseek'], ['deepseek-v3.2-exp', 'deepseek'], ['deepseek-r1', 'deepseek-r1'],
+    // Qwen
+    ['qwen3.7-max', 'qwen-max'], ['qwen3.7-plus', 'qwen-plus'], ['qwen3.5-coder[1m]', 'qwen-coder'],
+    ['qwen-3-coder', 'qwen-coder'], ['qwen/qwen3.7-max', 'qwen-max'], ['qwen3-max-2025-09-23', 'qwen-max'],
+    ['qwen3-235b-a22b', 'qwen3-235b-a22b'],
+    // GLM
+    ['GLM-5.1', 'glm'], ['glm-5-turbo', 'glm-turbo'], ['glm-4.7-flash', 'glm-flash'],
+    ['z-ai/glm-5', 'glm'], ['zai/glm-5.1[1m]', 'glm'], ['glm-4.5-air', 'glm-4.5-air'],
+    // MiniMax
+    ['MiniMax-M3', 'minimax'], ['MiniMax-M3-flash', 'minimax-flash'], ['minimax/MiniMax-M3[1m]', 'minimax'],
+    // Grok
+    ['grok-4.1', 'grok'], ['x-ai/grok-4.1', 'grok'],
+    // Nova & Llama
+    ['us.amazon.nova-pro-v1:0', 'nova-pro'], ['us.meta.llama4-scout-17b-instruct-v1:0', 'llama-scout'],
+    ['meta-llama/llama-4-maverick', 'llama-maverick'],
+    ['meta-llama/llama-4-scout-17b-16e-instruct', 'llama-scout'],
+    // Custom / unrecognized
+    ['custom-sol', 'custom-sol'], ['vendor/Custom-Model-v2[1m]', 'vendor/Custom-Model-v2'],
+    ['my-gateway/foo-bar-baz', 'my-gateway/foo-bar-baz'],
+  ] as const) {
+    v.session.model = id
+    assert.equal(model(input()), `${name}:high`, id)
+    assert.equal(v.session.model, id)
+  }
+  v.session.model = '[1m]'
+  assert.equal(model(input()), null)
+  v.session.model = undefined
+  assert.equal(model(input()), null)
 })

@@ -131,6 +131,23 @@ describe('session collector', () => {
     expect(await line(clock, w)).toBe('opus:high | ctx:21% | token:3.0k(91.8%) | session:0m')
   })
 
+  test('third-party and [1m]-suffixed models shorten by family or stay intact when unrecognized', MINE, async ($, on) => {
+    const clock = mock.clock(on, { now: 0 })
+    const w = world(on, clock)
+    await $.session.start(start)
+    for (const [modelId, shown] of [
+      ['gemini-4-neon[1m]', 'neon'],
+      ['google/gemini-4-neon[1m]', 'neon'],
+      ['gpt-6.1-sol[1m]', 'sol'],
+      ['deepseek-v4-pro[1m]', 'deepseek-pro'],
+      ['opus[1m]', 'opus'],
+      ['vendor/Custom-Model-v2[1m]', 'vendor/Custom-Model-v2'],
+    ] as const) {
+      w.model = modelId
+      expect(await line(clock, w)).toBe(`${shown} | ctx:20% | session:0m`)
+    }
+  })
+
   test('tokens: folds main and subagent tokens by default (cache tokens left out); cache% stays main-only', MINE, async ($, on) => {
     const clock = mock.clock(on, { now: 0 })
     const w = world(on, clock)

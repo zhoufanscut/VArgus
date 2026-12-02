@@ -17,7 +17,8 @@ import { formatTokenCount, formatTokenRate, tokens } from '../../src/render/frag
 import { makeTheme } from '../../src/theme/index.ts'
 
 // The session area's fragments (DESIGN, "Fragments"), each rule as VantageHUD
-// 0.6.0 had it (src/hud/elements/*.js, src/lib/formatting.js).
+// 0.6.0 had it (src/hud/elements/*.js, src/lib/formatting.js), except model
+// shortening which now uses multi-provider family matching and keeps unknown IDs whole.
 
 const t = makeTheme('agy-tokyonight', false)
 const plain = makeTheme('agy-tokyonight', true)
@@ -40,14 +41,23 @@ function input(
 const counts = (c: Partial<Values['session']['counts']>) => ({ ...initialSession().counts, ...c })
 
 describe('model', () => {
-  test('short name: the family after claude, legacy ids, an ARN\'s service, a gateway\'s first word', () => {
+  test('short name: strips [1m], matches known Claude and third-party families, maps inference ARNs, preserves unknown IDs', () => {
     assert.equal(shortModelName('claude-opus-5-5[1m]'), 'opus')
     assert.equal(shortModelName('Claude Opus 5.5'), 'opus')
     assert.equal(shortModelName('claude-fable-5'), 'fable')
     assert.equal(shortModelName('claude-3-5-sonnet-20241022'), 'sonnet')
+    assert.equal(shortModelName('claude-3-7-sonnet@20250219'), 'sonnet')
+    assert.equal(shortModelName('opus[1m]'), 'opus')
+    assert.equal(shortModelName('gemini-4-neon[1m]'), 'neon')
+    assert.equal(shortModelName('google/gemini-4-neon[1m]'), 'neon')
+    assert.equal(shortModelName('claude-proxy/gemini-4-neon[1m]'), 'neon')
     assert.equal(shortModelName('arn:aws:bedrock:us-east-1:1:application-inference-profile/x'), 'bedrock')
-    assert.equal(shortModelName('gpt-4o'), 'gpt')
-    assert.equal(shortModelName('deepseek-chat'), 'deepseek')
+    assert.equal(shortModelName('arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-6-v1:0'), 'opus')
+    assert.equal(shortModelName('gpt-4o'), 'gpt-4o')
+    assert.equal(shortModelName('deepseek-chat'), 'deepseek-chat')
+    assert.equal(shortModelName('claude-v2:1'), 'claude-v2:1')
+    assert.equal(shortModelName('vendor/Custom-Model-v2[1m]'), 'vendor/Custom-Model-v2')
+    assert.equal(shortModelName('[1m]'), null)
     assert.equal(shortModelName('  '), null)
   })
 
@@ -90,7 +100,7 @@ describe('outside text is cleaned', () => {
   test('model and effort: a control character becomes ?; with NO_COLOR no escape at all', () => {
     const id = 'gpt\x1b[2J-4o'
     const effort = 'hi\x1b]0;x\x07gh'
-    assert.equal(model(input({ model: id, effort })), 'gpt?[2j:hi?]0;x?gh')
+    assert.equal(model(input({ model: id, effort })), 'gpt?[2J-4o:hi?]0;x?gh')
     assert.equal(model(input({ model: id, effort }))!.includes('\x1b'), false)
     assert.equal(leaks(model(input({ model: id, effort }, {}, { color: true }))), false)
     assert.equal(leaks(model(input({ model: id }, {}, { color: true }))), false)

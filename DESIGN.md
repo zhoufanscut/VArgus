@@ -798,8 +798,10 @@ skills already recorded in surviving transcripts remain counted), and background
 memory sidecars outside `senpi-task` are excluded.
 
 Model, effective effort, default effort and context come from the current
-OmO context. Known [model aliases](src/hosts/omo/display.ts) preserve
-significant family and speed distinctions. Subscription readings follow the
+OmO context. Known [model aliases](src/hosts/omo/display.ts) reuse the
+[shared multi-provider family matcher](src/render/session.ts) alongside
+OmO's speed-suffix handling to preserve significant family and speed
+distinctions. Subscription readings follow the
 selected provider. Account windows remain separate and omit account names,
 as the account list does not establish which account served a request.
 
@@ -1015,6 +1017,13 @@ state shapes. [Mod reference](https://code.claude.com/docs/en/plugins/mods/refer
   resume reset counts and session readings, and a generation check discards
   earlier asynchronous session-read results.
 - Displayed model and working directory are read from the session.
+  [Claude display](src/hosts/claude/display.ts) strips any trailing `[1m]`
+  context suffix (case-insensitive), shortens recognized Claude and third-party
+  families through the [shared multi-provider slug matcher](src/render/session.ts)
+  (stripping slash-separated gateway paths and Bedrock region/vendor
+  qualifiers), maps opaque `arn:` inference profiles to their AWS service while
+  extracting known foundation-model families from ARNs, and preserves
+  unrecognized model IDs whole (without `[1m]`).
   Effective effort and its model-specific baseline come from the main step.
   The 2.1.323 `TurnStepInput.model` declaration describes the model “as the
   engine resolved it for this step,” which can differ from the display model.
