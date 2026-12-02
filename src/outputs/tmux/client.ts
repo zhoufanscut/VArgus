@@ -48,28 +48,53 @@ export class TmuxOutput {
   private socket: string
   private pane: string
   private stateRoot: string
-  constructor(socket: string, pane: string, stateRoot = join(tmpdir(), `vargus-tmux-${process.getuid?.() ?? 'user'}`)) {
+  constructor(socket: string, pane: string, stateRoot = join(tmpdir(), `vargus-tmux-${process.getuid?.() ?? 'user'}`), session?: string) {
     this.socket = socket; this.pane = pane; this.stateRoot = stateRoot
     if (!/^%\d+$/.test(pane)) throw new Error('VArgus needs a tmux pane (TMUX_PANE).')
+    if (session) this.session = session
     this.owner = { pid: process.pid, pane, token: randomUUID() }
   }
 
-  static environment(): TmuxOutput {
-    const socket = process.env.TMUX?.split(',')[0]
-    if (!socket || !process.env.TMUX_PANE) throw new Error('Run VArgus inside tmux.')
-    return new TmuxOutput(socket, process.env.TMUX_PANE)
+  static async fromEnvironment(stateRoot?: string): Promise<TmuxOutput> {
+    const fallback = process.env.TMUX?.split(',')[0]
+    const pane = process.env.TMUX_PANE
+    if (!fallback || !pane) throw new Error('Run VArgus inside tmux.')
+    if (process.platform !== 'win32') return new TmuxOutput(fallback, pane, stateRoot)
+    // Inside a psmux pane, $env:TMUX carries a synthetic /tmp/psmux-... path
+    // rather than #{socket_path}, and multiple sessions share the default path.
+    // Querying without -S resolves both the canonical socket and session via TMUX.
+    const { stdout } = await exec('tmux', ['display-message', '-p', '#{socket_path}|#{session_id}'],
+      { windowsHide: true, timeout: 5000 })
+    const text = stdout.replace(/\r?\n$/, '')
+    const sep = text.lastIndexOf('|')
+    const socket = sep > 0 ? text.slice(0, sep) : fallback
+    const session = sep > 0 ? text.slice(sep + 1) : ''
+    return new TmuxOutput(socket, pane, stateRoot, session || undefined)
+  }
+
+  private sessionArgs(): string[] {
+    return process.platform === 'win32' && this.session ? ['-t', this.session] : []
+  }
+
+  private paneTarget(pane = this.pane): string {
+    return process.platform === 'win32' && this.session ? `${this.session}:${pane}` : pane
+  }
+
+  private windowTarget(window: string): string {
+    return process.platform === 'win32' && this.session ? `${this.session}:${window}` : window
   }
 
   async command(...args: string[]): Promise<string> {
-    const { stdout } = await exec('tmux', ['-S', this.socket, ...args], { windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 })
+    const env = { ...process.env, TMUX: '' }
+    const { stdout } = await exec('tmux', ['-S', this.socket, ...args], { env, windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 })
     return stdout.replace(/\r?\n$/, '')
   }
 
   async redraw(): Promise<void> {
     if (process.platform === 'win32') {
       // psmux 3.4.0 routes a tty-valued -t as a session, even for
-      // refresh-client. Its unqualified refresh updates the selected server.
-      await this.command('refresh-client')
+      // refresh-client. Target the session explicitly so concurrent sessions stay isolated.
+      await this.command('refresh-client', ...this.sessionArgs())
       return
     }
     for (const client of (await this.command('list-clients', '-t', this.pane, '-F', '#{client_name}')).split('\n').filter(Boolean)) {
@@ -79,7 +104,10 @@ export class TmuxOutput {
 
   private async initialize(): Promise<void> {
     if (this.directory) return
-    this.session = await this.command('display-message', '-p', '-t', this.pane, '#{session_id}')
+    if (!this.session) {
+      this.session = await this.command('display-message', '-p',
+        ...(process.platform === 'win32' ? [] : ['-t', this.pane]), '#{session_id}')
+    }
     const key = createHash('sha256').update(this.socket + '\0' + this.session).digest('hex').slice(0, 24)
     this.directory = join(this.stateRoot, key)
     await mkdir(this.directory, { recursive: true, mode: 0o700 })
@@ -153,18 +181,18 @@ export class TmuxOutput {
         if (at > 0) options.set(line.slice(0, at), line.slice(at + 1))
       }
     }
-    add(await this.command('show-options'))
+    add(await this.command('show-options', ...this.sessionArgs()))
     // psmux's session listing omits some global window options, including
     // the separator and bell/last styles. The global window table is complete.
-    add(await this.command('show-options', '-w', '-g'))
+    add(await this.command('show-options', '-w', '-g', ...this.sessionArgs()))
     options.set('status-left', left)
     const roots = ['status-left', 'status-right', 'window-status-format', 'window-status-current-format',
       'window-status-separator', 'status-left-style', 'status-right-style', 'window-status-style',
       'window-status-current-style', 'window-status-bell-style', 'window-status-activity-style', 'window-status-last-style']
     const pending = roots.map(name => options.get(name) ?? '')
-    const windows = await this.command('list-windows', '-F', '#{window_id}')
+    const windows = await this.command('list-windows', ...this.sessionArgs(), '-F', '#{window_id}')
     for (const window of windows.split('\n').filter(Boolean)) {
-      const local = await this.command('show-options', '-w', '-t', window)
+      const local = await this.command('show-options', '-w', '-t', this.windowTarget(window))
       // psmux's E:window-status-* lookup reads global values. Let its native
       // renderer retain window-local formats/styles instead of rebuilding them.
       if (local.split('\n').some(line => roots.some(name => line.startsWith(name + ' ')))) return true
@@ -191,10 +219,10 @@ export class TmuxOutput {
       ['status-right-length', '0', base.rightLength],
       ['@vargus_original_left', base.left, base.priorLeftAlias],
       ...(base.sharedMark ? [['@vargus_native_layout', base.sharedMark, base.priorLayout ?? '']] : []),
-    ]) if (await this.command('show-options', '-v', option!) === applied) await this.command('set-option', option!, original!)
+    ]) if (await this.command('show-options', '-v', ...this.sessionArgs(), option!) === applied) await this.command('set-option', ...this.sessionArgs(), option!, original!)
     if (base.sharedMark) for (const [option, original] of [
       ['@vargus_line', base.priorSharedLine ?? ''], ['@vargus_header', base.priorSharedHeader ?? ''],
-    ]) if ((await this.command('show-options', '-v', option!)).endsWith(base.sharedMark)) await this.command('set-option', option!, original!)
+    ]) if ((await this.command('show-options', '-v', ...this.sessionArgs(), option!)).endsWith(base.sharedMark)) await this.command('set-option', ...this.sessionArgs(), option!, original!)
   }
 
   private async nativeAppendFallback(): Promise<void> {
@@ -216,7 +244,7 @@ export class TmuxOutput {
     const args: string[] = []
     for (const change of changed) {
       if (args.length) args.push(';')
-      args.push('set-option', ...(change.pane ? ['-p', '-t', change.pane] : []), change.option, change.value)
+      args.push('set-option', ...(change.pane ? ['-p', '-t', this.paneTarget(change.pane)] : this.sessionArgs()), change.option, change.value)
     }
     // Publish one batch of differences. SetOption already requests a psmux
     // redraw; forcing another refresh sends redundant metadata/full frames.
@@ -225,43 +253,44 @@ export class TmuxOutput {
   }
 
   private async nativeSlotOwned(index: number): Promise<boolean> {
-    if (await this.command('show-options', '-v', '@vargus_native_row') !== String(index)) return false
-    const prior = await this.command('show-options', '-v', '@vargus_row_probe')
+    if (await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_row') !== String(index)) return false
+    const prior = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_row_probe')
     // A style-only witness is observable in dump-state without flashing text
     // in the bar. Never reconstruct or assign an existing raw format.
     const witness = `#[fg=#${randomUUID().replaceAll('-', '').slice(0, 6)}]`
-    await this.command('set-option', '@vargus_row_probe', witness)
+    await this.command('set-option', ...this.sessionArgs(), '@vargus_row_probe', witness)
     try {
-      const live = JSON.parse(await this.command('dump-state')) as { status_format: string[] }
+      const live = JSON.parse(await this.command('dump-state', ...this.sessionArgs())) as { status_format: string[] }
       const rendered = live.status_format[index]
       if (!rendered?.endsWith(witness)) return false
-      const line = await this.command('display-message', '-p', ROW)
+      const line = await this.command('display-message', '-p', ...this.sessionArgs(), ROW)
       if (rendered === line + witness) return true
       // Earlier releases reserved a slot containing just the plain line and witness.
-      return rendered === await this.command('display-message', '-p', '#{@vargus_line}') + witness
+      return rendered === await this.command('display-message', '-p', ...this.sessionArgs(), '#{@vargus_line}') + witness
     } finally {
-      if (prior) await this.command('set-option', '@vargus_row_probe', prior)
-      else await this.command('set-option', '-u', '@vargus_row_probe')
+      if (prior) await this.command('set-option', ...this.sessionArgs(), '@vargus_row_probe', prior)
+      else await this.command('set-option', '-u', ...this.sessionArgs(), '@vargus_row_probe')
     }
   }
 
   private async clearOwner(owner: Owner): Promise<void> {
     try {
-      if (await this.command('show-options', '-p', '-v', '-t', owner.pane, '@vargus_owner') !== owner.token) return
+      const target = this.paneTarget(owner.pane)
+      if (await this.command('show-options', '-p', '-v', '-t', target, '@vargus_owner') !== owner.token) return
       const inherited = (value: string | undefined) => value === undefined || (process.platform === 'win32'
         && (value === '' || (!!owner.inheritedMark && value.endsWith(owner.inheritedMark))))
       if (owner.priorFreshness) for (const name of freshnessOptions) {
         const prior = owner.priorFreshness[name]
-        if (prior === undefined) await this.command('set-option', '-p', '-u', '-t', owner.pane, name)
-        else await this.command('set-option', '-p', '-t', owner.pane, name, prior)
+        if (prior === undefined) await this.command('set-option', '-p', '-u', '-t', target, name)
+        else await this.command('set-option', '-p', '-t', target, name, prior)
       }
-      if (inherited(owner.priorLine)) await this.command('set-option', '-p', '-u', '-t', owner.pane, '@vargus_line')
-      else await this.command('set-option', '-p', '-t', owner.pane, '@vargus_line', owner.priorLine!)
+      if (inherited(owner.priorLine)) await this.command('set-option', '-p', '-u', '-t', target, '@vargus_line')
+      else await this.command('set-option', '-p', '-t', target, '@vargus_line', owner.priorLine!)
       if (process.platform === 'win32') {
-        if (inherited(owner.priorHeader)) await this.command('set-option', '-p', '-u', '-t', owner.pane, '@vargus_header')
-        else await this.command('set-option', '-p', '-t', owner.pane, '@vargus_header', owner.priorHeader!)
+        if (inherited(owner.priorHeader)) await this.command('set-option', '-p', '-u', '-t', target, '@vargus_header')
+        else await this.command('set-option', '-p', '-t', target, '@vargus_header', owner.priorHeader!)
       }
-      await this.command('set-option', '-p', '-u', '-t', owner.pane, '@vargus_owner')
+      await this.command('set-option', '-p', '-u', '-t', target, '@vargus_owner')
     } catch { /* the pane may already have been closed */ }
   }
 
@@ -284,20 +313,20 @@ export class TmuxOutput {
   private async selectNativeHeight(native: NonNullable<State['native']>): Promise<void> {
     // psmux's #{status} loses the numeric height. Read the option itself so
     // a user's later height is respected, including custom multi-row bars.
-    const current = await this.command('show-options', '-v', 'status')
+    const current = await this.command('show-options', '-v', ...this.sessionArgs(), 'status')
     const active = String(native.index + 1)
-    const present = await this.command('display-message', '-p', NATIVE_PRESENT) === '1'
+    const present = await this.command('display-message', '-p', ...this.sessionArgs(), NATIVE_PRESENT) === '1'
     const args: string[] = []
     const set = (option: string, value: string) => {
       if (args.length) args.push(';')
-      args.push('set-option', option, value)
+      args.push('set-option', ...this.sessionArgs(), option, value)
     }
     if (current === native.status || current === active) {
       const desired = present ? active : native.status
       if (current !== desired) set('status', desired)
     }
     const base = native.base
-    if (base && await this.command('show-options', '-v', '@vargus_native_layout') === base.sharedMark) {
+    if (base && await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout') === base.sharedMark) {
       // Restore the actual native scalar bar in plain windows. Rebuilding it
       // with format trimming would count style markup as visible characters.
       for (const [option, original, applied] of [
@@ -305,7 +334,7 @@ export class TmuxOutput {
         ['status-left-length', base.leftLength, NATIVE_LEFT_LENGTH],
         ['status-right-length', base.rightLength, '0'],
       ]) {
-        const value = await this.command('show-options', '-v', option!)
+        const value = await this.command('show-options', '-v', ...this.sessionArgs(), option!)
         const desired = present ? applied! : original!
         if ((value === original || value === applied) && value !== desired) set(option!, desired)
       }
@@ -316,8 +345,8 @@ export class TmuxOutput {
   // A native hook callback joins the same lock as helper attachment/cleanup.
   // It needs no surviving owner pane and becomes a no-op after restoration.
   static async selectNativeRows(socket: string, session: string, directory: string): Promise<void> {
-    const output = new TmuxOutput(socket, '%0')
-    output.session = session; output.directory = directory
+    const output = new TmuxOutput(socket, '%0', undefined, session)
+    output.directory = directory
     await output.locked(async () => {
       const state = await output.state()
       if (state?.native?.rows) await output.selectRows(state)
@@ -367,7 +396,7 @@ export class TmuxOutput {
     native.rows = { command: `run-shell -b ${nativeQuote(`& ${powershellQuote(process.execPath)} ${powershellQuote(file)}`)}`, hooks: [], prior: {} }
     // psmux has one hook table per server/session. Indexed names are literal;
     // append to its command vector instead, and remove only our exact command.
-    const before = await this.command('show-hooks')
+    const before = await this.command('show-hooks', ...this.sessionArgs())
     for (const event of ['after-select-window', 'after-new-window', 'after-select-pane', 'after-kill-pane',
       'after-split-window', 'after-break-pane', 'after-join-pane', 'after-swap-pane', 'after-rotate-window',
       'window-unlinked', 'pane-exited', 'client-attached']) {
@@ -381,16 +410,16 @@ export class TmuxOutput {
     await this.save(state)
     // psmux takes a hook's command from the entire raw request line. Batching
     // set-hook would store the remaining batch inside the first hook.
-    for (const [event, command] of native.rows.hooks) await this.command('set-hook', '-a', event, command)
+    for (const [event, command] of native.rows.hooks) await this.command('set-hook', ...this.sessionArgs(), '-a', event, command)
   }
 
   private async restoreNativeHooks(rows: NativeRows): Promise<void> {
-    const text = await this.command('show-hooks')
+    const text = await this.command('show-hooks', ...this.sessionArgs())
     for (const [event, owned] of rows.hooks) {
       const current = this.nativeHooks(text, event, owned, rows.prior[event] ?? [])
       if (!current?.includes(owned)) continue
-      await this.command('set-hook', '-u', event)
-      for (const command of current.filter(command => command !== owned)) await this.command('set-hook', '-a', event, command)
+      await this.command('set-hook', ...this.sessionArgs(), '-u', event)
+      for (const command of current.filter(command => command !== owned)) await this.command('set-hook', ...this.sessionArgs(), '-a', event, command)
     }
   }
 
@@ -398,12 +427,12 @@ export class TmuxOutput {
     if (state.native) {
       const { status, index, base } = state.native
       if (state.native.rows) await this.restoreNativeHooks(state.native.rows)
-      const current = await this.command('show-options', '-v', 'status')
+      const current = await this.command('show-options', '-v', ...this.sessionArgs(), 'status')
       if (current === String(index + 1)
         && await this.nativeSlotOwned(index)) {
         // Keep the raw owned slot hidden for a later activation. Clearing an
         // expanded-empty slot could erase an unrelated user's expression.
-        await this.command('set-option', 'status', status)
+        await this.command('set-option', ...this.sessionArgs(), 'status', status)
       } else if (current !== status) console.error('VArgus: psmux status options no longer match its attachment; kept them.')
       if (base) await this.restoreNativeBase(base)
       await unlink(join(this.directory, 'state.json'))
@@ -466,24 +495,24 @@ export class TmuxOutput {
             // psmux 3.4.0 renders status-format[] but cannot read its raw values
             // through show-options. Append after the existing rows; do not shift
             // or reconstruct those formats from expanded display text.
-            const live = JSON.parse(await this.command('dump-state')) as { status_format: string[] }
+            const live = JSON.parse(await this.command('dump-state', ...this.sessionArgs())) as { status_format: string[] }
             const index = Math.max(1, rows)
             const existing = live.status_format.length > index
             if (existing && !await this.nativeSlotOwned(index)) throw new Error('psmux has an existing inactive status slot; VArgus did not overwrite its raw format.')
             let base: NativeBase | undefined
             if (rows <= 1 && !live.status_format[0]) {
-              const left = await this.command('show-options', '-v', 'status-left')
+              const left = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-left')
               if (!await this.nativeAppendRequired(left)) {
-              const leftLength = await this.command('show-options', '-v', 'status-left-length')
-              const rightLength = await this.command('show-options', '-v', 'status-right-length')
-              const priorLeftAlias = await this.command('show-options', '-v', '@vargus_original_left')
+              const leftLength = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-left-length')
+              const rightLength = await this.command('show-options', '-v', ...this.sessionArgs(), 'status-right-length')
+              const priorLeftAlias = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_original_left')
               const flagStyle = '#[#{?window_bell_flag,#{E:window-status-bell-style},#{?window_activity_flag,#{E:window-status-activity-style},#{?window_last_flag,#{E:window-status-last-style},default}}}]'
               const inactive = '#[#{E:window-status-style}]' + flagStyle + '#[range=window|#{window_index}]#{E:window-status-format}#[range=none]#{E:window-status-separator}'
               const active = '#[#{E:window-status-current-style}]#[range=window|#{window_index}]#{E:window-status-current-format}#[range=none]#{E:window-status-separator}'
               const template = `#[align=left]#[#{E:status-left-style}]#{=${leftLength}:#{E:@vargus_original_left}}#[default]#{W:${inactive},${active}}#[align=right]#[#{E:status-right-style}]#{=${rightLength}:#{T:status-right}}#[default]`
-              const priorSharedLine = await this.command('show-options', '-v', '@vargus_line')
-              const priorSharedHeader = await this.command('show-options', '-v', '@vargus_header')
-              const priorLayout = await this.command('show-options', '-v', '@vargus_native_layout')
+              const priorSharedLine = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_line')
+              const priorSharedHeader = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_header')
+              const priorLayout = await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout')
               const sharedMark = `#[fg=#${randomUUID().replaceAll('-', '').slice(0, 6)}]`
               base = { appliedHeader: NATIVE_HEADER, left, leftLength, rightLength, priorLeftAlias, template, sharedMark, priorSharedLine, priorSharedHeader, priorLayout }
               }
@@ -493,17 +522,17 @@ export class TmuxOutput {
             if (!existing) {
               // Publish ownership before the first assignment. A setup failure
               // can then identify and reuse the reserved slot on its next try.
-              await this.command('set-option', '@vargus_native_row', String(index))
+              await this.command('set-option', ...this.sessionArgs(), '@vargus_native_row', String(index))
             }
-            await this.command('set-option', `status-format[${index}]`, NATIVE_ROW)
+            await this.command('set-option', ...this.sessionArgs(), `status-format[${index}]`, NATIVE_ROW)
             if (base) {
-              await this.command('set-option', '@vargus_original_left', base.left)
-              await this.command('set-option', 'status-left', NATIVE_HEADER)
-              await this.command('set-option', 'status-left-length', NATIVE_LEFT_LENGTH)
-              await this.command('set-option', 'status-right-length', '0')
-              await this.command('set-option', '@vargus_native_layout', base.sharedMark!)
+              await this.command('set-option', ...this.sessionArgs(), '@vargus_original_left', base.left)
+              await this.command('set-option', ...this.sessionArgs(), 'status-left', NATIVE_HEADER)
+              await this.command('set-option', ...this.sessionArgs(), 'status-left-length', NATIVE_LEFT_LENGTH)
+              await this.command('set-option', ...this.sessionArgs(), 'status-right-length', '0')
+              await this.command('set-option', ...this.sessionArgs(), '@vargus_native_layout', base.sharedMark!)
             }
-            await this.command('set-option', 'status', String(index + 1))
+            await this.command('set-option', ...this.sessionArgs(), 'status', String(index + 1))
             await this.installNativeRows(state)
           } else {
           const originals: string[] = []
@@ -561,12 +590,13 @@ export class TmuxOutput {
           }
           }
         }
-        try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', this.pane, '@vargus_line') } catch { /* unset */ }
-        if (process.platform === 'win32') try { this.owner.priorHeader = await this.command('show-options', '-p', '-v', '-t', this.pane, '@vargus_header') } catch { /* unset */ }
+        const paneTarget = this.paneTarget()
+        try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
+        if (process.platform === 'win32') try { this.owner.priorHeader = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_header') } catch { /* unset */ }
         this.owner.priorFreshness = {}
         for (const name of freshnessOptions) {
           try {
-            const value = await this.command('show-options', '-p', '-v', '-t', this.pane, name)
+            const value = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
             if (value || process.platform !== 'win32') this.owner.priorFreshness[name] = value
           } catch { /* no pane-local override */ }
         }
@@ -577,7 +607,7 @@ export class TmuxOutput {
         this.nativeRows = state.native?.rows ? state.native : undefined
         this.published.clear()
         this.attached = true
-        await this.command('set-option', '-p', '-t', this.pane, '@vargus_owner', this.owner.token)
+        await this.command('set-option', '-p', '-t', paneTarget, '@vargus_owner', this.owner.token)
         await this.selectRows(state)
       } catch (error) {
         if (process.platform === 'win32' && state?.native) {
@@ -597,14 +627,15 @@ export class TmuxOutput {
   }
 
   async width(): Promise<number> {
-    return Math.max(0, Number(await this.command('display-message', '-p', '-t', this.pane, '#{window_width}')) - TMUX_PADDING.length)
+    const target = process.platform === 'win32' ? this.sessionArgs() : ['-t', this.pane]
+    return Math.max(0, Number(await this.command('display-message', '-p', ...target, '#{window_width}')) - TMUX_PADDING.length)
   }
 
   async update(ansi: string, availableWidth?: number, staleStyle?: StaleStyle, parts?: readonly Part[]): Promise<void> {
     const changes: { pane?: string; option: string; value: string }[] = []
     // NativeBase is immutable for an attachment and captured under its lock.
     // A render must not read the shared JSON while another owner saves it.
-    if (this.nativeBase?.sharedMark && await this.command('show-options', '-v', '@vargus_native_layout') !== this.nativeBase.sharedMark) this.nativeBase = undefined
+    if (this.nativeBase?.sharedMark && await this.command('show-options', '-v', ...this.sessionArgs(), '@vargus_native_layout') !== this.nativeBase.sharedMark) this.nativeBase = undefined
     if (this.nativeBase && await this.nativeAppendRequired(this.nativeBase.left)) await this.nativeAppendFallback()
     const columns = availableWidth ?? await this.width()
     const stale = parts ? staleParts(parts, columns, staleStyle) : staleLine(ansi, columns, staleStyle)
@@ -616,10 +647,10 @@ export class TmuxOutput {
       const staleHeader = tmuxLine(stale) + ' '.repeat(Math.max(0, columns - stringWidth(stale)))
       changes.push({ pane: this.pane, option: '@vargus_header', value: line },
         { pane: this.pane, option: '@vargus_stale', value: staleHeader })
-      const original = await this.command('display-message', '-p', base.template)
+      const original = await this.command('display-message', '-p', ...this.sessionArgs(), base.template)
       changes.push({ pane: this.pane, option: '@vargus_line', value: original })
       if (base.sharedMark) {
-        const activeWidth = Number(await this.command('display-message', '-p', '#{window_width}'))
+        const activeWidth = Number(await this.command('display-message', '-p', ...this.sessionArgs(), '#{window_width}'))
         changes.push({ option: '@vargus_header', value: ' '.repeat(activeWidth) + base.sharedMark })
         changes.push({ option: '@vargus_line', value: original + base.sharedMark })
       }

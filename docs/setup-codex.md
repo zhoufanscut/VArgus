@@ -31,7 +31,9 @@ pane. With several matching panes, select the intended one explicitly:
 !vargus on --pane %3
 ```
 
-A custom tmux socket also needs `--socket /path/to/socket`. Codex's shared daemon
+When multiple Windows psmux sessions share the same pane ID (such as `%1`),
+include the session ID or name with `--pane $0:%1` (or `--pane alpha:%1` /
+`--session alpha --pane %1`). A custom tmux socket also needs `--socket /path/to/socket`. Codex's shared daemon
 can inherit another terminal's environment, so pane selection does not trust
 `TMUX_PANE`. Once attached, `off`, `status` and `reload` use the saved thread binding.
 `--theme codex-ink` and `--config /path/to/options.json` apply on activation.
@@ -75,8 +77,8 @@ In the intended TUI, the user completes these steps.
 3. Send a normal prompt to start the row, then [verify activation](#verify).
 
 `codexAutoStart` defaults to true. To use a custom tmux socket, restrict activation
-to a pane, pick a theme, or supply a VArgus options file, add `--socket PATH`,
-`--pane %ID`, `--theme NAME`, or `--config FILE` to both VArgus commands in
+to a pane or session, pick a theme, or supply a VArgus options file, add `--socket PATH`,
+`--pane [SESSION:]%ID`, `--session SESSION`, `--theme NAME`, or `--config FILE` to both VArgus commands in
 `hooks.json`. After moving the checkout, run `vargus link` from the new location
 when your callbacks invoke the PATH launcher; if a callback names the old
 checkout directly, run `vargus remove codex` and `vargus install codex` from the
@@ -384,7 +386,9 @@ windows wait for a visit before footer automation; an existing inactive custom
 slot blocks activation, even when its text currently expands empty. VArgus
 retains its own hidden format slot for repeat activation without overwriting row zero. An originally hidden
 bar uses two rows in VArgus windows and stays hidden in other windows.
-User hooks and later status-height changes are preserved. This behavior is
+User hooks and later status-height changes are preserved. Multiple concurrent
+psmux sessions are targeted independently by session ID, and `vargus tmux-reset`
+resolves the current pane's canonical socket and session automatically. This behavior is
 enabled by default. After upgrading an already shared attachment, stop every
 VArgus helper in that session and turn it on again, or restart the session.
 Native Windows checks used Codex 0.167.0, Node.js 24.21.0 and psmux 3.4.0 with

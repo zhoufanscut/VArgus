@@ -12,11 +12,11 @@ import { readCheckoutOptionsSafe, readOptionsFile } from '../../node/options.ts'
 import { findRollout, RolloutReader } from '../../hosts/codex/rollout.ts'
 import { TmuxOutput } from '../../outputs/tmux/client.ts'
 import { applicationArguments } from '../../outputs/tmux/process.ts'
-import { applicationTarget, type Target } from '../../outputs/tmux/target.ts'
+import { applicationTarget, parsePaneTarget, type Target } from '../../outputs/tmux/target.ts'
 import { withControlLock } from '../lock.ts'
 import { startupControl, startupTarget, hasStartupState, startupSuppressed } from './startup.ts'
 import {
-  backups, controlRoot, footerPath, footerRoot, json, recordPath, replyPath, requestPath, running,
+  backups, controlRoot, findFooterBackup, footerPath, footerRoot, json, legacyTarget, recordPath, replyPath, requestPath, running,
   sameTarget, save, stopPath, workerVersion, type FooterBackup, type Running, type Spec,
 } from './state.ts'
 
@@ -38,6 +38,33 @@ async function matchesWorker(current: Pick<Running, 'pid' | 'token'>): Promise<b
 async function readRunning(file: string): Promise<Running | undefined> {
   const r = await json<Running>(file)
   return r && await matchesWorker(r) ? r : undefined
+}
+
+export async function findRunningRecord(target: Target): Promise<Running | undefined> {
+  const direct = await readRunning(recordPath(target))
+  if (direct) return direct
+  const legacy = legacyTarget(target)
+  if (!legacy) return
+  const older = await readRunning(recordPath(legacy))
+  return older && sameTarget(older.target, target) ? older : undefined
+}
+
+export async function findRecovery(target: Target): Promise<Recovery | undefined> {
+  const direct = await json<Recovery>(recoveryPath(target))
+  if (direct) return direct
+  const legacy = legacyTarget(target)
+  if (!legacy) return
+  const older = await json<Recovery>(recoveryPath(legacy))
+  return older && sameTarget(older.spec.target, target) ? older : undefined
+}
+
+export async function removeRecovery(target: Target): Promise<void> {
+  await rm(recoveryPath(target), { force: true })
+  const legacy = legacyTarget(target)
+  if (!legacy) return
+  const legacyFile = recoveryPath(legacy)
+  const older = await json<Recovery>(legacyFile)
+  if (older && sameTarget(older.spec.target, target)) await rm(legacyFile, { force: true })
 }
 
 export async function stopWorker(current: Running, termTimeoutMs = 6000, killTimeoutMs = 2000): Promise<void> {
@@ -128,13 +155,14 @@ async function request(current: Running, action: 'on' | 'off'): Promise<Running 
     } finally { await rm(replyPath(id), { force: true }) }
   })
 }
+const paneLabel = (target: Target) => target.session ? `${target.session}:${target.pane}` : target.pane
 function description(r: Running): string {
   if (r.mode === 'restore') return `VArgus is off; ${r.pending ?? 0} footer(s) pending restoration on next visit.${r.error ? ' ' + r.error : ''}`
-  return `VArgus is on in ${r.target.pane} (thread ${r.selected ?? 'unknown'}).${r.error ? ' ' + r.error : ''}`
+  return `VArgus is on in ${paneLabel(r.target)} (thread ${r.selected ?? 'unknown'}).${r.error ? ' ' + r.error : ''}`
 }
 
 const CODEX_CONTROL_HELP = `Usage (Codex CLI only):
-  vargus on|off|status|reload [--pane %ID] [--socket PATH] [--theme NAME] [--config FILE]
+  vargus on|off|status|reload [--pane [SESSION:]%ID] [--session SESSION] [--socket PATH] [--theme NAME] [--config FILE]
 
 Controls VArgus's tmux/psmux helper for Codex CLI (run as !vargus ... inside Codex).
 Edits to vargus.jsonc apply automatically across all four hosts; --theme and
@@ -151,17 +179,19 @@ export async function standalone(args: string[], automatic = false): Promise<num
     console.log(CODEX_CONTROL_HELP)
     return 0
   }
-  let socket: string | undefined, pane: string | undefined
+  let socket: string | undefined, pane: string | undefined, session: string | undefined
   let options: Record<string, unknown> = {}
   for (let i = 0; i < flags.length; i++) {
     const flag = flags[i]!, value = flags[++i]
     if (value === undefined) throw new Error(`Missing value for ${flag}.`)
     if (flag === '--pane') pane = value
+    else if (flag === '--session') session = value
     else if (flag === '--socket') socket = value
     else if (flag === '--theme') options = mergeOptionLayers(options, { theme: value })
     else if (flag === '--config') options = mergeOptionLayers(options, readOptionsFile(value))
     else throw new Error(`Unknown VArgus option: ${flag}.`)
   }
+  parsePaneTarget(pane, session)
   const checkoutResult = action === 'on' || action === 'reload' ? readCheckoutOptionsSafe() : undefined
   const checkout = checkoutResult?.ok ? checkoutResult.options : {}
   if (automatic && !resolveCodexOptions({ ...checkout, ...options }).codexAutoStart) return 0
@@ -171,26 +201,32 @@ export async function standalone(args: string[], automatic = false): Promise<num
     throw new Error('Inside Codex, run !vargus on. CODEX_THREAD_ID identifies the conversation. This command is for Codex CLI only; other hosts use /vargus (OmO), /statusline (Antigravity), or /plugin and /config (Claude).')
   }
   await mkdir(footerRoot(), { recursive: true, mode: 0o700 })
-  const bindings = new Map<string, { target: Target; thread: string }>()
-  if (thread && !pane && !socket) {
+  const bindings: Array<{ target: Target; thread: string }> = []
+  const addBinding = (value: { target: Target; thread: string }) => {
+    const index = bindings.findIndex(entry => sameTarget(entry.target, value.target))
+    if (index < 0) { bindings.push(value); return }
+    // Prefer the session-qualified target when an upgraded helper and a retained legacy backup coexist.
+    if (!bindings[index]!.target.session && value.target.session) bindings[index] = value
+  }
+  if (thread && !pane && !socket && !session) {
     for (const name of await readdir(controlRoot())) {
       if (name.endsWith('.json.reload')) {
         const value = (await json<Recovery>(join(controlRoot(), name)))?.spec
-        if (value?.thread === thread && running(value.target.pid)) bindings.set(recordPath(value.target), value)
+        if (value?.thread === thread && running(value.target.pid)) addBinding(value)
       }
       if (!name.endsWith('.json')) continue
       const value = await readRunning(join(controlRoot(), name))
-      if (value?.thread === thread) bindings.set(recordPath(value.target), value)
+      if (value?.thread === thread) addBinding(value)
     }
     for (const name of await readdir(footerRoot())) {
       if (!name.endsWith('.json')) continue
       const value = await json<FooterBackup>(join(footerRoot(), name))
-      if (value?.thread === thread && running(value.target.pid)) bindings.set(recordPath(value.target), value)
+      if (value?.thread === thread && running(value.target.pid)) addBinding(value)
     }
   }
-  if (bindings.size > 1) throw new Error('This thread has multiple rows; select one with --pane and --socket.')
-  const existing = [...bindings.values()][0]
-  if (action !== 'on' && !existing && !pane && !socket) {
+  if (bindings.length > 1) throw new Error('This thread has multiple rows; select one with --pane (or --session) and --socket.')
+  const existing = bindings[0]
+  if (action !== 'on' && !existing && !pane && !socket && !session) {
     if (!thread) {
       if (action === 'reload') {
         throw new Error("vargus reload is for Codex CLI's tmux/psmux helper only (run !vargus reload inside Codex, or pass --pane and --socket). Edits to vargus.jsonc apply automatically across all four hosts; after code updates, use /reload in OmO, /reload-plugins in Claude Code, or wait for the next refresh in Antigravity CLI.")
@@ -205,42 +241,53 @@ export async function standalone(args: string[], automatic = false): Promise<num
     }
     console.log('VArgus is off for this Codex thread.'); return 0
   }
-  const target = existing?.target ?? await applicationTarget('codex', socket, pane)
+  let target = existing?.target ?? await applicationTarget('codex', socket, pane, session)
+  if (process.platform === 'win32' && !target.session) {
+    // Upgrade a pre-session Windows binding when the same live Codex PID is discoverable.
+    try {
+      const resolved = await applicationTarget('codex', target.socket, target.pane)
+      if (sameTarget(resolved, target)) target = resolved
+    } catch { /* keep existing target if ambiguous or unavailable */ }
+  }
   const automaticSelection = automatic ? await savedFooter(process.cwd()) : undefined
   const automaticIdentity = footerIdentity(automaticSelection)
   if (automatic && automaticIdentity === 'none') return 0
   const perform = async () => {
-  let current = await readRunning(recordPath(target))
-  const migrating = action === 'on' && current && current.version !== workerVersion &&
+  let current = await findRunningRecord(target)
+  const sessionUpgrade = Boolean(target.session && current && !current.target.session)
+  const migrating = action === 'on' && current && (current.version !== workerVersion || sessionUpgrade) &&
     current.thread === thread && current.reload?.version === 1
   if (action === 'reload' || migrating) {
-    const live = await applicationTarget('codex', target.socket, target.pane)
+    const live = await applicationTarget('codex', target.socket, target.pane, target.session)
     if (!sameTarget(live, target) || current && !sameTarget(current.target, target)) throw new Error('Reload stopped: the Codex process in this pane changed.')
-    const recovery = await json<Recovery>(recoveryPath(target))
+    const recovery = await findRecovery(target)
     if (!current && !recovery) { console.log('No verified standalone helper; nothing to reload.'); return 0 }
     if (current && (current.reload?.version !== 1 || !current.transcript || !current.mode)) {
       throw new Error('This older helper has no reload options metadata. It is still running. Run !vargus off, then !vargus on with your original --config/--theme options once to enable reload.')
     }
-    const retained: Spec = current ? { target, thread: current.thread, transcript: current.transcript!, home: current.reload!.home,
-      options: current.reload!.options, overrideKeys: current.reload!.overrideKeys, mode: current.mode!, token: current.token } : recovery!.spec
     if (!current && recovery?.version !== 1) throw new Error('Reload stopped: unsupported recovery metadata. Run !vargus off, then on with your options.')
-    if (!sameTarget(retained.target, target) || retained.home !== home) throw new Error('Reload stopped: saved helper binding or CODEX_HOME differs.')
+    const nextTarget = live.session ? live : target
+    const savedTarget = current ? target : recovery!.spec.target
+    const savedHome = current ? current.reload!.home : recovery!.spec.home
+    if (!sameTarget(savedTarget, target) || savedHome !== home) throw new Error('Reload stopped: saved helper binding or CODEX_HOME differs.')
+    const retained: Spec = current ? { target: nextTarget, thread: current.thread, transcript: current.transcript!, home: current.reload!.home,
+      options: current.reload!.options, overrideKeys: current.reload!.overrideKeys, mode: current.mode!, token: current.token } : { ...recovery!.spec, target: nextTarget }
     // Resolve and replay before stopping a healthy helper. Readings are rebuilt by
     // the replacement, and the saved footer backups remain independently owned.
     const transcript = await findRollout(home, retained.thread)
     await new RolloutReader(transcript, retained.thread, process.cwd(), homedir()).poll()
     // Off admission records intent before delivery; cancellation can leave the
     // old helper on. Preserve that intent in both replacement and retry state.
-    const mode = migrating ? 'on' : await startupSuppressed(home, target, retained.thread) ? 'restore' : retained.mode
+    const mode = migrating ? 'on' : await startupSuppressed(home, nextTarget, retained.thread) ? 'restore' : retained.mode
     const spec: Spec = { ...retained, mode, transcript, ...workerOptions(checkout, options, retained), token: randomBytes(16).toString('hex') }
-    await save(recoveryPath(target), { version: 1, spec } satisfies Recovery)
+    await save(recoveryPath(nextTarget), { version: 1, spec } satisfies Recovery)
     if (current) await stopWorker(current)
     try {
       const reply = await startWorker(spec)
-      await rm(recoveryPath(target), { force: true })
+      await removeRecovery(nextTarget)
       console.log(`VArgus helper ${migrating ? 'upgraded' : 'reloaded'}. ${description(reply)}`)
     } catch (error) {
-      await new TmuxOutput(target.socket, target.pane).cleanupAbandoned()
+      await new TmuxOutput(nextTarget.socket, nextTarget.pane, undefined, nextTarget.session).cleanupAbandoned()
       throw new Error(`Reload could not start the replacement: ${(error as Error).message} Footer backups and reload options are retained. Retry !vargus reload; !vargus off restores the footer.`)
     }
     return 0
@@ -251,12 +298,12 @@ export async function standalone(args: string[], automatic = false): Promise<num
     return 0
   }
   const requestedTranscript = action === 'on' ? await findRollout(home, thread!, process.env.VARGUS_CODEX_TRANSCRIPT) : undefined
-  await rm(recoveryPath(target), { force: true })
+  await removeRecovery(target)
   let retainedOptions = action === 'off' ? current?.reload : undefined
-  if (current && ((action === 'off' && (!thread || current.thread === thread) && typeof current.version === 'number' && current.version >= 2 && current.version <= workerVersion) || (current.version === workerVersion && current.thread === thread && current.transcript === requestedTranscript))) {
+  if (current && (!target.session || current.target.session === target.session) && ((action === 'off' && (!thread || current.thread === thread) && typeof current.version === 'number' && current.version >= 2 && current.version <= workerVersion) || (current.version === workerVersion && current.thread === thread && current.transcript === requestedTranscript))) {
     const reply = await request(current, action as 'on' | 'off')
     if (reply) {
-      console.log(action === 'on' ? `VArgus is already on in ${target.pane}.${reply.error ? ' ' + reply.error : ''}` : description(reply))
+      console.log(action === 'on' ? `VArgus is already on in ${paneLabel(target)}.${reply.error ? ' ' + reply.error : ''}` : description(reply))
       return 0
     }
     // Restoration can finish after on has read the worker but before it reads
@@ -267,12 +314,12 @@ export async function standalone(args: string[], automatic = false): Promise<num
   }
   const saved = await backups(target)
   const root = thread ?? current?.thread ?? saved[0]?.thread
-  if (!root) { await new TmuxOutput(target.socket, target.pane).cleanupAbandoned(); console.log('VArgus is off.'); return 0 }
+  if (!root) { await new TmuxOutput(target.socket, target.pane, undefined, target.session).cleanupAbandoned(); console.log('VArgus is off.'); return 0 }
   // Off must release abandoned row ownership even when history cannot be read.
   // Keep backups for a later retry; unknown views must not receive footer keys.
   if (action === 'off') {
     if (current) { await stopWorker(current); current = undefined }
-    await new TmuxOutput(target.socket, target.pane).cleanupAbandoned()
+    await new TmuxOutput(target.socket, target.pane, undefined, target.session).cleanupAbandoned()
   }
   let transcript: string
   try { transcript = requestedTranscript ?? await findRollout(home, root) }
@@ -282,7 +329,7 @@ export async function standalone(args: string[], automatic = false): Promise<num
     return 0
   }
   const file = footerPath(target, root)
-  const newBackup = action === 'on' && !await json(file)
+  const newBackup = action === 'on' && !await findFooterBackup(target, root)
   if (newBackup) {
     const selection = automatic ? automaticSelection! : await savedFooter(process.cwd())
     restoreFooter(selection)
@@ -293,7 +340,7 @@ export async function standalone(args: string[], automatic = false): Promise<num
   const spec: Spec = { target, thread: root, transcript, home, ...workerOptions(base, options, retainedOptions), token: randomBytes(16).toString('hex'), mode: action === 'on' ? 'on' : 'restore' }
   try {
     const reply = await startWorker(spec)
-    console.log(action === 'on' ? `VArgus is on in ${target.pane}.${reply.error ? ' ' + reply.error : ''}` : description(reply))
+    console.log(action === 'on' ? `VArgus is on in ${paneLabel(target)}.${reply.error ? ' ' + reply.error : ''}` : description(reply))
   } catch (error) {
     if (newBackup && !(error as Error & { attached?: boolean }).attached) await rm(file, { force: true })
     throw error

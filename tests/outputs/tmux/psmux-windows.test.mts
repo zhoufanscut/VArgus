@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
-import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { applicationProcesses, applicationArguments } from '../../../src/outputs/tmux/process.ts'
 import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
+import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { REFRESH_GRACE_MS } from '../../../src/render/freshness.ts'
 
 const exec = promisify(execFile)
@@ -266,6 +268,7 @@ test('Windows updates publish only changed cells in one batch without forced ref
     try {
       await run('new-session', '-d', '-s', 'test', '-n', 'STABLE WINDOW', '-x', '160', '-y', '40')
       const pane = await run('display-message', '-p', '#{pane_id}')
+      const session = await run('display-message', '-p', '#{session_id}')
       await run('set-window-option', 'automatic-rename', 'off')
       class CountedOutput extends TmuxOutput {
         mutations = 0
@@ -295,7 +298,7 @@ test('Windows updates publish only changed cells in one batch without forced ref
           now += 1000
           await output.update('UNCHANGED HEADER')
           assert.equal(counted.mutations, before + 1, 'renew only the deadline across a Unix-second boundary')
-          assert.deepEqual(counted.mutationArgs[before], ['set-option', '-p', '-t', pane, '@vargus_header_deadline', String(Math.ceil((now + REFRESH_GRACE_MS) / 1000))])
+          assert.deepEqual(counted.mutationArgs[before], ['set-option', '-p', '-t', `${session}:${pane}`, '@vargus_header_deadline', String(Math.ceil((now + REFRESH_GRACE_MS) / 1000))])
           assert.equal(counted.refreshes, refreshes)
           await output.update('CHANGED HEADER')
           assert.equal(counted.mutations, before + 2, 'publish changed values in one command batch')
@@ -363,7 +366,7 @@ test('Windows preserves expanded-empty custom slots and retries a partially assi
         const before = await Promise.all(scalars.map(option => run('show-options', '-v', option)))
         class InterruptedOutput extends TmuxOutput {
           override async command(...args: string[]): Promise<string> {
-            if (args[0] === 'set-option' && args[1] === 'status' && args[2] === '2') throw new Error('CONTROLLED SETUP INTERRUPTION')
+            if (args[0] === 'set-option' && args.at(-2) === 'status' && args.at(-1) === '2') throw new Error('CONTROLLED SETUP INTERRUPTION')
             return super.command(...args)
           }
         }
@@ -426,4 +429,184 @@ test('Windows window-local bar formats and styles retain native rendering before
     await run('kill-server').catch(() => {})
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
+})
+
+async function withIsolatedPsmuxProfile(prefix: string, fn: (ctx: {
+  dir: string
+  home: string
+  tmp: string
+  run: (...args: string[]) => Promise<string>
+}) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  const home = join(dir, 'home')
+  const tmp = join(dir, 'tmp')
+  await mkdir(home, { recursive: true })
+  await mkdir(tmp, { recursive: true })
+  const saved = {
+    USERPROFILE: process.env.USERPROFILE,
+    HOME: process.env.HOME,
+    HOMEDRIVE: process.env.HOMEDRIVE,
+    HOMEPATH: process.env.HOMEPATH,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    TMPDIR: process.env.TMPDIR,
+    TMUX: process.env.TMUX,
+    TMUX_PANE: process.env.TMUX_PANE,
+    VOLTA_HOME: process.env.VOLTA_HOME,
+  }
+  if (!process.env.VOLTA_HOME && process.env.LOCALAPPDATA) {
+    process.env.VOLTA_HOME = join(process.env.LOCALAPPDATA, 'Volta')
+  }
+  process.env.USERPROFILE = home
+  process.env.HOME = home
+  process.env.HOMEDRIVE = home.slice(0, 2)
+  process.env.HOMEPATH = home.slice(2)
+  process.env.TEMP = tmp
+  process.env.TMP = tmp
+  process.env.TMPDIR = tmp
+  process.env.TMUX = ''
+  process.env.TMUX_PANE = ''
+  const run = async (...args: string[]) => (await exec('tmux', args, { windowsHide: true, timeout: 10000 })).stdout.replace(/\r?\n$/, '')
+  try {
+    await fn({ dir, home, tmp, run })
+  } finally {
+    for (const session of ['alpha', 'beta']) await run('kill-session', '-t', session).catch(() => {})
+    await run('kill-server').catch(() => {})
+    await delay(800)
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
+  }
+}
+
+test('Windows multi-session psmux isolates status bars, hooks, snapshots and send-keys across concurrent sessions', { skip: !windows, timeout: 60000 }, async () => {
+  await withIsolatedPsmuxProfile('vargus-windows-multi-test-', async ({ dir, run }) => {
+    let alphaOut: TmuxOutput | undefined
+    let betaOut: TmuxOutput | undefined
+    try {
+      await run('new-session', '-d', '-s', 'alpha', '-n', 'W_ALPHA', '-x', '120', '-y', '30')
+      await run('split-window', '-h', '-t', 'alpha')
+      await run('new-session', '-d', '-s', 'beta', '-n', 'W_BETA', '-x', '100', '-y', '25')
+      const rows = (await run('list-panes', '-a', '-F', '#{socket_path}|#{session_id}|#{session_name}|#{window_id}|#{pane_id}')).split('\n').filter(Boolean)
+      const alphaRow = rows.find(line => line.includes('|alpha|') && line.endsWith('|%1'))!.split('|')
+      const betaRow = rows.find(line => line.includes('|beta|') && line.endsWith('|%1'))!.split('|')
+      const sock = alphaRow[0]!, alphaSid = alphaRow[1]!, betaSid = betaRow[1]!
+      assert.equal(betaRow[0], sock, 'default psmux sessions share one reported socket_path')
+      assert.notEqual(alphaSid, betaSid)
+
+      const stateRoot = join(dir, 'state')
+      alphaOut = new TmuxOutput(sock, '%1', stateRoot, alphaSid)
+      betaOut = new TmuxOutput(sock, '%1', stateRoot, betaSid)
+
+      // Make %1 active for the status_left header checks (split-window made %2 active).
+      await run('-S', sock, 'select-pane', '-t', `${alphaSid}:@1.%1`)
+
+      // Attaching and updating alpha (created first) must not touch beta (created last).
+      await alphaOut.attach()
+      await alphaOut.update('ALPHA ONLY HEADER')
+      await alphaOut.redraw()
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), '2')
+      assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', alphaSid)).status_left, /ALPHA ONLY HEADER/)
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), 'on')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status-left'), '[#S] ')
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /select-rows\.mjs/)
+
+      // Attaching beta concurrently keeps both sessions independent.
+      await betaOut.attach()
+      await betaOut.update('BETA ONLY HEADER')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2')
+      assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /BETA ONLY HEADER/)
+      assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', alphaSid)).status_left, /ALPHA ONLY HEADER/)
+
+      // Select %2 so %1 is inactive, then verify PaneInput snapshot and submit route exclusively to alpha's %1.
+      await run('-S', sock, 'select-pane', '-t', `${alphaSid}:@1.%2`)
+      const untilPrompt = Date.now() + 10000
+      while (Date.now() < untilPrompt) {
+        const cap = await run('-S', sock, 'capture-pane', '-p', '-t', `${alphaSid}:@1.%1`)
+        if (/PS /.test(cap)) break
+        await delay(150)
+      }
+      const input = new PaneInput({ socket: sock, pane: '%1', session: alphaSid, command: 'pwsh' })
+      const marker = 'VARGUS_ALPHA_ONLY_MARKER'
+      const submitted = await input.submit(`# ${marker}`, (screen, text) => {
+        const joined = screen.lines.join('\n')
+        return text === '' ? /PS [^\r\n>]+>\s*$/m.test(joined.replace(/\x1b\[[0-9;]*m/g, '')) : joined.includes(text)
+      })
+      assert.ok(submitted.lines.join('\n').includes(marker))
+      assert.equal((await run('-S', sock, 'capture-pane', '-p', '-t', `${alphaSid}:@1.%2`)).includes(marker), false)
+      assert.equal((await run('-S', sock, 'capture-pane', '-p', '-t', `${betaSid}:@1.%1`)).includes(marker), false)
+
+      // Detaching alpha restores alpha without disturbing beta.
+      await alphaOut.detach()
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), 'on')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status-left'), '[#S] ')
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2')
+      assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /BETA ONLY HEADER/)
+
+      await betaOut.detach()
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), 'on')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status-left'), '[#S] ')
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /select-rows\.mjs/)
+    } finally {
+      await alphaOut?.detach().catch(() => {})
+      await betaOut?.detach().catch(() => {})
+    }
+  })
+})
+
+test('Windows vargus tmux-reset resolves canonical socket and session inside a default psmux pane without disturbing another session', { skip: !windows, timeout: 60000 }, async () => {
+  await withIsolatedPsmuxProfile('vargus-windows-reset-test-', async ({ dir, run }) => {
+    let betaOut: TmuxOutput | undefined
+    try {
+      await run('new-session', '-d', '-s', 'alpha', '-x', '120', '-y', '30')
+      await run('new-session', '-d', '-s', 'beta', '-x', '120', '-y', '30')
+      const rows = (await run('list-panes', '-a', '-F', '#{socket_path}|#{session_id}|#{session_name}|#{window_id}|#{pane_id}')).split('\n').filter(Boolean)
+      const alphaRow = rows.find(line => line.includes('|alpha|') && line.endsWith('|%1'))!.split('|')
+      const betaRow = rows.find(line => line.includes('|beta|') && line.endsWith('|%1'))!.split('|')
+      const sock = alphaRow[0]!, alphaSid = alphaRow[1]!, betaSid = betaRow[1]!
+
+      // Leave an abandoned VArgus attachment in alpha (child attaches then exits without detaching).
+      const clientUrl = pathToFileURL(fileURLToPath(new URL('../../../src/outputs/tmux/client.ts', import.meta.url))).href
+      const abandonCode = `import { TmuxOutput } from ${JSON.stringify(clientUrl)};`
+        + `const o = new TmuxOutput(${JSON.stringify(sock)}, '%1', undefined, ${JSON.stringify(alphaSid)});`
+        + `await o.attach(); await o.update('ABANDONED ALPHA');`
+      await exec(process.execPath, ['--input-type=module', '-e', abandonCode], { windowsHide: true, timeout: 15000 })
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), '2')
+
+      // Keep a live attachment in beta while resetting alpha.
+      betaOut = new TmuxOutput(sock, '%1', undefined, betaSid)
+      await betaOut.attach()
+      await betaOut.update('LIVE BETA')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2')
+
+      // Run `vargus tmux-reset` inside alpha's pane so it inherits psmux's real $env:TMUX (/tmp/psmux-.../default,...).
+      const untilPrompt = Date.now() + 10000
+      while (Date.now() < untilPrompt) {
+        if (/PS /.test(await run('-S', sock, 'capture-pane', '-p', '-t', `${alphaSid}:@1.%1`))) break
+        await delay(150)
+      }
+      const cliPath = fileURLToPath(new URL('../../../src/cli.ts', import.meta.url))
+      const doneFile = join(dir, 'reset-done.txt')
+      const cmd = `$env:VARGUS_CLI_MAIN='1'; & '${process.execPath}' '${cliPath}' tmux-reset; "EXIT=$LASTEXITCODE" | Set-Content -LiteralPath '${doneFile}'`
+      await run('-S', sock, 'send-keys', '-l', '-t', `${alphaSid}:@1.%1`, cmd)
+      await run('-S', sock, 'send-keys', '-t', `${alphaSid}:@1.%1`, 'Enter')
+      const untilReset = Date.now() + 15000
+      let exitText = ''
+      while (Date.now() < untilReset) {
+        try { exitText = (await readFile(doneFile, 'utf8')).trim(); if (exitText) break } catch {}
+        await delay(150)
+      }
+      assert.equal(exitText, 'EXIT=0')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), 'on')
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status-left'), '[#S] ')
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
+      assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2', 'resetting alpha must not disturb beta')
+      assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /LIVE BETA/)
+    } finally {
+      await betaOut?.detach().catch(() => {})
+    }
+  })
 })

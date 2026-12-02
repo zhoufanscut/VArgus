@@ -130,7 +130,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === 'tmux-reset') {
     if (argv.length === 2 && isHelpFlag(argv[1])) { console.log(TMUX_RESET_HELP); return 0 }
     if (argv.length > 1) throw new Error(TMUX_RESET_HELP)
-    await (await import('./outputs/tmux/client.ts')).TmuxOutput.environment().reset()
+    await (await (await import('./outputs/tmux/client.ts')).TmuxOutput.fromEnvironment()).reset()
     return 0
   }
   if (command === 'antigravity') throw new Error('Usage: vargus install antigravity or vargus remove antigravity. In an open Antigravity CLI session, use /statusline.')

@@ -51,7 +51,9 @@ class NativeServer {
       return this.command(...args.slice(separator + 1))
     }
     const [command, ...flags] = args
-    const target = flags[flags.indexOf('-t') + 1] ?? '%0'
+    const targetAt = flags.indexOf('-t')
+    const rawTarget = targetAt >= 0 ? flags[targetAt + 1]! : undefined
+    const target = rawTarget?.includes(':') ? rawTarget.slice(rawTarget.indexOf(':') + 1) : rawTarget ?? '%0'
     const option = flags.at(-1)!
     if (command === 'display-message') {
       if (option === '#{session_id}') return '$1'
@@ -67,7 +69,9 @@ class NativeServer {
     if (command === 'show-hooks') return [...this.hooks].flatMap(([event, commands]) => commands.map((command, i) =>
       `${event}${commands.length > 1 ? `[${i}]` : ''} -> ${command}`)).join('\n')
     if (command === 'set-hook') {
-      const event = flags.find(flag => !flag.startsWith('-'))!
+      let index = 0
+      while (flags[index]?.startsWith('-')) index += flags[index] === '-t' ? 2 : 1
+      const event = flags[index]!
       const failure = this.hookFailure?.event === event ? this.hookFailure : undefined
       if (failure) this.hookFailure = undefined
       if (failure && !failure.after) throw new Error('CONTROLLED HOOK FAILURE')
@@ -76,6 +80,7 @@ class NativeServer {
       if (failure) throw new Error('CONTROLLED HOOK FAILURE')
       return ''
     }
+    if (command === 'refresh-client') return ''
     if (command === 'show-options') {
       if (flags.includes('-v')) return flags.includes('-p') ? this.value(option, target) : this.options.get(option) ?? this.windowOptions.get(option) ?? ''
       if (flags.includes('-w')) {
@@ -340,7 +345,7 @@ test('native updates suppress identical publishes within one second, renew only 
         now += 1000
         await output.update('UNCHANGED HEADER')
         assert.equal(mutationArgs.length, before + 1)
-        assert.deepEqual(mutationArgs[before], ['set-option', '-p', '-t', '%0', deadlineOption, String(Math.ceil((now + REFRESH_GRACE_MS) / 1000))])
+        assert.deepEqual(mutationArgs[before], ['set-option', '-p', '-t', '$1:%0', deadlineOption, String(Math.ceil((now + REFRESH_GRACE_MS) / 1000))])
         await output.update('CHANGED HEADER')
         assert.equal(mutationArgs.length, before + 2)
         const batch = mutationArgs[before + 1]
@@ -353,5 +358,73 @@ test('native updates suppress identical publishes within one second, renew only 
     }
   } finally {
     clock.mock.restore()
+  }
+})
+
+test('native multi-session targeting routes every psmux command explicitly by session ID without cross-session leakage', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-native-multi-'))
+  const sessions = new Map<string, NativeServer>([
+    ['$0', new NativeServer()],
+    ['$1', new NativeServer()],
+  ])
+  for (const server of sessions.values()) server.activePane = '%1'
+  const dispatch = async (args: string[]): Promise<string> => {
+    const separator = args.indexOf(';')
+    if (separator >= 0) {
+      await dispatch(args.slice(0, separator))
+      return dispatch(args.slice(separator + 1))
+    }
+    const targetAt = args.indexOf('-t')
+    assert.ok(targetAt > 0, `expected explicit -t session target on Windows psmux command: ${args.join(' ')}`)
+    const rawTarget = args[targetAt + 1]!
+    const sid = rawTarget.includes(':') ? rawTarget.slice(0, rawTarget.indexOf(':')) : rawTarget
+    assert.ok(sessions.has(sid), `unknown session target ${rawTarget} in: ${args.join(' ')}`)
+    // display-message -t $0:%1 fails in psmux 3.4.0 ("can't find window: %1")
+    if (args[0] === 'display-message') {
+      assert.equal(rawTarget.includes(':%'), false, `display-message must not use session:%pane target: ${args.join(' ')}`)
+    }
+    return sessions.get(sid)!.command(...args)
+  }
+  class MultiOutput extends TmuxOutput {
+    override command(...args: string[]) { return dispatch(args) }
+  }
+  const alpha = new MultiOutput('shared-default-socket', '%1', root, '$0')
+  const beta = new MultiOutput('shared-default-socket', '%1', root, '$1')
+  try {
+    await alpha.attach()
+    await alpha.update('ALPHA READING')
+    await alpha.redraw()
+    assert.equal(sessions.get('$0')!.options.get('status'), '2')
+    assert.match(sessions.get('$0')!.value('@vargus_header', '%1'), /ALPHA READING/)
+    assert.equal(sessions.get('$1')!.options.get('status'), 'on', 'beta must stay untouched when alpha attaches')
+    assert.equal(sessions.get('$1')!.options.get('status-left'), '[#S] ')
+    assert.equal(sessions.get('$1')!.hooks.size, 0)
+    assert.equal(sessions.get('$1')!.value('@vargus_header', '%1'), '')
+
+    await beta.attach()
+    await beta.update('BETA READING')
+    await beta.redraw()
+    assert.equal(sessions.get('$1')!.options.get('status'), '2')
+    assert.match(sessions.get('$1')!.value('@vargus_header', '%1'), /BETA READING/)
+    assert.match(sessions.get('$0')!.value('@vargus_header', '%1'), /ALPHA READING/)
+
+    const stateFiles = (await readdir(root, { recursive: true })).filter(name => name.endsWith('state.json'))
+    assert.equal(stateFiles.length, 2, 'each session must maintain its own state.json under the shared socket')
+
+    await alpha.detach()
+    assert.equal(sessions.get('$0')!.options.get('status'), 'on')
+    assert.equal(sessions.get('$0')!.options.get('status-left'), '[#S] ')
+    assert.equal(sessions.get('$0')!.hooks.size, 0)
+    assert.equal(sessions.get('$1')!.options.get('status'), '2', 'detaching alpha must not disturb beta')
+    assert.match(sessions.get('$1')!.value('@vargus_header', '%1'), /BETA READING/)
+
+    await beta.detach()
+    assert.equal(sessions.get('$1')!.options.get('status'), 'on')
+    assert.equal(sessions.get('$1')!.options.get('status-left'), '[#S] ')
+    assert.equal(sessions.get('$1')!.hooks.size, 0)
+  } finally {
+    await alpha.detach().catch(() => {})
+    await beta.detach().catch(() => {})
+    await rm(root, { recursive: true, force: true })
   }
 })

@@ -412,7 +412,9 @@ specific Codex TUI to a background [worker](src/cli/codex/worker.ts). The
 [pane resolver](src/outputs/tmux/target.ts) checks the process tree and
 foreground application. A shared daemon can inherit another terminal's
 environment, so `TMUX_PANE` alone is insufficient. Ambiguous manual targets
-require `--pane`, and a non-default server requires `--socket`.
+require `--pane` (with `SESSION:%ID` or `--session SESSION` when multiple
+sessions share pane IDs, as in Windows psmux), and a non-default server
+requires `--socket`.
 
 A per-pane lock serializes controls. [State records](src/cli/codex/state.ts)
 hold the target, worker identity and recovery data under the OS temporary
@@ -638,7 +640,19 @@ separate deadline fields so only the VArgus row can select the stale text.
 ### Native Windows Codex and psmux
 
 Windows uses CIM process ancestry and psmux `dump-state` for pane and cursor
-observations. The built-in bar supports VArgus as a scalar header with
+observations. Because psmux 3.4.0 runs a separate server per session with
+independent `%1`/`@1` IDs while reporting one shared default `#{socket_path}`,
+Windows targets carry `session` (`#{session_id}`) in their control/footer
+state keys and route every psmux option, hook, `dump-state`, `display-message`,
+`list-windows`, and `refresh-client` call explicitly with `-t <session>`,
+`-t <session>:<pane>`, or `-t <session>:<window>` (`display-message` uses
+`-t <session>` because `-t <session>:<pane>` fails in psmux 3.4.0); `send-keys`
+targets `-t <session>:<window>.<pane>` using the active window ID reported by
+`dump-state`. Inside a psmux pane `$env:TMUX` carries a synthetic
+`/tmp/psmux-<pid>/default,...` path rather than `#{socket_path}`, so
+`vargus tmux-reset` resolves the canonical socket and session via
+`tmux display-message -p '#{socket_path}|#{session_id}'` before resetting.
+The built-in bar supports VArgus as a scalar header with
 native information below. Existing custom rows, window-local styles and
 asynchronous formatters keep their native layout with VArgus appended.
 

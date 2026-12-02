@@ -21,8 +21,8 @@ import { makeTheme, type CustomTheme } from '../../theme/index.ts'
 import { detectWsl } from '../../node/wsl.ts'
 import { codexLine } from './line.ts'
 import {
-  backups, footerPath, json, recordPath, replyPath, requestPath, running, save, stopPath,
-  workerVersion, type FooterBackup, type Running, type Spec,
+  backups, findFooterBackup, footerPath, json, recordPath, replyPath, requestPath, running, save, stopPath,
+  workerVersion, type Running, type Spec,
 } from './state.ts'
 
 type Request = { id: string; action: 'on' | 'off' }
@@ -73,7 +73,7 @@ export function codexTheme(theme: string, noColor: boolean, custom?: CustomTheme
 export async function rowWorker(spec: Spec): Promise<number> {
   const { target, thread } = spec
   const file = recordPath(target), stopFile = stopPath(spec), views = new Views(spec.home, thread, spec.transcript), input = new PaneInput(target)
-  const output = new TmuxOutput(target.socket, target.pane)
+  const output = new TmuxOutput(target.socket, target.pane, undefined, target.session)
   let options = resolveCodexOptions(spec.options), theme = codexTheme(options.theme, !!process.env.NO_COLOR, options.customTheme)
   const isWsl = detectWsl()
   let staleStyle = { t: theme, l: en, isWsl }
@@ -161,8 +161,9 @@ export async function rowWorker(spec: Spec): Promise<number> {
     error = undefined
     if (view && !stopRequested()) {
       try {
-        const backupFile = footerPath(target, view.thread)
-        let backup = await json<FooterBackup>(backupFile)
+        const found = await findFooterBackup(target, view.thread)
+        const backupFile = found?.file ?? footerPath(target, view.thread)
+        let backup = found?.backup
         if ((mode === 'restore' && backup || mode === 'on' && !suppressed.has(view.thread)) && footerCommandError(screen.lines)) {
           throw new Error('Footer command completion is inconclusive: a native statusline error remains visible. Resolve it and move it out of view before retrying.')
         }
@@ -249,10 +250,10 @@ export async function rowWorker(spec: Spec): Promise<number> {
     if (paused) error = `Readings paused from ${paused.label} (${paused.thread}); the current view is unknown.`
     error ??= configError?.message ?? readingError
     const value = await state(), serialized = JSON.stringify(value)
-    if (serialized !== published) { await save(file, value); published = serialized }
+    if (!stopRequested() && serialized !== published) { await save(file, value); published = serialized }
   }
   const change = async (command: string, expected: string) => {
-    const live = await applicationTarget('codex', target.socket, target.pane)
+    const live = await applicationTarget('codex', target.socket, target.pane, target.session)
     if (live.pid !== target.pid) throw new Error('Footer automation stopped: the Codex process in this pane changed.')
     // Inserting a slash command can hide the contextual agent label. Its exact
     // draft and cursor must still match before Enter; empty-prompt checks bind
@@ -289,7 +290,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
   } finally {
     try { if (attached) await output.detach() } finally {
       await rm(file, { force: true }); await rm(requestPath(spec), { force: true }); await rm(stopFile, { force: true })
-      if (!running(target.pid)) for (const b of await backups(target)) await rm(footerPath(target, b.thread), { force: true })
+      if (!running(target.pid)) for (const b of await backups(target)) await rm(footerPath(b.target, b.thread), { force: true })
     }
     process.off('SIGTERM', stop); process.off('SIGHUP', stop)
   }

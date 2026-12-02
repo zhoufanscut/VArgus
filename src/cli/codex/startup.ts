@@ -1,37 +1,43 @@
 import { access, mkdir, writeFile, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { applicationTargets, type Target } from '../../outputs/tmux/target.ts'
+import { applicationTargetCandidates, type Target } from '../../outputs/tmux/target.ts'
 import { PaneInput } from '../../outputs/tmux/input.ts'
 import { footerThread, footerCandidates } from '../../hosts/codex/hooks.ts'
 import { withControlLock } from '../lock.ts'
+import { legacyTarget } from './state.ts'
 
 // Broadcast within the selected tmux server. A full current footer ID is the
 // binding; neither shared-daemon ancestry nor inherited terminal variables bind it.
-async function selectTarget(thread: string, socket: string | undefined, pane: string | undefined, mode: 'whole' | 'first' | 'hint'): Promise<Target | undefined> {
-  const targets = await applicationTargets('codex', socket)
-  const matches: Target[] = []
-  for (const target of targets) {
-    const screen = await new PaneInput(target).snapshot()
-    if (mode === 'hint' ? footerCandidates(screen).includes(thread) : footerThread(screen, mode === 'first') === thread) matches.push(target)
+async function selectTarget(thread: string, socket: string | undefined, pane: string | undefined, mode: 'whole' | 'first' | 'hint', session?: string): Promise<Target | undefined> {
+  const candidates = await applicationTargetCandidates('codex', socket, pane, session)
+  const matches: typeof candidates = []
+  for (const candidate of candidates) {
+    const screen = await new PaneInput(candidate.target).snapshot()
+    if (mode === 'hint' ? footerCandidates(screen).includes(thread) : footerThread(screen, mode === 'first') === thread) matches.push(candidate)
   }
-  if (matches.length === 1 && (!pane || matches[0]!.pane === pane)) return matches[0]
+  if (matches.length === 1 && matches[0]!.matchesFilter) return matches[0]!.target
 }
 
-export const startupTarget = (thread: string, socket?: string, pane?: string, firstItem = false) =>
-  selectTarget(thread, socket, pane, firstItem ? 'first' : 'whole')
-export const startupHint = (thread: string, socket?: string, pane?: string) =>
-  selectTarget(thread, socket, pane, 'hint')
+export const startupTarget = (thread: string, socket?: string, pane?: string, firstItem = false, session?: string) =>
+  selectTarget(thread, socket, pane, firstItem ? 'first' : 'whole', session)
+export const startupHint = (thread: string, socket?: string, pane?: string, session?: string) =>
+  selectTarget(thread, socket, pane, 'hint', session)
 
 export const startupDirectory = (home: string) => join(home, 'vargus', 'autostart')
 
 const startupKey = (target: Target) => createHash('sha256').update(JSON.stringify(target)).digest('hex')
 const offMarker = (home: string, target: Target, thread: string | undefined) => join(startupDirectory(home), startupKey(target) + '-' + thread + '.off')
-export async function startupSuppressed(home: string, target: Target, thread: string): Promise<boolean> {
-  try { await access(offMarker(home, target, thread)); return true } catch (error) {
+async function markerExists(path: string): Promise<boolean> {
+  try { await access(path); return true } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
     throw error
   }
+}
+export async function startupSuppressed(home: string, target: Target, thread: string): Promise<boolean> {
+  if (await markerExists(offMarker(home, target, thread))) return true
+  const legacy = legacyTarget(target)
+  return legacy ? markerExists(offMarker(home, legacy, thread)) : false
 }
 
 export async function hasStartupState(home: string): Promise<boolean> {
@@ -55,10 +61,14 @@ export async function startupControl(home: string, target: Target, thread: strin
   return withControlLock(join(directory, key + '.lock'), async () => {
     if (automatic) {
       if (await startupSuppressed(home, target, thread!)) return 0
-      const live = await startupTarget(thread!, target.socket, target.pane, firstItem)
+      const live = await startupTarget(thread!, target.socket, target.pane, firstItem, target.session)
       if (!live || live.pid !== target.pid) return 0
     } else if (thread && action === 'off') await writeFile(marker, '', { mode: 0o600 })
-    else if (thread && action === 'on') await rm(marker, { force: true })
+    else if (thread && action === 'on') {
+      await rm(marker, { force: true })
+      const legacy = legacyTarget(target)
+      if (legacy) await rm(offMarker(home, legacy, thread), { force: true })
+    }
     return perform()
   })
 }

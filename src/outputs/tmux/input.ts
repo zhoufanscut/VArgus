@@ -9,6 +9,8 @@ export type PaneSnapshot = { lines: string[]; x: number; y: number; width: numbe
 type NativeLayout = { type: string; id?: number; children?: NativeLayout[]; cursor_col?: number; cursor_row?: number;
   cols?: number; hide_cursor?: boolean; copy_mode?: boolean; view_offset?: number;
   rows_v2?: { runs: { text: string; flags: number }[] }[] }
+type NativeWindow = { id: number; active?: boolean }
+type NativeState = { layout: NativeLayout; windows?: NativeWindow[] }
 
 function nativePane(tree: NativeLayout, id: number): NativeLayout | undefined {
   if (tree.type === 'leaf' && tree.id === id) return tree
@@ -18,20 +20,34 @@ function nativePane(tree: NativeLayout, id: number): NativeLayout | undefined {
 // The host supplies its composer recognition. Never erase input, and recheck the
 // complete inserted command before submitting: a changed draft must not be sent.
 export class PaneInput {
-  private target: Pick<Target, 'socket' | 'pane' | 'command'>
-  constructor(target: Pick<Target, 'socket' | 'pane' | 'command'>) { this.target = target }
+  private target: Pick<Target, 'socket' | 'pane' | 'command' | 'session'>
+  private nativeWindow: string | undefined
+  constructor(target: Pick<Target, 'socket' | 'pane' | 'command' | 'session'>) { this.target = target }
   private async tmux(...args: string[]) {
-    return (await exec('tmux', ['-S', this.target.socket, ...args], { windowsHide: true, timeout: 5000 })).stdout
+    const env = { ...process.env, TMUX: '' }
+    return (await exec('tmux', ['-S', this.target.socket, ...args], { env, windowsHide: true, timeout: 5000 })).stdout
+  }
+  private sendTarget(): string {
+    if (process.platform === 'win32' && this.target.session) {
+      if (!this.nativeWindow) throw new Error('Footer automation paused: could not resolve the active psmux window for this pane.')
+      return `${this.target.session}:${this.nativeWindow}.${this.target.pane}`
+    }
+    return this.target.pane
   }
   async snapshot(): Promise<PaneSnapshot> {
     if (process.platform === 'win32') {
       // psmux 3.4.0 hard-codes #{cursor_flag} to 0. Its window layout carries
       // the real cursor visibility, copy mode and styled cells atomically.
-      const tree = (JSON.parse(await this.tmux('dump-state')) as { layout: NativeLayout }).layout
-      const pane = nativePane(tree, Number(this.target.pane.slice(1)))
+      const state = JSON.parse(await this.tmux('dump-state', ...(this.target.session ? ['-t', this.target.session] : []))) as NativeState
+      const pane = nativePane(state.layout, Number(this.target.pane.slice(1)))
       // dump-state covers the active window. An inactive window must wait
       // for a visit before footer commands can be observed or delivered.
-      if (!pane?.rows_v2) return { lines: [], x: 0, y: 0, width: 0, visible: false, command: 'unknown' }
+      if (!pane?.rows_v2) {
+        this.nativeWindow = undefined
+        return { lines: [], x: 0, y: 0, width: 0, visible: false, command: 'unknown' }
+      }
+      const active = state.windows?.find(w => w.active)
+      this.nativeWindow = active !== undefined ? `@${active.id}` : undefined
       const lines = pane.rows_v2.map(row => row.runs.map(run => {
         const modifiers = [0, ...(run.flags & 1 ? [2] : []), ...(run.flags & 2 ? [1] : []), ...(run.flags & 16 ? [7] : [])]
         return `\x1b[${modifiers.join(';')}m${run.text}`
@@ -52,7 +68,8 @@ export class PaneInput {
     await delay(80)
     if (!recognizes(await this.snapshot(), '')) throw new Error('Footer automation paused: the composer changed. Leave it empty and retry.')
     if (text.length + 2 >= screen.width) throw new Error('Footer automation needs a wider pane for the saved layout. Widen it and retry.')
-    await this.tmux('send-keys', '-l', '-t', this.target.pane, text)
+    const target = this.sendTarget()
+    await this.tmux('send-keys', '-l', '-t', target, text)
     const until = Date.now() + 2000
     do {
       await delay(50)
@@ -60,7 +77,7 @@ export class PaneInput {
       if (recognizes(screen, text)) break
     } while (Date.now() < until)
     if (!recognizes(screen, text)) throw new Error('Footer automation paused: the composer changed after insertion. Inspect the draft; nothing was submitted.')
-    await this.tmux('send-keys', '-t', this.target.pane, 'Enter')
+    await this.tmux('send-keys', '-t', target, 'Enter')
     do {
       await delay(50)
       screen = await this.snapshot()
