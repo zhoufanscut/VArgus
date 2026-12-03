@@ -1020,6 +1020,21 @@ Mutating tools can trigger a refresh after the slow-walk hold. Git and any SVN
 fallback share a four-second timeout budget to leave room inside the host's
 status command budget.
 
+A 2026-12-03 Linux `agy` 1.5.23 PTY probe (180×40, wrapping `./bin/vargus statusline`
+via `--settings`) verified monotonic VArgus output across a live turn (33/33 exit `0`,
+0 drops or overlaps), while `agy`'s TUI renderer (0 DEC 2026 `?2026h`/`l` sync frames)
+switched from targeted updates (`1/99` full row redraws before `🔧1`) to full-row
+erase-and-repaint (`\x1b[?7l ... \x1b[K ... \x1b[?7h`) on every ~100 ms spinner tick
+(`293/308` PTY chunks) and keystroke once any display-width-2 character appeared. A
+one-variable A/B check confirmed `0` full `\x1b[K` redraws for width-1 ASCII or
+width-1 VCS marks (`✗`, `⇡`, `⇣`), and full `\x1b[K` redraws on every keystroke frame
+for width-2 glyphs (`🔧`, `🤖`, `⚡`, `⌛`, or plain unstyled `  🔧1` / CJK `  中1`)
+in both altscreen and `altScreenMode: "never"`; replaying the captured stream through
+`tmux 3.5a` forwarded `\x1b[K` and full-row repaints on every tick. Because the redraw
+loop reproduces in `agy` on plain wide characters without VArgus, VArgus keeps its
+default icons unchanged (`"callCounts": false` in `vargus.jsonc` avoids the call-count
+icons when desired).
+
 Setup in the agent sandbox hands the final change to the user. The Linux
 `agy` 1.5.8 probe was denied a read of the protected settings file. The host's
 own `/statusline` command applied the row in the running TUI. Outside `agy`,
@@ -1380,7 +1395,7 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
 | Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
-| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. | Live macOS rendering needs its own check. |
+| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. Linux `agy` 1.5.23 on 2026-12-03 verified monotonic `vargus statusline` output across a live turn and isolated `agy`'s width-2 character full-row `\x1b[K` redraw behavior across altscreen, inline, and `tmux 3.5a` replay. | Live macOS rendering needs its own check. |
 
 Keep evidence with its host build, platform and scope when revising these
 contracts.
