@@ -141,11 +141,19 @@ describe('session collector', () => {
       ['gpt-6.1-sol[1m]', 'sol'],
       ['deepseek-v4-pro[1m]', 'deepseek-pro'],
       ['opus[1m]', 'opus'],
+      ['kimi-k3.1-pro-highspeed', 'kimi(fast)'],
+      ['kimi-k3.1-pro-highspeed[1m]', 'kimi(fast)'],
+      ['kimi-k3-fast-api', 'kimi(fast)'],
+      ['claude-fable-5-ultrafast', 'fable(ultrafast)'],
+      ['arn:aws:bedrock:us-east-1:1:application-inference-profile/my-fast', 'bedrock'],
       ['vendor/Custom-Model-v2[1m]', 'vendor/Custom-Model-v2'],
     ] as const) {
       w.model = modelId
       expect(await line(clock, w)).toBe(`${shown} | ctx:20% | session:0m`)
     }
+    w.model = 'kimi-k3.1-pro-highspeed'
+    await step($, { model: 'kimi-k3.1-pro-highspeed', effort: 'high' })
+    expect(await line(clock, w)).toBe('kimi:high(fast) | ctx:20% | token:1.5k(91.8%) | session:0m')
   })
 
   test('tokens: folds main and subagent tokens by default (cache tokens left out); cache% stays main-only', MINE, async ($, on) => {

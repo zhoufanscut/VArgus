@@ -243,6 +243,11 @@ setting is involved. Usage reads share the 90-second cache. Direct third-party
 providers deliberately bypass `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`. Kimi's
 direct usage endpoint is experimental, so its response shape may change.
 
+Known model IDs shorten to their family name (such as `opus`, `neon`, `sol`, or
+`kimi`), and speed-suffixed IDs (`-fast`, `-ultrafast`, `-highspeed`, and
+Venice's `kimi-k3-fast-api`) show `(fast)` or `(ultrafast)` after effort, or
+directly after the model name when effort is absent or hidden.
+
 Claude's token total and tool, agent and skill counts cover the main
 conversation and in-process subagents by default (`includeSubagents: true`)
 since the mod first loaded, or since the last `/clear` or in-session resume.

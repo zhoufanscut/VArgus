@@ -3,6 +3,9 @@ import type { SessionDisplay } from '../core/types.ts'
 import { cleanText } from './text.ts'
 
 const CLAUDE_CONTEXT_SUFFIX = /\[1m\]$/i
+const SPEED_SUFFIX = /-(?:ultrafast|fast|highspeed)$/i
+// Venice's catalog ID for Kimi K3 Fast.
+const KIMI_FAST_ALIAS = /(^|\/)kimi-k3-fast-api$/i
 const BEDROCK_REGION = /^(?:apac|au|ca|eu|global|in|jp|us|us-gov)\./
 const BEDROCK_VENDOR = /^(?:amazon|anthropic|deepseek|google|meta|minimax|moonshot(?:ai)?|openai|qwen|xai|zai)\./
 const KIMI_CODING = /^(?:kimi(?:-for-coding)?|(?:kimi-)?k\d+(?:[.-]\d+)*(?:-pro)?(?:-\d{4,8})?(?:-(?:preview|latest))?)$/
@@ -50,12 +53,28 @@ export function matchModelFamily(model: string): string | null {
   return null
 }
 
-// Short display label for Claude Code and shared theme previews: strip any
-// `[1m]` context suffix, match known Claude/third-party families, map opaque
-// `arn:` inference profiles to their service, and preserve unrecognized IDs
-// whole instead of truncating to the first word.
+export function stripClaudeContext(model: string): string {
+  return model.trim().replace(CLAUDE_CONTEXT_SUFFIX, '').trim()
+}
+
+// Extract trailing speed markers (`-ultrafast`, `-fast`, `-highspeed`, and
+// Venice's `kimi-k3-fast-api` alias) without collapsing an empty base or path.
+export function splitModelSpeed(model: string): { base: string; speed?: 'fast' | 'ultrafast' } {
+  const id = model.replace(KIMI_FAST_ALIAS, '$1kimi-k3-fast')
+  const match = SPEED_SUFFIX.exec(id)
+  if (!match || match.index === 0) return { base: id }
+  const base = id.slice(0, match.index)
+  if (base.endsWith('/') || /\s$/.test(base)) return { base: id }
+  return { base, speed: match[0].toLowerCase() === '-ultrafast' ? 'ultrafast' : 'fast' }
+}
+
+// Short display label for name-only callers (Antigravity Claude names and shared
+// theme previews); `claudeDisplay` also extracts speed suffixes separately.
+// Strips any `[1m]` context suffix, matches known Claude/third-party families,
+// maps opaque `arn:` inference profiles to their service, and preserves
+// unrecognized IDs whole instead of truncating to the first word.
 export function shortModelName(model: string): string | null {
-  const stripped = model.trim().replace(CLAUDE_CONTEXT_SUFFIX, '').trim()
+  const stripped = stripClaudeContext(model)
   if (stripped === '') return null
   const family = matchModelFamily(stripped)
   if (family) return family

@@ -159,9 +159,13 @@ test('OmO speed suffixes follow effort and stay visible when effort is hidden', 
   assert.equal(model({ ...input(), t }),
     t.paint('label', 'sol:') + t.paint(t.rgb.calm, 'high') + t.paint('detail', '(ultrafast)'))
   v.session.fast = false
+  v.session.effort = 'high'
+  for (const id of ['-fast', 'vendor/-fast', 'foo -fast']) {
+    v.session.model = id
+    assert.equal(model(input()), `${id}:high`, id)
+  }
   for (const [display, id, name] of [
     [codexDisplay, 'gpt-6.1-sol-fast', 'gpt-6.1-sol-fast'],
-    [claudeDisplay, 'claude-opus-5-5-fast', 'opus'],
     [antigravityDisplay, 'gemini-4-pro-fast', 'pro-fast'],
   ] as const) {
     v.session.model = id
@@ -171,6 +175,68 @@ test('OmO speed suffixes follow effort and stay visible when effort is hidden', 
     assert.equal(model(other()), `${name}:high(fast)`)
     v.session.fast = false
   }
+})
+
+test('Claude speed suffixes follow effort, strip [1m], and skip opaque ARNs', () => {
+  const collector = new CodexCollector('/repo', '/home/u')
+  collector.start('/repo', 0)
+  const v = collector.snapshot()!
+  const input = () => ({ v, display: claudeDisplay(v.session), o: DEFAULTS, l: en, t: plain, now: 0 })
+  for (const [id, name, speed] of [
+    ['kimi-k3.1-pro-highspeed', 'kimi', 'fast'],
+    ['kimi-k3.1-pro-highspeed[1m]', 'kimi', 'fast'],
+    ['k3.1-pro-highspeed', 'kimi', 'fast'],
+    ['moonshotai/kimi-k3.1-pro-highspeed[1m]', 'kimi', 'fast'],
+    ['global.moonshotai.kimi-k3.1-pro-highspeed', 'kimi', 'fast'],
+    ['kimi-k3-fast-api', 'kimi', 'fast'],
+    ['kimi-k3-fast-api[1m]', 'kimi', 'fast'],
+    ['claude-opus-5-5-fast', 'opus', 'fast'],
+    ['claude-opus-5-5-fast[1m]', 'opus', 'fast'],
+    ['claude-fable-5-ultrafast', 'fable', 'ultrafast'],
+    ['gpt-6.1-sol-fast[1m]', 'sol', 'fast'],
+    ['GLM-5-FAST', 'glm', 'fast'],
+    ['deepseek/deepseek-v4.1-flash-ultrafast', 'deepseek', 'ultrafast'],
+    ['vendor/Custom-Model-fast[1m]', 'vendor/Custom-Model', 'fast'],
+    ['arn:aws:bedrock:us-east-1::foundation-model/moonshotai.kimi-k3.1-pro-highspeed', 'kimi', 'fast'],
+  ] as const) {
+    v.session.model = id
+    v.session.effort = 'high'
+    assert.equal(model(input()), `${name}:high(${speed})`, id)
+    assert.equal(model({ ...input(), o: { ...DEFAULTS, effort: false } }), `${name}(${speed})`, id)
+    v.session.effort = undefined
+    assert.equal(model(input()), `${name}(${speed})`, id)
+    assert.equal(v.session.model, id)
+  }
+
+  const t = makeTheme('graphite', false)
+  v.session.model = 'kimi-k3.1-pro-highspeed'
+  v.session.effort = undefined
+  assert.equal(model({ ...input(), t }), t.paint('label', 'kimi') + t.paint('detail', '(fast)'))
+
+  v.session.model = 'claude-fable-5-ultrafast'
+  v.session.effort = 'high'
+  v.session.defaultEffort = 'high'
+  v.session.fast = true
+  assert.equal(model({ ...input(), t }),
+    t.paint('label', 'fable:') + t.paint(t.rgb.calm, 'high') + t.paint('detail', '(ultrafast)'))
+  v.session.fast = false
+
+  v.session.effort = 'high'
+  for (const [id, name] of [
+    ['vendor/Custom-Model-fast-api', 'vendor/Custom-Model-fast-api'],
+    ['-fast', '-fast'],
+    ['vendor/-fast', 'vendor/-fast'],
+    ['foo -fast', 'foo -fast'],
+  ] as const) {
+    v.session.model = id
+    assert.equal(model(input()), `${name}:high`, id)
+  }
+
+  v.session.model = 'arn:aws:bedrock:us-east-1:1:application-inference-profile/my-fast'
+  assert.equal(model(input()), 'bedrock:high')
+  v.session.fast = true
+  assert.equal(model(input()), 'bedrock:high(fast)')
+  v.session.fast = false
 })
 
 test('Claude shortens known Claude and third-party families, strips [1m], and preserves unrecognized IDs', () => {

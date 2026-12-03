@@ -874,8 +874,8 @@ memory sidecars outside `senpi-task` are excluded.
 
 Model, effective effort, default effort and context come from the current
 OmO context. Known [model aliases](src/hosts/omo/display.ts) reuse the
-[shared multi-provider family matcher](src/render/session.ts) alongside
-OmO's speed-suffix handling to preserve significant family and speed
+[shared multi-provider family matcher and speed-suffix parser](src/render/session.ts)
+to preserve significant family and speed
 distinctions. Subscription readings follow the
 selected provider. Account windows remain separate and omit account names,
 as the account list does not establish which account served a request.
@@ -1097,12 +1097,17 @@ state shapes. [Mod reference](https://code.claude.com/docs/en/plugins/mods/refer
   earlier asynchronous session-read results.
 - Displayed model and working directory are read from the session.
   [Claude display](src/hosts/claude/display.ts) strips any trailing `[1m]`
-  context suffix (case-insensitive), shortens recognized Claude and third-party
+  context suffix (case-insensitive), extracts trailing speed suffixes
+  (`-fast`, `-ultrafast`, `-highspeed`, and Venice's `kimi-k3-fast-api` alias)
+  via the [shared parser](src/render/session.ts) so speed variants show
+  `(fast)` or `(ultrafast)` after effort (or directly after the model when
+  effort is absent or hidden), shortens recognized Claude and third-party
   families through the [shared multi-provider slug matcher](src/render/session.ts)
   (stripping slash-separated gateway paths and Bedrock region/vendor
-  qualifiers), maps opaque `arn:` inference profiles to their AWS service while
-  extracting known foundation-model families from ARNs, and preserves
-  unrecognized model IDs whole (without `[1m]`).
+  qualifiers), maps opaque `arn:` inference profiles to their AWS service
+  without inferring a speed marker while extracting known foundation-model
+  families from ARNs, and preserves unrecognized model IDs whole (without
+  `[1m]` or the extracted speed suffix).
   Effective effort and its model-specific baseline come from the main step.
   The 2.1.323 `TurnStepInput.model` declaration describes the model “as the
   engine resolved it for this step,” which can differ from the display model.
