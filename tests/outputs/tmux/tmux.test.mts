@@ -281,3 +281,176 @@ test('real tmux: PaneInput.snapshot includes windowWidth on POSIX including spli
     assert.ok(resized.width < 110)
   } finally { await r.close() }
 })
+
+class RecordedTmuxOutput extends TmuxOutput {
+  readonly commands: string[][] = []
+  override command(...args: string[]): Promise<string> {
+    this.commands.push(args)
+    return super.command(...args)
+  }
+}
+
+async function attachControlClient(r: Awaited<ReturnType<typeof rig>>) {
+  const client = spawn('tmux', ['-S', r.socket, '-C', 'attach-session', '-t', 'test'], {
+    env: nativeFixtureEnv(r.dir, { TMUX: '' }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  const exit = once(client, 'exit')
+  let buf = ''
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer)
+      client.stdout.off('data', onData)
+      client.off('exit', onExit)
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      client.kill('SIGTERM')
+      reject(new Error(`Timed out waiting for tmux control client: ${buf}`))
+    }, 5000)
+    const onData = (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      if (buf.includes('%session-changed') || buf.includes('%begin')) {
+        cleanup()
+        resolve()
+      }
+    }
+    const onExit = (code: number | null) => {
+      cleanup()
+      reject(new Error(`tmux control client exited early (${code}): ${buf}`))
+    }
+    client.stdout.on('data', onData)
+    client.on('exit', onExit)
+  })
+  return {
+    async close() {
+      if (client.exitCode === null && client.signalCode === null) {
+        client.stdin.end()
+        client.kill('SIGTERM')
+        await exit
+      }
+    },
+  }
+}
+
+test('real tmux: batched update refreshes attached clients on both changed and unchanged rows', { timeout: 15000 }, async t => {
+  const r = await rig()
+  const output = new RecordedTmuxOutput(r.socket, r.pane, r.root)
+  const clients: Array<{ close: () => Promise<void> }> = []
+  const nowMock = t.mock.method(Date, 'now', () => 1_700_000_000_000)
+  try {
+    await output.attach()
+
+    output.commands.length = 0
+    await output.update('row one', 100)
+    assert.equal(output.commands.length, 1)
+    assert.ok(output.commands[0]!.includes('set-option'))
+    assert.ok(output.commands[0]!.includes('list-clients'))
+
+    output.commands.length = 0
+    await output.update('row one', 100)
+    assert.equal(output.commands.length, 1)
+    assert.equal(output.commands[0]![0], 'list-clients')
+    assert.ok(!output.commands[0]!.includes('set-option'))
+
+    clients.push(await attachControlClient(r))
+
+    output.commands.length = 0
+    await output.update('row two', 100)
+    assert.equal(output.commands.length, 2)
+    assert.equal(output.commands[0]![0], 'set-option')
+    const sepIndex = output.commands[0]!.lastIndexOf(';')
+    assert.ok(sepIndex > 0)
+    assert.equal(output.commands[0]![sepIndex + 1], 'list-clients')
+    assert.equal(output.commands[1]![0], 'refresh-client')
+    assert.ok(output.commands[1]!.includes('-S'))
+    assert.match(await r.run('display-message', '-p', '-t', r.pane, '#{@vargus_line}'), /row two/)
+
+    output.commands.length = 0
+    await output.update('row two', 100)
+    assert.equal(output.commands.length, 2)
+    assert.equal(output.commands[0]![0], 'list-clients')
+    assert.ok(!output.commands[0]!.includes('set-option'))
+    assert.equal(output.commands[1]![0], 'refresh-client')
+    assert.ok(output.commands[1]!.includes('-S'))
+
+    clients.push(await attachControlClient(r))
+    output.commands.length = 0
+    await output.update('row two', 100)
+    assert.equal(output.commands.length, 2)
+    assert.equal(output.commands[0]![0], 'list-clients')
+    assert.equal(output.commands[1]!.filter(arg => arg === 'refresh-client').length, 2)
+  } finally {
+    nowMock.mock.restore()
+    for (const client of clients) await client.close().catch(() => {})
+    await output.detach()
+    await r.close()
+  }
+})
+
+test('real tmux: attach lists pane-local options once and restores empty, quoted, multiline, and inherited overrides', { timeout: 15000 }, async () => {
+  // Sub-case A: clean pane with global/session/window inherited options does zero show-options -p -v calls.
+  {
+    const r = await rig()
+    const output = new RecordedTmuxOutput(r.socket, r.pane, r.root)
+    try {
+      await r.run('set-option', '-g', '@vargus_line', 'global-line')
+      await r.run('set-option', '-t', 'test', '@vargus_clock', 'session-clock')
+      await r.run('set-option', '-w', '-t', r.pane, '@vargus_stale', 'window-stale')
+
+      await output.attach()
+      const listCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && !args.includes('-v'))
+      const valueCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && args.includes('-v'))
+      assert.equal(listCalls.length, 1)
+      assert.equal(valueCalls.length, 0)
+
+      await output.update('active', 100)
+      await output.detach()
+
+      assert.equal(await r.run('show-options', '-p', '-t', r.pane), '')
+      assert.equal(await r.run('show-options', '-g', '-v', '@vargus_line'), 'global-line')
+      assert.equal(await r.run('show-options', '-v', '-t', 'test', '@vargus_clock'), 'session-clock')
+      assert.equal(await r.run('show-options', '-w', '-v', '-t', r.pane, '@vargus_stale'), 'window-stale')
+    } finally {
+      await output.detach()
+      await r.close()
+    }
+  }
+
+  // Sub-case B: pane-local empty, quoted, and multiline overrides restore exact values without touching inherited ones.
+  {
+    const r = await rig()
+    const output = new RecordedTmuxOutput(r.socket, r.pane, r.root)
+    const quoted = 'a "b" \'c\' \\ $HOME ; end'
+    const multiline = 'line1\n@vargus_deadline spoof\nline3'
+    const otherMulti = 'x\n@vargus_header_deadline fake'
+    try {
+      await r.run('set-option', '-t', 'test', '@vargus_header_deadline', 'inherited-header')
+      await r.run('set-option', '-p', '-t', r.pane, '@vargus_line', '')
+      await r.run('set-option', '-p', '-t', r.pane, '@vargus_clock', quoted)
+      await r.run('set-option', '-p', '-t', r.pane, '@vargus_stale', multiline)
+      await r.run('set-option', '-p', '-t', r.pane, '@other_multi', otherMulti)
+
+      await output.attach()
+      const listCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && !args.includes('-v'))
+      const valueCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && args.includes('-v'))
+      assert.equal(listCalls.length, 1)
+      assert.deepEqual(valueCalls.map(args => args.at(-1)).sort(), ['@vargus_clock', '@vargus_line', '@vargus_stale'])
+
+      await output.update('active', 100)
+      await output.detach()
+
+      assert.ok((await r.run('show-options', '-p', '-t', r.pane)).split('\n').some(line => line.startsWith('@vargus_line ')))
+      assert.equal(await r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_line'), '')
+      assert.equal(await r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_clock'), quoted)
+      assert.equal(await r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_stale'), multiline)
+      assert.equal(await r.run('show-options', '-p', '-v', '-t', r.pane, '@other_multi'), otherMulti)
+      await assert.rejects(r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_deadline'))
+      await assert.rejects(r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_header_deadline'))
+      assert.equal(await r.run('show-options', '-v', '-t', 'test', '@vargus_header_deadline'), 'inherited-header')
+    } finally {
+      await output.detach()
+      await r.close()
+    }
+  }
+})

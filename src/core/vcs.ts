@@ -160,12 +160,17 @@ const SVN_ITEM_BUCKET = new Map<string, SvnBucket>([
   ['unversioned', 'untracked'],
 ])
 
+const SVN_TREE_CONFLICTED = /\btree-conflicted="([^"]*)"/
+const SVN_PROPS = /\bprops="([^"]*)"/
+const SVN_ITEM = /\bitem="([^"]*)"/
+
 // One <wc-status>'s bucket, or null for a clean entry (normal, ignored,
 // external, none, with clean props).
 function svnBucket(attrs: string): SvnBucket | null {
-  const attr = (name: string) => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1]
-  if (attr('tree-conflicted') === 'true' || attr('props') === 'conflicted') return 'conflicted'
-  return SVN_ITEM_BUCKET.get(attr('item') ?? '') ?? (attr('props') === 'modified' ? 'modified' : null)
+  if (SVN_TREE_CONFLICTED.exec(attrs)?.[1] === 'true') return 'conflicted'
+  const props = SVN_PROPS.exec(attrs)?.[1]
+  if (props === 'conflicted') return 'conflicted'
+  return SVN_ITEM_BUCKET.get(SVN_ITEM.exec(attrs)?.[1] ?? '') ?? (props === 'modified' ? 'modified' : null)
 }
 
 // `svn status --xml` into the 4 local status marks (`✗ + ! ?`). SVN has no

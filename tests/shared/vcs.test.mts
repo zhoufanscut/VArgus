@@ -267,6 +267,16 @@ describe('shared svn parsers and Node VCS fallback', () => {
     const parsed = parseSvnStatusXml(statusXml)
     assert.deepEqual(parsed, { staged: 1, modified: 8, untracked: 1, conflicted: 4, ahead: 0, behind: 0 })
     assert.equal(status(input({ kind: 'svn', counts: parsed })), '✗4 +1 !8 ?1')
+
+    // Precedence (tree-conflicted > props=conflicted > item > props=modified) and word boundaries.
+    const precedenceXml = `<status><target path=".">`
+      + `<entry path="tc"><wc-status item="added" tree-conflicted="true"></wc-status></entry>`
+      + `<entry path="pc"><wc-status item="added" props="conflicted"></wc-status></entry>`
+      + `<entry path="ap"><wc-status item="added" props="modified"></wc-status></entry>`
+      + `<entry path="up"><wc-status item="unversioned" props="modified"></wc-status></entry>`
+      + `<entry path="bnd"><wc-status xitem="added" xprops="modified" xtree-conflicted="true"></wc-status></entry>`
+      + `</target></status>`
+    assert.deepEqual(parseSvnStatusXml(precedenceXml), { staged: 1, modified: 0, untracked: 1, conflicted: 2, ahead: 0, behind: 0 })
   })
 
   test('findSvnRoot walks up from nested and symlinked folders', async t => {

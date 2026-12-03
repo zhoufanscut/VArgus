@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
 import { syncBuiltinESMExports } from 'node:module'
-import { RolloutReader, findRollout, savedTranscript } from '../../src/hosts/codex/rollout.ts'
+import { RolloutReader, findRollout, readFirstRolloutLine, savedTranscript } from '../../src/hosts/codex/rollout.ts'
 import { codexRead } from '../../src/hosts/codex/read.ts'
 import { cachedModelDefault } from '../../src/hosts/codex/model-defaults.ts'
 import { FooterSettings } from '../../src/hosts/codex/footer.ts'
@@ -1217,6 +1217,133 @@ test('RolloutReader handles multi-chunk .jsonl.zst records with split UTF-8, no 
   } finally {
     spy.mock.restore()
     syncBuiltinESMExports()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readFirstRolloutLine decodes multi-chunk split UTF-8, CRLF, and newline-free headers in plain and zstd files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-first-line-'))
+  const skippable = (payload: string) => {
+    const body = Buffer.from(payload)
+    const header = Buffer.alloc(8)
+    header.writeUInt32LE(0x184D2A50, 0)
+    header.writeUInt32LE(body.length, 4)
+    return Buffer.concat([header, body])
+  }
+  try {
+    // 1. Plain multi-chunk header (>8 KiB) splitting 3-byte UTF-8 at 4096 and 4-byte UTF-8 at 8192.
+    const plainSplit = join(dir, 'plain-split.jsonl')
+    const part1 = 'a'.repeat(4095)
+    const part2 = 'b'.repeat(4096 - Buffer.byteLength('中文', 'utf8'))
+    const header1 = `${part1}中文${part2}🚀tail`
+    const bytes1 = Buffer.from(`${header1}\n{"second":true}\n`, 'utf8')
+    assert.equal(bytes1[4095], 0xe4)
+    assert.equal(bytes1[4096], 0xb8)
+    assert.equal(bytes1[8191], 0xf0)
+    assert.equal(bytes1[8192], 0x9f)
+    await writeFile(plainSplit, bytes1)
+    assert.equal(await readFirstRolloutLine(plainSplit), header1)
+
+    // Plain CRLF inline and split across the 4096-byte boundary.
+    const plainCrlfInline = join(dir, 'plain-crlf-inline.jsonl')
+    await writeFile(plainCrlfInline, 'first\r\nsecond\r\n')
+    assert.equal(await readFirstRolloutLine(plainCrlfInline), 'first')
+
+    const plainCrlfSplit = join(dir, 'plain-crlf-split.jsonl')
+    const crlfHeader = 'c'.repeat(4095)
+    const crlfBytes = Buffer.from(`${crlfHeader}\r\nsecond\n`, 'utf8')
+    assert.equal(crlfBytes[4095], 0x0d)
+    assert.equal(crlfBytes[4096], 0x0a)
+    await writeFile(plainCrlfSplit, crlfBytes)
+    assert.equal(await readFirstRolloutLine(plainCrlfSplit), crlfHeader)
+
+    // Plain final line without trailing newline (split UTF-8 and trailing \r) and empty edge cases.
+    const plainNoNl = join(dir, 'plain-no-nl.jsonl')
+    const noNlHeader = `${'d'.repeat(4095)}中文🚀`
+    await writeFile(plainNoNl, `${noNlHeader}\r`)
+    assert.equal(await readFirstRolloutLine(plainNoNl), noNlHeader)
+
+    const plainEmpty = join(dir, 'plain-empty.jsonl')
+    await writeFile(plainEmpty, '')
+    assert.equal(await readFirstRolloutLine(plainEmpty), undefined)
+
+    const plainCrOnly = join(dir, 'plain-cr-only.jsonl')
+    await writeFile(plainCrOnly, '\r')
+    assert.equal(await readFirstRolloutLine(plainCrOnly), undefined)
+
+    const plainLeadingLf = join(dir, 'plain-leading-lf.jsonl')
+    await writeFile(plainLeadingLf, '\nsecond')
+    assert.equal(await readFirstRolloutLine(plainLeadingLf), '')
+
+    const plainLeadingCrlf = join(dir, 'plain-leading-crlf.jsonl')
+    await writeFile(plainLeadingCrlf, '\r\nsecond')
+    assert.equal(await readFirstRolloutLine(plainLeadingCrlf), '')
+
+    // 2. Compressed .jsonl.zst: single multi-chunk frame (>131 KiB), multi-frame split UTF-8, split CRLF, no-newline, empty.
+    const zstLarge = join(dir, 'zst-large.jsonl.zst')
+    const largeHeader = `{"pad":"${'x'.repeat(140 * 1024)}中文🚀"}`
+    await writeFile(zstLarge, zlib.zstdCompressSync(Buffer.from(`${largeHeader}\n{"second":true}\n`, 'utf8')))
+    assert.equal(await readFirstRolloutLine(zstLarge), largeHeader)
+
+    const zstMultiFrame = join(dir, 'zst-multiframe.jsonl.zst')
+    const mfHeader = `${'e'.repeat(100)}中文🚀end`
+    const mfLine = Buffer.from(mfHeader, 'utf8')
+    const split1 = mfLine.indexOf(Buffer.from('中文')) + 1
+    const split2 = mfLine.indexOf(Buffer.from('🚀')) + 2
+    await writeFile(zstMultiFrame, Buffer.concat([
+      skippable('lead'),
+      zlib.zstdCompressSync(mfLine.subarray(0, split1)),
+      zlib.zstdCompressSync(mfLine.subarray(split1, split2)),
+      zlib.zstdCompressSync(Buffer.concat([mfLine.subarray(split2), Buffer.from('\nsecond\n', 'utf8')])),
+    ]))
+    assert.equal(await readFirstRolloutLine(zstMultiFrame), mfHeader)
+
+    const zstCrlfInline = join(dir, 'zst-crlf-inline.jsonl.zst')
+    await writeFile(zstCrlfInline, zlib.zstdCompressSync(Buffer.from('zfirst\r\nzsecond\r\n')))
+    assert.equal(await readFirstRolloutLine(zstCrlfInline), 'zfirst')
+
+    const zstCrlfSplit = join(dir, 'zst-crlf-split.jsonl.zst')
+    await writeFile(zstCrlfSplit, Buffer.concat([
+      zlib.zstdCompressSync(Buffer.from('split-crlf\r')),
+      zlib.zstdCompressSync(Buffer.from('\nsecond\n')),
+    ]))
+    assert.equal(await readFirstRolloutLine(zstCrlfSplit), 'split-crlf')
+
+    const zstNoNl = join(dir, 'zst-no-nl.jsonl.zst')
+    await writeFile(zstNoNl, Buffer.concat([
+      zlib.zstdCompressSync(mfLine.subarray(0, split1)),
+      zlib.zstdCompressSync(Buffer.concat([mfLine.subarray(split1), Buffer.from('\r')])),
+    ]))
+    assert.equal(await readFirstRolloutLine(zstNoNl), mfHeader)
+
+    const zstZero = join(dir, 'zst-zero.jsonl.zst')
+    await writeFile(zstZero, '')
+    assert.equal(await readFirstRolloutLine(zstZero), undefined)
+
+    const zstEmptyPayload = join(dir, 'zst-empty-payload.jsonl.zst')
+    await writeFile(zstEmptyPayload, zlib.zstdCompressSync(Buffer.alloc(0)))
+    assert.equal(await readFirstRolloutLine(zstEmptyPayload), undefined)
+
+    const zstLeadingLf = join(dir, 'zst-leading-lf.jsonl.zst')
+    await writeFile(zstLeadingLf, zlib.zstdCompressSync(Buffer.from('\nsecond')))
+    assert.equal(await readFirstRolloutLine(zstLeadingLf), '')
+
+    const zstLeadingCrlf = join(dir, 'zst-leading-crlf.jsonl.zst')
+    await writeFile(zstLeadingCrlf, zlib.zstdCompressSync(Buffer.from('\r\nsecond')))
+    assert.equal(await readFirstRolloutLine(zstLeadingCrlf), '')
+
+    // Truncated UTF-8 lead byte immediately before \n flushes replacement U+FFFD on both plain and zstd.
+    const plainBadUtf8 = join(dir, 'plain-bad-utf8.jsonl')
+    await writeFile(plainBadUtf8, Buffer.concat([Buffer.alloc(4095, 0x61), Buffer.from([0xe4, 0x0a]), Buffer.from('second\n')]))
+    assert.equal(await readFirstRolloutLine(plainBadUtf8), `${'a'.repeat(4095)}\uFFFD`)
+
+    const zstBadUtf8 = join(dir, 'zst-bad-utf8.jsonl.zst')
+    await writeFile(zstBadUtf8, Buffer.concat([
+      zlib.zstdCompressSync(Buffer.from([0x61, 0xe4])),
+      zlib.zstdCompressSync(Buffer.from('\nsecond\n')),
+    ]))
+    assert.equal(await readFirstRolloutLine(zstBadUtf8), 'a\uFFFD')
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

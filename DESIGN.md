@@ -480,7 +480,8 @@ the footer are separate checks.
 ### Codex saved-log collector
 
 Each visible thread has a JSONL reader and collector. The reader gates line
-scanning on newline arrival per chunk and keeps partial UTF-8 and incomplete
+scanning on newline arrival per chunk (both in `RolloutReader` and in plain or
+zstd first-line header reads via `readFirstRolloutLine`) and keeps partial UTF-8 and incomplete
 records between polls. It uses the saved
 `subagent_history_start_ordinal` in paginated child histories to skip inherited
 activity while retaining inherited skill catalogs for later reads. A
@@ -646,7 +647,11 @@ On POSIX, `PaneInput.snapshot()` also captures `#{window_width}` and the worker
 applies the same 500 ms steady-state polling (once the active view's footer is
 suppressed) and 3 s unchanged-update skipping (clamped to keep renewals within
 `REFRESH_GRACE_MS`), while `TmuxOutput` batches POSIX setup, client refreshes,
-and `clearOwner` writes into single `;`-separated invocations. Each successful row update publishes a pane-local deadline five seconds ahead,
+and `clearOwner` writes into single `;`-separated invocations, appends
+`list-clients` to POSIX `update()` pane-option writes (still listing and
+refreshing attached clients when no options changed), and lists pane-local
+option names once in `attach()` before fetching raw `-v` values only for
+present overrides. Each successful row update publishes a pane-local deadline five seconds ahead,
 rounded up to the next Unix second, and a width-fitted stale row. The status
 format compares that deadline with the multiplexer’s clock on redraw. Held
 draft readings renew the deadline. A read error for the same identified view

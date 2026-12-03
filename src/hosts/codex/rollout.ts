@@ -123,9 +123,13 @@ export async function readFirstRolloutLine(path: string): Promise<string | undef
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
         if (!bytesRead) break
         offset += bytesRead
-        text += decoder.decode(buffer.subarray(0, bytesRead), { stream: true })
-        const nl = text.indexOf('\n')
-        if (nl >= 0) return text.slice(0, nl).replace(/\r$/, '')
+        const chunk = buffer.subarray(0, bytesRead)
+        const nl = chunk.indexOf(0x0a)
+        if (nl >= 0) {
+          text += decoder.decode(chunk.subarray(0, nl))
+          return text.replace(/\r$/, '')
+        }
+        text += decoder.decode(chunk, { stream: true })
       }
       text += decoder.decode()
       const trimmed = text.replace(/\r$/, '')
@@ -147,9 +151,13 @@ export async function readFirstRolloutLine(path: string): Promise<string | undef
       source.pipe(zstd)
       try {
         for await (const chunk of zstd) {
-          text += decoder.decode(chunk as Buffer, { stream: true })
-          const nl = text.indexOf('\n')
-          if (nl >= 0) return text.slice(0, nl).replace(/\r$/, '')
+          const buf = chunk as Buffer
+          const nl = buf.indexOf(0x0a)
+          if (nl >= 0) {
+            text += decoder.decode(buf.subarray(0, nl))
+            return text.replace(/\r$/, '')
+          }
+          text += decoder.decode(buf, { stream: true })
         }
       } finally {
         source.on('error', () => {})

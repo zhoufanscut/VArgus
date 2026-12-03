@@ -380,18 +380,23 @@ export class TmuxOutput {
     })
   }
 
-  private async publish(changes: { pane?: string; option: string; value: string }[]): Promise<void> {
+  private async publish(changes: { pane?: string; option: string; value: string }[], trailing?: readonly string[]): Promise<string> {
     const changed = changes.filter(change => this.published.get((change.pane ?? '') + '\0' + change.option) !== change.value)
-    if (!changed.length) return
+    if (!changed.length && !trailing?.length) return ''
     const args: string[] = []
     for (const change of changed) {
       if (args.length) args.push(';')
       args.push('set-option', ...(change.pane ? ['-p', '-t', this.paneTarget(change.pane)] : this.sessionArgs()), change.option, change.value)
     }
+    if (trailing?.length) {
+      if (args.length) args.push(';')
+      args.push(...trailing)
+    }
     // Publish one batch of differences. SetOption already requests a psmux
     // redraw; forcing another refresh sends redundant metadata/full frames.
-    await this.command(...args)
+    const output = await this.command(...args)
     for (const change of changed) this.published.set((change.pane ?? '') + '\0' + change.option, change.value)
+    return output
   }
 
   private async nativeSlotOwned(index: number): Promise<boolean> {
@@ -747,8 +752,17 @@ export class TmuxOutput {
             if (value) this.owner.priorFreshness[name] = value
           }
         } else {
-          try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
+          const paneOptions = new Set(
+            (await this.command('show-options', '-p', '-t', paneTarget))
+              .split('\n')
+              .map(line => line.split(' ', 1)[0]!)
+              .filter(Boolean),
+          )
+          if (paneOptions.has('@vargus_line')) {
+            try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
+          }
           for (const name of freshnessOptions) {
+            if (!paneOptions.has(name)) continue
             try {
               this.owner.priorFreshness[name] = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
             } catch { /* no pane-local override */ }
@@ -845,7 +859,10 @@ export class TmuxOutput {
     changes.push({ pane: this.pane, option: '@vargus_clock', value: '%s' },
       { pane: this.pane, option: '@vargus_deadline', value: this.nativeBase ? '' : deadline },
       { pane: this.pane, option: '@vargus_header_deadline', value: this.nativeBase ? deadline : '' })
-    await this.publish(changes)
+    const listed = await this.publish(
+      changes,
+      process.platform === 'win32' ? undefined : ['list-clients', '-t', this.session, '-F', '#{client_name}'],
+    )
     if (process.platform === 'win32') {
       // Some psmux pane-targeted window routes omit the selection hook.
       // Reconcile under the lifecycle lock only when the snapshot shows drift.
@@ -854,7 +871,7 @@ export class TmuxOutput {
       }
       return
     }
-    const clients = (await this.command('list-clients', '-t', this.session, '-F', '#{client_name}')).split('\n').filter(Boolean)
+    const clients = listed.split('\n').filter(Boolean)
     if (!clients.length) return
     const refreshArgs: string[] = []
     for (const client of clients) {
