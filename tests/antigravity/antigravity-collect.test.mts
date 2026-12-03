@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { collectAntigravityPayload, parseTerminalWidth, type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
 import { cachePath } from '../../src/hosts/antigravity/cache.ts'
 import {
+  normalizePathKey,
   readTranscriptState,
   resolveContainedTranscriptCandidate,
   resolveTranscriptPath,
@@ -570,15 +571,16 @@ test('readTranscriptState handles multi-chunk (>512 KiB) records with split UTF-
     const openPrefix = prefix.slice(0, -1)
     const suffix = `/SKILL.md"}}],"content":"${'x'.repeat(270 * 1024)}"}\n`
     const chunkBytes = 256 * 1024
-    const padLen = chunkBytes - line1.length - Buffer.byteLength(openPrefix, 'utf8') - 1
+    const padLen = chunkBytes - Buffer.byteLength(openPrefix, 'utf8') - 1
     assert.ok(padLen > 0)
     const line2 = Buffer.from(openPrefix + 'a'.repeat(padLen) + '中文' + suffix, 'utf8')
     const line3 = Buffer.from(JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T00:00:02Z', input_tokens: 20, output_tokens: 5 }) + '\n', 'utf8')
 
     const prefixBuf = Buffer.concat([line1, line2])
-    assert.equal(prefixBuf[chunkBytes - 1], 0xe4)
-    assert.equal(prefixBuf[chunkBytes], 0xb8)
-    assert.equal(prefixBuf[chunkBytes + 1], 0xad)
+    const splitAt = line1.length + chunkBytes - 1
+    assert.equal(prefixBuf[splitAt], 0xe4)
+    assert.equal(prefixBuf[splitAt + 1], 0xb8)
+    assert.equal(prefixBuf[splitAt + 2], 0xad)
 
     await writeFile(transcript, prefixBuf.subarray(0, chunkBytes))
     const ctx = { customSkillRoots: [skillRoot] }
@@ -592,6 +594,9 @@ test('readTranscriptState handles multi-chunk (>512 KiB) records with split UTF-
     assert.equal(s2.committedBytes, line1.length + line2.length)
     assert.equal(s2.counts.tokens, 475)
     assert.equal(s2.counts.skills, 1)
+    const cached = JSON.parse(await readFile(cachePath(cacheDir, 'transcript', transcript), 'utf8')) as { seenSkillsInTurn: string[] }
+    const expectedSkill = normalizePathKey(join(skillRoot, 'a'.repeat(padLen) + '中文', 'SKILL.md'))
+    assert.deepEqual(cached.seenSkillsInTurn, [expectedSkill])
 
     await appendFile(transcript, line3.subarray(20))
     const s3 = await readTranscriptState(transcript, cacheDir, ctx)
