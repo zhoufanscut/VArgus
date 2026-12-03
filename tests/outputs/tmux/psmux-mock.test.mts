@@ -1,6 +1,6 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TmuxOutput } from '../../../src/outputs/tmux/client.ts'
@@ -648,6 +648,116 @@ test('native hooks use in-server if-shell -F, release ownership markers on user 
         assert.equal(r.server.options.get('@vargus_native_llen'), 'PRIOR_LLEN')
         assert.equal(r.server.options.get('@vargus_native_rlen'), 'PRIOR_RLEN')
       }
+    } finally {
+      await output.detach().catch(() => {})
+      await r.close()
+    }
+  }
+})
+
+test('native restore keeps @vargus_native_height until status is restored, ignores empty status reads, and preserves @vargus_applied_header for legacy states', async () => {
+  // 1. Mid-restore failure keeps @vargus_native_height intact so a retried detach/cleanup still restores status.
+  for (const hasPrior of [false, true]) {
+    for (const fault of [
+      { kind: 'hook', event: 'after-select-window', after: false },
+      { kind: 'option', option: 'status', after: false },
+      { kind: 'option', option: 'status', after: true },
+      { kind: 'option', option: '@vargus_native_height', after: false },
+      { kind: 'option', option: '@vargus_native_height', after: true },
+    ] as const) {
+      const r = await rig(), output = r.output()
+      if (hasPrior) {
+        r.server.options.set('@vargus_native_hooks', 'PRIOR_HOOKS')
+        r.server.options.set('@vargus_native_height', 'PRIOR_HEIGHT')
+      }
+      try {
+        await output.attach()
+        await output.update('LIVE')
+        const hookToken = r.server.options.get('@vargus_native_height') ?? ''
+        assert.match(hookToken, /^[0-9a-f]{12}$/)
+        if (fault.kind === 'hook') r.server.hookFailure = { event: fault.event, after: fault.after }
+        else r.server.failure = { option: fault.option, after: fault.after }
+        await assert.rejects(output.detach(), /CONTROLLED (?:HOOK|WRITE) FAILURE/)
+        assert.equal(r.server.options.get('@vargus_native_hooks'), hasPrior ? 'PRIOR_HOOKS' : undefined)
+        const expectedMidHeight = fault.kind === 'option' && fault.option === '@vargus_native_height' && fault.after
+          ? (hasPrior ? 'PRIOR_HEIGHT' : undefined)
+          : hookToken
+        assert.equal(r.server.options.get('@vargus_native_height'), expectedMidHeight)
+
+        await output.detach()
+        assert.equal(r.server.options.get('status'), 'on')
+        assert.equal(r.server.options.get('status-left'), '[#S] ')
+        assert.equal(r.server.hooks.size, 0)
+        assert.equal(r.server.options.get('@vargus_native_hooks'), hasPrior ? 'PRIOR_HOOKS' : undefined)
+        assert.equal(r.server.options.get('@vargus_native_height'), hasPrior ? 'PRIOR_HEIGHT' : undefined)
+        assert.deepEqual(await r.states(), [])
+      } finally {
+        await output.detach().catch(() => {})
+        await r.close()
+      }
+    }
+  }
+
+  // 2. Empty status read in nativeOptionsSnapshot must not release @vargus_native_height.
+  for (const scenario of [
+    { scalar: false, initialStatus: 'on' },
+    { scalar: true, initialStatus: 'on' },
+    { scalar: true, initialStatus: 'off' },
+  ] as const) {
+    const r = await rig()
+    if (!scenario.scalar) r.server.formats.push('ORIGINAL')
+    r.server.options.set('status', scenario.initialStatus)
+    let dropStatusOnce = false
+    class EmptyStatusOutput extends TmuxOutput {
+      override async command(...args: string[]): Promise<string> {
+        const res = await r.server.command(...args)
+        if (dropStatusOnce && args.includes('show-options') && args.includes('-v') && args.at(-1) === 'status') {
+          dropStatusOnce = false
+          return res.replace(/(^__vargus_meta_[^\n]+)\n[^\n]*$/m, '$1')
+        }
+        return res
+      }
+    }
+    const output = new EmptyStatusOutput('native-test', '%0', r.root)
+    try {
+      await output.attach()
+      await output.update('LIVE')
+      const hookToken = r.server.options.get('@vargus_native_height')
+      dropStatusOnce = true
+      await output.reconcile()
+      assert.equal(dropStatusOnce, false, `expected reconcile() empty-status intercept for ${JSON.stringify(scenario)}`)
+      assert.equal(r.server.options.get('@vargus_native_height'), hookToken)
+      dropStatusOnce = true
+      await output.update('AFTER EMPTY STATUS')
+      assert.equal(dropStatusOnce, false, `expected update() empty-status intercept for ${JSON.stringify(scenario)}`)
+      assert.equal(r.server.options.get('@vargus_native_height'), hookToken)
+      await output.detach()
+      assert.equal(r.server.options.get('status'), scenario.initialStatus)
+    } finally {
+      await output.detach().catch(() => {})
+      await r.close()
+    }
+  }
+
+  // 3. Pre-upgrade state.json without hookToken must not unset/alter @vargus_applied_header.
+  {
+    const r = await rig(), output = r.output()
+    try {
+      await output.attach()
+      await output.update('LEGACY')
+      const stateRel = (await readdir(r.root, { recursive: true })).find(name => name.endsWith('state.json'))!
+      const statePath = join(r.root, stateRel)
+      const saved = JSON.parse(await readFile(statePath, 'utf8'))
+      const appliedHeader = saved.native.base.appliedHeader as string
+      assert.ok(appliedHeader)
+      delete saved.native.hookToken
+      delete saved.native.base.priorAppliedHeader
+      await writeFile(statePath, JSON.stringify(saved))
+
+      await output.detach()
+      assert.equal(r.server.options.get('status'), 'on')
+      assert.equal(r.server.options.get('status-left'), '[#S] ')
+      assert.equal(r.server.options.get('@vargus_applied_header'), appliedHeader)
     } finally {
       await output.detach().catch(() => {})
       await r.close()

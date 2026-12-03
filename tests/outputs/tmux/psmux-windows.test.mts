@@ -746,6 +746,7 @@ test('Windows in-server hooks round-trip empty/tricky status-left values and Pan
       await output.detach()
       assert.equal(await run('show-options', '-v', 'status'), 'on')
       assert.equal(await run('show-options', '-v', 'status-left'), originalLeft)
+      assert.doesNotMatch(await run('show-hooks'), /@vargus_native_hooks|select-rows\.mjs/)
     }
   })
 })

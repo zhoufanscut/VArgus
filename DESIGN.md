@@ -684,8 +684,9 @@ asynchronous formatters keep their native layout with VArgus appended.
 
 psmux 3.4.0 cannot read back every raw status format. The adapter validates
 its own slot before reuse and keeps unknown slots intact. It restores only
-owned scalar values and row heights. Native window callbacks and the render
-tick reconcile height under the lifecycle lock. This preserves user hooks
+owned scalar values and row heights. In-server window hooks adjust height
+synchronously while `update()`, `reconcile()`, and legacy `select-rows.mjs`
+callbacks reconcile drift under the lifecycle lock. This preserves user hooks
 and handles window changes that bypass a callback (in psmux 3.4.0 `20aa1d7`,
 pane-targeted `select-window -t %pane` routes through `FocusPane` without
 firing `after-select-window`). Because each `tmux.exe`
@@ -707,7 +708,8 @@ batches setup/restore/`clearOwner` option writes, and skips lock acquisition in
 `update()` when the snapshot shows height and scalar options already
 reconciled. Each in-server hook is gated on `@vargus_native_hooks` (cleared first
 in `restore()` so any hook retained after late literal-name ambiguity becomes an
-instant no-op) and switches via `#{m/r:[^ ],#{P:#{@vargus_owner}}}`: in scalar
+instant no-op, while `@vargus_native_height` is cleared only after `status` is
+restored so interrupted cleanups remain retryable) and switches via `#{m/r:[^ ],#{P:#{@vargus_owner}}}`: in scalar
 mode it guards `status-left` live with `@vargus_native_layout` and exact raw
 matches against `@vargus_original_left` / `@vargus_applied_header` (preserving
 user `status-left` edits immediately and stopping scalar writes automatically
@@ -718,7 +720,8 @@ live (preserving user `status off` edits immediately). Because psmux 3.4.0
 are guarded by `@vargus_native_height`, `@vargus_native_llen`, and
 `@vargus_native_rlen`, which `update()` and `reconcile()` release once observed
 (and `detach()` checks `show-options -v status` directly; an immediate switch
-before the next tick can still revert a manual `status 4` or length change). On
+before the next tick can still revert a manual `status 4`, a manual `status on`
+from a hidden bar, or a length change). On
 Windows, `PaneInput.snapshot()` also exposes single-pane `dump-state`
 `layout.cols` as `windowWidth` (falling back to `output.width()` on splits) and
 marks `inactive: true` when `dump-state` omits the target pane (an inactive

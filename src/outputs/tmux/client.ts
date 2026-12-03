@@ -327,6 +327,7 @@ export class TmuxOutput {
     const options = parseOptionLines(sessionLines.join('\n'), true)
     if (statusHeightMarker !== undefined) options.set('@vargus_native_height', statusHeightMarker)
     if (status !== undefined) options.set('status', status)
+    else options.delete('status')
     return {
       options,
       windowGlobal: parseOptionLines(windowGlobalLines.join('\n'), false),
@@ -407,13 +408,11 @@ export class TmuxOutput {
       ['@vargus_original_left', base.left, base.priorLeftAlias, true],
       ...(base.sharedMark ? [['@vargus_native_layout', base.sharedMark, base.priorLayout ?? '', true] as const] : []),
     ] as const) if (owned && (options.get(option) ?? '') === applied) set(option, original)
-    const markers: [string, string, string | undefined][] = [
+    const markers: [string, string, string | undefined][] = hookToken ? [
       ['@vargus_applied_header', base.appliedHeader ?? NATIVE_HEADER, base.priorAppliedHeader],
-      ...(hookToken ? [
-        ['@vargus_native_llen', hookToken, base.priorLlen] as [string, string, string | undefined],
-        ['@vargus_native_rlen', hookToken, base.priorRlen] as [string, string, string | undefined],
-      ] : []),
-    ]
+      ['@vargus_native_llen', hookToken, base.priorLlen],
+      ['@vargus_native_rlen', hookToken, base.priorRlen],
+    ] : []
     for (const [option, applied, prior] of markers) {
       if (options.get(option) === applied) {
         if (prior === undefined) unset(option)
@@ -468,7 +467,7 @@ export class TmuxOutput {
     const currentStatus = options.get('status') ?? ''
     const activeStatus = String(native.index + 1)
     if (options.get('@vargus_native_height') === native.hookToken
-      && currentStatus !== native.status && currentStatus !== activeStatus) {
+      && currentStatus && currentStatus !== native.status && currentStatus !== activeStatus) {
       releases.push({ option: '@vargus_native_height', value: native.priorHeight ?? '', unset: native.priorHeight === undefined })
     }
     const base = native.base
@@ -643,39 +642,44 @@ export class TmuxOutput {
     }
   }
 
-  private async restoreNativeHookMarkers(native: NativeState): Promise<boolean> {
+  private async disableNativeHooks(native: NativeState): Promise<boolean> {
     if (!native.hookToken) return true
     const options = parseOptionLines(await this.command('show-options', ...this.sessionArgs()), true)
     const heightOwned = options.get('@vargus_native_height') === native.hookToken
-    const args: string[] = []
-    for (const [option, prior] of [
-      ['@vargus_native_hooks', native.priorHooks],
-      ['@vargus_native_height', native.priorHeight],
-    ] as const) {
-      if (options.get(option) !== native.hookToken) continue
-      if (args.length) args.push(';')
-      if (prior === undefined) args.push('set-option', '-u', ...this.sessionArgs(), option)
-      else args.push('set-option', ...this.sessionArgs(), option, prior)
+    if (options.get('@vargus_native_hooks') === native.hookToken) {
+      if (native.priorHooks === undefined) await this.command('set-option', '-u', ...this.sessionArgs(), '@vargus_native_hooks')
+      else await this.command('set-option', ...this.sessionArgs(), '@vargus_native_hooks', native.priorHooks)
     }
-    if (args.length) await this.command(...args)
     return heightOwned
   }
 
   private async restore(state: State): Promise<void> {
     if (state.native) {
-      const { status, index, base } = state.native
+      const { status, index, base, hookToken, priorHeight } = state.native
       // Disable in-server hooks first so any retained or in-flight hook is an
       // instant no-op before removing hooks and restoring status options.
-      const heightOwned = await this.restoreNativeHookMarkers(state.native)
+      // Keep @vargus_native_height until status is restored so retries stay idempotent.
+      const heightOwned = await this.disableNativeHooks(state.native)
       if (state.native.rows) await this.restoreNativeHooks(state.native.rows)
       const current = await this.command('show-options', '-v', ...this.sessionArgs(), 'status')
+      const clearHeight = hookToken && heightOwned
+        ? (priorHeight === undefined
+          ? ['set-option', '-u', ...this.sessionArgs(), '@vargus_native_height']
+          : ['set-option', ...this.sessionArgs(), '@vargus_native_height', priorHeight])
+        : []
       if (heightOwned && current === String(index + 1)
         && await this.nativeSlotOwned(index)) {
         // Keep the raw owned slot hidden for a later activation. Clearing an
         // expanded-empty slot could erase an unrelated user's expression.
-        await this.command('set-option', ...this.sessionArgs(), 'status', status)
-      } else if (current !== status) console.error('VArgus: psmux status options no longer match its attachment; kept them.')
-      if (base) await this.restoreNativeBase(base, state.native.hookToken)
+        await this.command(
+          'set-option', ...this.sessionArgs(), 'status', status,
+          ...(clearHeight.length ? [';', ...clearHeight] : []),
+        )
+      } else {
+        if (current !== status) console.error('VArgus: psmux status options no longer match its attachment; kept them.')
+        if (clearHeight.length) await this.command(...clearHeight)
+      }
+      if (base) await this.restoreNativeBase(base, hookToken)
       await unlink(join(this.directory, 'state.json'))
       return
     }
