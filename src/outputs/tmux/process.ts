@@ -7,7 +7,7 @@ export type ApplicationProcess = { pid: number; parent: number; command: string 
 
 async function windowsQuery(script: string): Promise<string> {
   return (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim()
+    Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim()
 }
 
 export function applicationName(command: string): string {

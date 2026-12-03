@@ -229,7 +229,7 @@ setInterval(() => {
   }
 }
 
-test('stopWorker exits cleanly via stop file on Windows without force-killing', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+test('stopWorker exits cleanly via stop file on Windows without force-killing', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   await withTempControlEnv(async dir => {
     const worker = await spawnFakeWindowsWorker(dir, 'win-graceful', 'graceful')
     try {
@@ -246,7 +246,7 @@ test('stopWorker exits cleanly via stop file on Windows without force-killing', 
   })
 })
 
-test('stopWorker escalates to forced kill on Windows when a worker ignores the stop file', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+test('stopWorker escalates to forced kill on Windows when a worker ignores the stop file', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   await withTempControlEnv(async dir => {
     const worker = await spawnFakeWindowsWorker(dir, 'win-stuck', 'ignore-stop')
     try {
@@ -262,7 +262,7 @@ test('stopWorker escalates to forced kill on Windows when a worker ignores the s
   })
 })
 
-test('stopWorker refuses to stop a Windows worker whose recorded token changed', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+test('stopWorker refuses to stop a Windows worker whose recorded token changed', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   await withTempControlEnv(async dir => {
     const worker = await spawnFakeWindowsWorker(dir, 'win-actual', 'graceful')
     try {
@@ -279,7 +279,7 @@ test('stopWorker refuses to stop a Windows worker whose recorded token changed',
   })
 })
 
-test('stopWorker refuses forced-kill escalation on Windows if a new worker replaces the record while waiting', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+test('stopWorker refuses forced-kill escalation on Windows if a new worker replaces the record while waiting', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   await withTempControlEnv(async dir => {
     const worker = await spawnFakeWindowsWorker(dir, 'win-before', 'ignore-stop')
     const replacement = await spawnFakeWindowsWorker(dir, 'win-replaced', 'graceful')
@@ -425,7 +425,7 @@ test('startWorker escalates to SIGKILL when a timed-out worker ignores graceful 
   })
 })
 
-test('startWorker still escalates to SIGKILL on Windows if writing the .stop file fails', { skip: process.platform !== 'win32', timeout: 20_000 }, async () => {
+test('startWorker still escalates to SIGKILL on Windows if writing the .stop file fails', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   await withTempControlEnv(async dir => {
     // Omit mkdir(controlRoot()) so save(stopPath(spec), ...) fails with ENOENT.
     const spec = makeStartSpec(dir, 'start-stop-write-fail')
