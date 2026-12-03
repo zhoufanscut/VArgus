@@ -747,6 +747,11 @@ test('Windows in-server hooks round-trip empty/tricky status-left values and Pan
       assert.equal(await run('show-options', '-v', 'status'), 'on')
       assert.equal(await run('show-options', '-v', 'status-left'), originalLeft)
       assert.doesNotMatch(await run('show-hooks'), /@vargus_native_hooks|select-rows\.mjs/)
+      const afterOptions = await run('show-options')
+      for (const marker of ['@vargus_native_hooks', '@vargus_native_height', '@vargus_applied_header', '@vargus_native_llen', '@vargus_native_rlen']) {
+        assert.doesNotMatch(afterOptions, new RegExp(`^${marker} `, 'm'))
+        assert.equal(await run('show-options', '-v', marker), '')
+      }
     }
   })
 })
