@@ -8,10 +8,12 @@ import { promisify } from 'node:util'
 import { collectAntigravityPayload, parseTerminalWidth, type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
 import { cachePath } from '../../src/hosts/antigravity/cache.ts'
 import {
+  collectDeclaredSkillRoots,
   normalizePathKey,
   readTranscriptState,
   resolveContainedTranscriptCandidate,
   resolveTranscriptPath,
+  transcriptSkillContextKey,
 } from '../../src/hosts/antigravity/transcript.ts'
 import { POLL_MS, readCachedVcs } from '../../src/hosts/antigravity/vcs.ts'
 import { en } from '../../src/i18n/en.ts'
@@ -606,6 +608,77 @@ test('readTranscriptState handles multi-chunk (>512 KiB) records with split UTF-
 
     const s4 = await readTranscriptState(transcript, cacheDir, ctx)
     assert.deepEqual(s4.counts, s3.counts)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('readTranscriptState normalizes raw Windows, UNC, root, and trailing-slash skill roots across all sources', async () => {
+  assert.equal(normalizePathKey(''), '')
+  assert.equal(normalizePathKey('   '), '')
+  for (const [raw, expected] of [
+    ['C:\\Users\\Demo\\custom-skills\\', 'c:/Users/Demo/custom-skills'],
+    ['D:\\', 'd:/'],
+    ['/', '/'],
+    ['\\\\server\\share\\skills\\', '//server/share/skills'],
+  ] as const) {
+    assert.equal(normalizePathKey(raw), expected)
+    assert.equal(normalizePathKey(expected), expected)
+  }
+  assert.equal(
+    transcriptSkillContextKey({ customSkillRoots: ['', '   ', 'C:\\Users\\Demo\\custom-skills\\', '/opt/demo/custom-skills/'] }),
+    transcriptSkillContextKey({ customSkillRoots: ['c:/Users/Demo/custom-skills', '/opt/demo/custom-skills'] }),
+  )
+
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-roots-'))
+  try {
+    const cacheDir = join(root, 'cache')
+    const wsDir = join(root, 'ws')
+    await mkdir(join(wsDir, '.agents'), { recursive: true })
+    await writeFile(
+      join(wsDir, '.agents', 'skills.json'),
+      JSON.stringify({ entries: [{ path: 'D:\\' }, { path: '/' }, { path: '\\\\server\\share\\skills\\' }] }),
+    )
+    const transcript = join(root, 'transcript.jsonl')
+    const lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-03T00:00:00Z' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T00:00:01Z',
+        input_tokens: 100,
+        output_tokens: 20,
+        tool_calls: [
+          { name: 'read_file', args: { Path: 'C:\\Users\\Demo\\custom-skills\\win-skill\\SKILL.md' } },
+          { name: 'read_file', args: { Path: '/opt/demo/custom-skills/posix-skill/SKILL.md' } },
+          { name: 'read_file', args: { Path: 'D:\\top-skill\\SKILL.md' } },
+          { name: 'read_file', args: { Path: '\\\\server\\share\\skills\\unc-skill\\SKILL.md' } },
+          { name: 'read_file', args: { Path: '/posix-root-skill/SKILL.md' } },
+          { name: 'read_file', args: { Path: join(process.cwd(), 'cwd-unrelated', 'SKILL.md') } },
+          { name: 'read_file', args: { Path: 'D:\\SKILL.md' } },
+        ],
+      }),
+    ]
+    await writeFile(transcript, lines.join('\n') + '\n', 'utf8')
+
+    const rawRoots = ['', '   ', 'C:\\Users\\Demo\\custom-skills\\', '/opt/demo/custom-skills/', 'D:\\', '\\\\server\\share\\skills\\']
+    const s1 = await readTranscriptState(transcript, join(cacheDir, 'direct'), { customSkillRoots: rawRoots })
+    assert.equal(s1.counts.skills, 4)
+
+    const s2 = await readTranscriptState(transcript, join(cacheDir, 'resolver'), {
+      resolveSkillRoots: async () => rawRoots,
+    })
+    assert.equal(s2.counts.skills, 4)
+
+    const s3 = await readTranscriptState(transcript, join(cacheDir, 'manifest-direct'), { cwd: wsDir, projectDir: wsDir })
+    assert.equal(s3.counts.skills, 3)
+
+    const s4 = await readTranscriptState(transcript, join(cacheDir, 'manifest-resolver'), {
+      cwd: wsDir,
+      projectDir: wsDir,
+      resolveSkillRoots: () => collectDeclaredSkillRoots({ cwd: wsDir, projectDir: wsDir }),
+    })
+    assert.equal(s4.counts.skills, 3)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

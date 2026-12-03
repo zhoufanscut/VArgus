@@ -109,7 +109,7 @@ function isWindowsAbs(raw: string): boolean {
 }
 
 function toSlashKey(path: string): string {
-  if (isWindowsAbs(path) || process.platform === 'win32') {
+  if (isWindowsAbs(path) || /^\/\/[^\\/]+[\\/][^\\/]+/.test(path) || process.platform === 'win32') {
     const normalized = win32.normalize(path).replaceAll('\\', '/')
     return /^[A-Za-z]:\//.test(normalized)
       ? normalized[0]!.toLowerCase() + normalized.slice(1)
@@ -119,6 +119,7 @@ function toSlashKey(path: string): string {
 }
 
 export function normalizePathKey(path: string): string {
+  if (!path.trim()) return ''
   const slash = toSlashKey(path)
   if (slash === '/' || /^[A-Za-z]:\/$/.test(slash)) return slash
   return slash.replace(/\/+$/, '')
@@ -136,7 +137,7 @@ export function transcriptSkillContextKey(context: TranscriptReadContext): strin
   const rawAppData = context.appDataDir ? normalizePathKey(context.appDataDir) : ''
   const customAppData = rawAppData && !STANDARD_APP_DATA_DIR.test(rawAppData) ? rawAppData : ''
   const customRoots = context.customSkillRoots !== undefined
-    ? [...new Set(context.customSkillRoots.map(normalizePathKey))].sort()
+    ? [...new Set(context.customSkillRoots.map(normalizePathKey).filter(Boolean))].sort()
     : null
   return JSON.stringify([cwd, projectDir, workspaceDirs, home, customAppData, customRoots])
 }
@@ -329,7 +330,10 @@ export async function collectDeclaredSkillRoots(context: TranscriptReadContext):
     for (const entry of parsed.entries ?? []) {
       if (typeof entry?.path === 'string' && entry.path.trim()) {
         const dir = await resolveEntry(entry.path.trim(), false)
-        if (dir) roots.add(dir.replace(/\/+$/, ''))
+        if (dir) {
+          const normalized = normalizePathKey(dir)
+          if (normalized) roots.add(normalized)
+        }
       }
     }
   }
@@ -375,7 +379,7 @@ function isSkillPath(normalizedPath: string, customRoots: readonly string[], app
     }
   }
   for (const root of customRoots) {
-    const prefix = `${root}/`
+    const prefix = root.endsWith('/') ? root : `${root}/`
     if (normalizedPath.startsWith(prefix)) {
       const rest = normalizedPath.slice(prefix.length)
       if (/^[^/]+\/SKILL\.md$/.test(rest)) return true
@@ -745,8 +749,9 @@ export async function readTranscriptState(
     // Preserve epoch across context-only or cache-version replays when the underlying
     // transcript bytes have not rewound so rate tracking stays intact.
     const epoch = sameBytes && cached ? cached.epoch : randomBytes(8).toString('hex')
-    const customSkillRoots = context.customSkillRoots
+    const rawSkillRoots = context.customSkillRoots
       ?? (context.resolveSkillRoots ? await context.resolveSkillRoots() : await collectDeclaredSkillRoots(context))
+    const customSkillRoots = rawSkillRoots.map(normalizePathKey).filter(Boolean)
     const initialSubagents = new Map<string, readonly string[] | undefined>()
     if (canResume && cached) {
       for (const spawn of cached.subagents) mergeSpawnedSubagent(initialSubagents, spawn)
