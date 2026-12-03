@@ -599,3 +599,37 @@ test('real tmux: attach ignores >1 MiB unrelated pane option and leaves layout u
     }
   }
 })
+
+test('real tmux: failed attach in a second window reconciles its status height while preserving the first owner', { timeout: 15000 }, async () => {
+  const r = await rig()
+  const first = new TmuxOutput(r.socket, r.pane, r.root)
+  let second: TmuxOutput | undefined
+  try {
+    await first.attach()
+    await first.update('WINDOW_A_ROW', 100)
+    const ownerA = await r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_owner')
+
+    const paneB = await r.run('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 'test', 'sleep 120')
+    await r.run('select-window', '-t', paneB)
+    assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+
+    await r.run('set-hook', '-g', 'after-set-option',
+      'if-shell -F "#{==:#{status},2}" "set-hook -gu after-set-option ; select-pane -t %999"')
+
+    second = new TmuxOutput(r.socket, paneB, r.root)
+    await assert.rejects(second.attach(), /can't find pane: %999/)
+
+    assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+    await assert.rejects(r.run('show-options', '-p', '-v', '-t', paneB, '@vargus_owner'))
+    assert.equal(await r.run('show-options', '-p', '-v', '-t', r.pane, '@vargus_owner'), ownerA)
+    assert.match(await r.run('display-message', '-p', '-t', r.pane, '#{@vargus_line}'), /WINDOW_A_ROW/)
+
+    await r.run('select-window', '-t', r.pane)
+    assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), '2')
+    assert.match(await r.run('display-message', '-p', '-t', 'test', '#{E:status-format[0]}'), /WINDOW_A_ROW/)
+  } finally {
+    await second?.detach()
+    await first.detach()
+    await r.close()
+  }
+})

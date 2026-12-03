@@ -813,6 +813,7 @@ export class TmuxOutput {
           // Retain an ownerless recovery record if restoration itself fails.
           await this.save(state)
           if (!state.owners.length) await this.restore(state)
+          else await this.selectRows(state)
         }
         throw error
       }
