@@ -476,10 +476,11 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
     update(event, ctx)
   })
   pi.on('thinking_level_select', update)
-  pi.on('tool_execution_end', (_event, ctx) => {
+  pi.on('tool_execution_end', (event, ctx) => {
     if (!active) return
     active.ctx = ctx
-    active.update({ forceVcs: true, forceSubagents: true })
+    const tool = asRecord(event)?.toolName
+    active.update({ forceVcs: tool !== 'read' && tool !== 'grep', forceSubagents: true })
   })
   pi.registerCommand('vargus', {
     description: 'VArgus: on, off, status, or config JSON (saved in this session)',

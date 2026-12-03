@@ -1066,3 +1066,45 @@ test('OmoSubagents preserves snapshot identity on unchanged scans', async t => {
   const snap2 = await reader.refresh(project, 's1', 102_000, true)
   assert.equal(snap2, snap1)
 })
+
+test('OmoSubagents handles multi-chunk (>128 KiB) child JSONL with split UTF-8 across 64 KiB and partial appends', async t => {
+  const root = await makeTempRoot(t, 'vargus-omo-sub-long-')
+  const home = join(root, 'home')
+  const agentDir = join(root, 'agent')
+  const project = join(root, 'proj')
+  await mkdir(home, { recursive: true })
+  await mkdir(project, { recursive: true })
+
+  const stateDir = join(agentDir, 'projects', projectStateKey(project), 'senpi-task')
+  await writeTask(stateDir, 'st_00000001', { parent_session_id: 'root', root_session_id: 'root', status: 'running' })
+
+  const prefix = '{"id":"r1","type":"message","timestamp":"","message":{"role":"toolResult","toolName":"task","details":{"mode":"spawn","task_id":"st_00000002","status":"completed","skills":{"resolved":["'
+  const suffix = `"],"missing":[]},"extra":"${'x'.repeat(70 * 1024)}"}}}`
+  const padLen = 65536 - Buffer.byteLength(prefix, 'utf8') - 1
+  assert.ok(padLen > 0)
+  const skillName = 'a'.repeat(padLen) + '中文'
+  const line1 = Buffer.from(prefix + skillName + suffix + '\n', 'utf8')
+  assert.equal(line1[65535], 0xe4)
+  assert.equal(line1[65536], 0xb8)
+  assert.equal(line1[65537], 0xad)
+  const line2 = Buffer.from(assistantLine({ id: 'a1', input: 300, output: 120 }), 'utf8')
+
+  const jsonlPath = await writeChildJsonl(stateDir, 'st_00000001', '001.jsonl', line1.subarray(0, 65536))
+  t.mock.method(Date, 'now', () => 0)
+  const reader = new OmoSubagents({ env: { HOME: home, OMO_CODING_AGENT_DIR: agentDir }, accountHomeDir: home })
+
+  const snap1 = await reader.refresh(project, 'root', 10_000, true)
+  assert.equal(snap1.tokens, 0)
+  assert.equal(snap1.skills.size, 0)
+
+  await appendFile(jsonlPath, Buffer.concat([line1.subarray(65536), line2]))
+  const snap2 = await reader.refresh(project, 'root', 12_000, true)
+  assert.equal(snap2.tokens, 420)
+  assert.deepEqual([...(snap2.skills.get('st_00000002') ?? [])], [skillName])
+
+  // Repeat poll contributes exactly once.
+  const snap3 = await reader.refresh(project, 'root', 15_000, true)
+  assert.equal(snap3, snap2)
+  assert.equal(snap3.tokens, 420)
+  assert.deepEqual([...(snap3.skills.get('st_00000002') ?? [])], [skillName])
+})

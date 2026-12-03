@@ -1,11 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { appendFile, mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import vargus, { type OmoApi } from '../../src/hosts/omo/register.ts'
 import { collectOmoAgents, collectOmoSubagentSkills } from '../../src/hosts/omo/collect.ts'
 import { OmoSubagents, projectStateKey } from '../../src/hosts/omo/subagents.ts'
+import { OmoVcs } from '../../src/hosts/omo/vcs.ts'
 import type { HistoryReducer, SessionEntry } from '../../src/hosts/omo/contracts.ts'
 import { makeTheme } from '../../src/theme/index.ts'
 import { host } from './omo-host.mts'
@@ -1307,5 +1310,136 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
     assert.match(rendered, /🤖1 ⚡1|A:1 S:1/)
   } finally {
     handlers.get('session_shutdown')?.({}, ctx)
+  }
+})
+
+test('OmO tool_execution_end defers read and grep VCS refreshes to the regular poll while forcing other tools and subagents', t => {
+  const vcsForces: boolean[] = []
+  const subForces: boolean[] = []
+  t.mock.method(OmoVcs.prototype, 'refresh', async function (this: OmoVcs, _cwd: string, _now?: number, force = false) {
+    vcsForces.push(force)
+    return this.values
+  })
+  t.mock.method(OmoSubagents.prototype, 'refresh', async function (this: OmoSubagents, _cwd: string, _sessionId: string, _now?: number, force = false) {
+    subForces.push(force)
+    return this.snapshot
+  })
+
+  const h = host('tui', '/repo', {
+    options: { repo: true, branch: true, status: true, includeSubagents: true },
+  })
+  h.load()
+  h.event('session_start')
+  try {
+    vcsForces.length = 0
+    subForces.length = 0
+    h.event('tool_execution_end', { toolName: 'read' })
+    h.event('tool_execution_end', { toolName: 'grep' })
+    h.event('tool_execution_end', { toolName: 'edit' })
+    h.event('tool_execution_end', { toolName: 'custom_unknown_tool' })
+    h.event('tool_execution_end', {})
+    h.event('tool_execution_end', undefined)
+    assert.deepEqual(vcsForces, [false, false, true, true, true, true])
+    assert.deepEqual(subForces, [true, true, true, true, true, true])
+  } finally {
+    h.event('session_shutdown')
+  }
+})
+
+test('OmO real Git integration skips forced VCS scans on read/grep, refreshes on edit, and picks up external changes on regular poll', async t => {
+  const exec = promisify(execFile)
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-entry-vcs-'))
+  const home = join(dir, 'home')
+  const agentDir = join(dir, 'agent')
+  const repoDir = join(dir, 'repo')
+  const savedHome = process.env.HOME
+  const savedAgentDir = process.env.OMO_CODING_AGENT_DIR
+  const savedNoColor = process.env.NO_COLOR
+  const hadHome = 'HOME' in process.env
+  const hadAgentDir = 'OMO_CODING_AGENT_DIR' in process.env
+  const hadNoColor = 'NO_COLOR' in process.env
+  t.after(async () => {
+    if (hadHome) process.env.HOME = savedHome
+    else delete process.env.HOME
+    if (hadAgentDir) process.env.OMO_CODING_AGENT_DIR = savedAgentDir
+    else delete process.env.OMO_CODING_AGENT_DIR
+    if (hadNoColor) process.env.NO_COLOR = savedNoColor
+    else delete process.env.NO_COLOR
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await mkdir(home, { recursive: true })
+  await mkdir(repoDir, { recursive: true })
+  process.env.HOME = home
+  process.env.OMO_CODING_AGENT_DIR = agentDir
+  process.env.NO_COLOR = '1'
+
+  const git = (args: string[]) => exec('git', args, {
+    cwd: repoDir,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  })
+  await git(['init', '-b', 'main'])
+  await git(['remote', 'add', 'origin', 'https://example.com/demo.git'])
+  await writeFile(join(repoDir, 'tracked.txt'), 'one\n')
+  await git(['add', '.'])
+  await git(['commit', '-m', 'init'])
+
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  let onRender: (() => void) | undefined
+  const h = host('tui', repoDir, {
+    options: { repo: true, branch: true, status: true, includeSubagents: false },
+    onRender: () => onRender?.(),
+  })
+  const lineText = () => h.row?.render(200).join('') ?? ''
+  const waitForLine = (pattern: RegExp) => new Promise<string>((resolveWait, rejectWait) => {
+    const check = () => {
+      const current = lineText()
+      if (pattern.test(current)) {
+        clearTimeout(timeout)
+        onRender = undefined
+        resolveWait(current)
+      }
+    }
+    const timeout = setTimeout(() => {
+      onRender = undefined
+      rejectWait(new Error(`Timed out waiting for ${pattern}; got: ${lineText()}`))
+    }, 3000)
+    onRender = check
+    check()
+  })
+
+  h.load()
+  h.event('session_start')
+  try {
+    await waitForLine(/repo:demo.*branch:main/)
+    await writeFile(join(repoDir, 'tracked.txt'), 'two\n')
+
+    now += 450
+    h.event('tool_execution_end', { toolName: 'read' })
+    await new Promise(resolveTick => setTimeout(resolveTick, 40))
+    assert.doesNotMatch(lineText(), /!1/)
+
+    now += 450
+    h.event('tool_execution_end', { toolName: 'grep' })
+    await new Promise(resolveTick => setTimeout(resolveTick, 40))
+    assert.doesNotMatch(lineText(), /!1/)
+
+    now += 450
+    h.event('tool_execution_end', { toolName: 'edit' })
+    await waitForLine(/!1/)
+
+    await writeFile(join(repoDir, 'external.txt'), 'new\n')
+    now += 5000
+    h.event('thinking_level_select')
+    await waitForLine(/!1 \?1/)
+  } finally {
+    h.event('session_shutdown')
   }
 })

@@ -507,7 +507,7 @@ export class RolloutReader {
               const buf = chunk as Buffer
               decompressedBytes += buf.length
               this.pending += this.decoder.decode(buf, { stream: true })
-              tryDrain()
+              if (buf.includes(0x0a)) tryDrain()
             }
           } finally {
             source.on('error', () => {})
@@ -549,13 +549,14 @@ export class RolloutReader {
       }
       this.drainPending()
       if (size > this.offset) {
-        const buffer = Buffer.alloc(64 * 1024)
+        const buffer = Buffer.allocUnsafe(64 * 1024)
         for (;;) {
           const { bytesRead } = await file.read(buffer, 0, buffer.length, this.offset)
           if (!bytesRead) break
           this.offset += bytesRead
-          this.pending += this.decoder.decode(buffer.subarray(0, bytesRead), { stream: true })
-          this.drainPending()
+          const chunk = buffer.subarray(0, bytesRead)
+          this.pending += this.decoder.decode(chunk, { stream: true })
+          if (chunk.includes(0x0a)) this.drainPending()
         }
       }
     } finally { await file.close() }

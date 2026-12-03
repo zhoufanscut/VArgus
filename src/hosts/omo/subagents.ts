@@ -419,7 +419,7 @@ type JsonlFileState = {
   ino: number
   size: number
   offset: number
-  carry: Buffer
+  carry: Buffer[]
   lineIndex: number
   state: OmoHistory
 }
@@ -766,7 +766,7 @@ export class OmoSubagents {
       }
       const entry: JsonlFileState = existing && existing.ino === fdStat.ino && fdStat.size >= existing.offset
         ? existing
-        : { ino: fdStat.ino, size: 0, offset: 0, carry: Buffer.alloc(0), lineIndex: 0, state: createOmoHistory() }
+        : { ino: fdStat.ino, size: 0, offset: 0, carry: [], lineIndex: 0, state: createOmoHistory() }
 
       const buf = Buffer.allocUnsafe(CHUNK_BYTES)
       for (;;) {
@@ -775,14 +775,20 @@ export class OmoSubagents {
         if (bytesRead === 0) break
         entry.offset += bytesRead
         const chunk = buf.subarray(0, bytesRead)
-        const combined = entry.carry.length > 0 ? Buffer.concat([entry.carry, chunk]) : chunk
-        let lineStart = 0
-        for (let i = 0; i < combined.length; i++) {
-          if (combined[i] !== 0x0a) continue
-          consumeJsonlLine(entry, combined.subarray(lineStart, i))
-          lineStart = i + 1
+        let start = 0
+        for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, start)) {
+          const tail = chunk.subarray(start, nl)
+          if (entry.carry.length) {
+            if (tail.length) entry.carry.push(tail)
+            const line = entry.carry.length === 1 ? entry.carry[0]! : Buffer.concat(entry.carry)
+            entry.carry = []
+            consumeJsonlLine(entry, line)
+          } else {
+            consumeJsonlLine(entry, tail)
+          }
+          start = nl + 1
         }
-        entry.carry = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0)
+        if (start < chunk.length) entry.carry.push(Buffer.from(chunk.subarray(start)))
       }
       entry.size = entry.offset
       this.fileCache.set(filePath, entry)

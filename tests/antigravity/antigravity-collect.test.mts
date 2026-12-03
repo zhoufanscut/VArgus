@@ -558,4 +558,52 @@ test('parseTerminalWidth floors positive finite numbers >= 1 and rejects sub-1, 
   assert.equal(collectAntigravityPayload({ terminal_width: 20.7 }).core.columns, 20)
 })
 
+test('readTranscriptState handles multi-chunk (>512 KiB) records with split UTF-8 across 256 KiB and partial resumes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-long-'))
+  try {
+    const cacheDir = join(root, 'cache')
+    const skillRoot = join(root, 'skills')
+    const transcript = join(root, 'transcript.jsonl')
+    const line1 = Buffer.from(JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-03T00:00:00Z' }) + '\n', 'utf8')
+    const prefix = `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-03T00:00:01Z","input_tokens":400,"output_tokens":75,"tool_calls":[{"name":"read_file","args":{"Path":${JSON.stringify(skillRoot + '/')}`
+    // JSON.stringify(skillRoot + '/') ends with `"`, so strip the closing quote to keep building the string value.
+    const openPrefix = prefix.slice(0, -1)
+    const suffix = `/SKILL.md"}}],"content":"${'x'.repeat(270 * 1024)}"}\n`
+    const chunkBytes = 256 * 1024
+    const padLen = chunkBytes - line1.length - Buffer.byteLength(openPrefix, 'utf8') - 1
+    assert.ok(padLen > 0)
+    const line2 = Buffer.from(openPrefix + 'a'.repeat(padLen) + '中文' + suffix, 'utf8')
+    const line3 = Buffer.from(JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T00:00:02Z', input_tokens: 20, output_tokens: 5 }) + '\n', 'utf8')
+
+    const prefixBuf = Buffer.concat([line1, line2])
+    assert.equal(prefixBuf[chunkBytes - 1], 0xe4)
+    assert.equal(prefixBuf[chunkBytes], 0xb8)
+    assert.equal(prefixBuf[chunkBytes + 1], 0xad)
+
+    await writeFile(transcript, prefixBuf.subarray(0, chunkBytes))
+    const ctx = { customSkillRoots: [skillRoot] }
+    const s1 = await readTranscriptState(transcript, cacheDir, ctx)
+    assert.equal(s1.committedBytes, line1.length)
+    assert.equal(s1.counts.tokens, 0)
+    assert.equal(s1.counts.skills, 0)
+
+    await appendFile(transcript, Buffer.concat([prefixBuf.subarray(chunkBytes), line3.subarray(0, 20)]))
+    const s2 = await readTranscriptState(transcript, cacheDir, ctx)
+    assert.equal(s2.committedBytes, line1.length + line2.length)
+    assert.equal(s2.counts.tokens, 475)
+    assert.equal(s2.counts.skills, 1)
+
+    await appendFile(transcript, line3.subarray(20))
+    const s3 = await readTranscriptState(transcript, cacheDir, ctx)
+    assert.equal(s3.committedBytes, line1.length + line2.length + line3.length)
+    assert.equal(s3.counts.tokens, 500)
+    assert.equal(s3.counts.skills, 1)
+
+    const s4 = await readTranscriptState(transcript, cacheDir, ctx)
+    assert.deepEqual(s4.counts, s3.counts)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 

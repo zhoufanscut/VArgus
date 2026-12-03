@@ -1141,3 +1141,82 @@ test('codexRead fails fast when codex is absent and waits for forced shutdown on
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('RolloutReader handles multi-chunk (>128 KiB) plain records with split UTF-8 across 64 KiB and partial appends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-rollout-long-plain-'))
+  try {
+    const file = join(dir, 'long.jsonl')
+    const metaBytes = Buffer.from(JSON.stringify(meta) + '\n', 'utf8')
+    const prefix = '{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"low","cwd":"/repo/'
+    const suffix = `/long","extra":"${'x'.repeat(70 * 1024)}"}}`
+    const padLen = 65536 - metaBytes.length - Buffer.byteLength(prefix, 'utf8') - 1
+    assert.ok(padLen > 0)
+    const longLine = Buffer.from(prefix + 'a'.repeat(padLen) + '中文' + suffix + '\n', 'utf8')
+    const combined = Buffer.concat([metaBytes, longLine])
+    assert.equal(combined[65535], 0xe4)
+    assert.equal(combined[65536], 0xb8)
+    assert.equal(combined[65537], 0xad)
+
+    await writeFile(file, combined.subarray(0, 65536))
+    const reader = new RolloutReader(file, 'thread-a', '/repo', dir)
+    await reader.poll(false)
+    assert.equal(reader.collector.snapshot()!.core.cwd, '/repo')
+    assert.equal(reader.collector.snapshot()!.session.counts.tokens, 0)
+
+    await appendFile(file, Buffer.concat([combined.subarray(65536), Buffer.from(JSON.stringify(count) + '\n', 'utf8')]))
+    await reader.poll(false)
+    assert.equal(reader.collector.snapshot()!.core.cwd, `/repo/${'a'.repeat(padLen)}中文/long`)
+    assert.equal(reader.collector.snapshot()!.session.counts.tokens, 3201)
+
+    await reader.poll(false)
+    assert.equal(reader.collector.snapshot()!.session.counts.tokens, 3201)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('RolloutReader handles multi-chunk .jsonl.zst records with split UTF-8, no trailing newline, caching, and latched replacement', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-rollout-long-zst-'))
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const file = join(dir, 'long.jsonl.zst')
+    const head = Buffer.from(JSON.stringify(meta) + '\n' + JSON.stringify(count) + '\n', 'utf8')
+    const prefix = '{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"low","cwd":"/repo/'
+    const suffix = `/zst","extra":"${'x'.repeat(70 * 1024)}"}}`
+    const padLen = 65536 - head.length - Buffer.byteLength(prefix, 'utf8') - 1
+    assert.ok(padLen > 0)
+    // Omit trailing newline on the final record so flushTrailing handles it.
+    const tail = Buffer.from(prefix + 'a'.repeat(padLen) + '中文' + suffix, 'utf8')
+    const combined = Buffer.concat([head, tail])
+    assert.equal(combined[65535], 0xe4)
+    await writeFile(file, zlib.zstdCompressSync(combined))
+
+    const reader = new RolloutReader(file, 'thread-a', '/repo', dir)
+    const before = decompressCalls
+    await reader.poll(false)
+    assert.equal(decompressCalls, before + 1)
+    assert.equal(reader.collector.snapshot()!.core.cwd, `/repo/${'a'.repeat(padLen)}中文/zst`)
+    assert.equal(reader.collector.snapshot()!.session.counts.tokens, 3201)
+
+    // Repeat poll on unchanged file uses cached readings without another decompression.
+    await reader.poll(false)
+    assert.equal(decompressCalls, before + 1)
+    assert.equal(reader.collector.snapshot()!.session.counts.tokens, 3201)
+
+    // Appending a second zstd frame changes size/mtimeMs and latches replacement error.
+    await appendFile(file, zlib.zstdCompressSync(Buffer.from('\n' + JSON.stringify(count) + '\n', 'utf8')))
+    await assert.rejects(reader.poll(false), /replaced/)
+    assert.equal(reader.attributable, false)
+    await assert.rejects(reader.poll(false), /replaced/)
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

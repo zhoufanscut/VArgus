@@ -381,8 +381,9 @@ ignored. The folder fragment keeps the session's working directory.
 
 Hosts gate polling on the repository, branch and status switches. They poll
 on a five-second baseline and hold off a slow walk by ten times its duration.
-Claude, OmO and Antigravity can request earlier work after relevant tools
-subject to that hold. A directory or worktree change invalidates old readings.
+Claude, OmO (excluding `read` and `grep` tool completions) and Antigravity can
+request earlier work after relevant tools subject to that hold. A directory or
+worktree change invalidates old readings.
 All four hosts fall back to local SVN XML in a working copy outside Git (Git
 wins ties when nested), counting property as well as item status across the
 four local marks (`✗`, `+`, `!`, `?`):
@@ -478,8 +479,9 @@ the footer are separate checks.
 
 ### Codex saved-log collector
 
-Each visible thread has a JSONL reader and collector. The reader keeps partial
-UTF-8 and incomplete records between polls. It uses the saved
+Each visible thread has a JSONL reader and collector. The reader gates line
+scanning on newline arrival per chunk and keeps partial UTF-8 and incomplete
+records between polls. It uses the saved
 `subagent_history_start_ordinal` in paginated child histories to skip inherited
 activity while retaining inherited skill catalogs for later reads. A
 paginated reader with a valid boundary stops if a later ordinal is invalid, and
@@ -804,14 +806,18 @@ directory and task store (clearing them on `/reload`, `/resume`, or `/vargus`
 remounts). When OmO expires a record, its provisional receipts stay excluded. A
 new record for the same task ID can revise the counts for its own run.
 Child JSONLs are read
-incrementally with raw-`Buffer` line carry so multi-byte UTF-8 and partial lines
-are never split, resetting from offset 0 on inode change or shrink and pruning
+incrementally with chunk-buffered `Buffer` line carry so multi-byte UTF-8 and
+partial lines are never split or repeatedly copied across chunks, resetting from
+offset 0 on inode change or shrink and pruning
 removed/expunged caches. Polling uses a 1-second floor when any matched task is
 non-terminal (`pending`, `running` or `paused`) or forced (`message_end`,
 `tool_execution_end`), a 5-second idle floor when all matched children are
 terminal, and a 10x slow-scan holdoff, preserving the previous snapshot
 reference on unchanged scans so throttled or unchanged refreshes skip redundant
-redraws (matching VCS and Kimi). At render time, registration reconciles
+redraws (matching VCS and Kimi). On `tool_execution_end`, `read` and `grep`
+completions defer VCS refreshes to the regular 5-second poll in both Git and SVN
+workspaces, while other tools request an early VCS refresh subject to the 10x
+slow-scan hold. At render time, registration reconciles
 main provisional spawn receipts against `refusedTasks`, folds
 subagent tokens, tools and explicitly resolved child task skills (set union of
 `(task_id, skill_name)` pairs across reconciled main-session and child-JSONL
@@ -874,9 +880,11 @@ the displayed five-hour and weekly windows.
 
 [Transcript lookup](src/hosts/antigravity/transcript.ts) scopes supplied paths
 to a normalized `brain/<id>` segment and has a CLI-directory fallback for
-paths reported under the IDE directory. Replay tracks a byte offset (cache
-version 5) together with a normalized workspace/skill-context fingerprint
-(`skillContextKey`), upgrading older v3/v4 caches on read and replaying when
+paths reported under the IDE directory. Replay tracks a byte
+offset (cache version 5) together with a normalized workspace/skill-context
+fingerprint (`skillContextKey`), advancing through complete newline-delimited
+records across chunks with buffered partial-line carry, upgrading older v3/v4
+caches on read and replaying when
 evaluated under a different workspace so a child transcript cached under one
 workspace cannot poison another while preserving `epoch` when underlying bytes
 have not changed. It restarts from byte 0 with a new `epoch` when the file

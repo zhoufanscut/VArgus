@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import vargus, { type OmoApi } from '../../src/hosts/omo/register.ts'
 import type { SessionEntry } from '../../src/hosts/omo/contracts.ts'
-export function host(mode = 'tui', cwd = '/repo') {
+export function host(
+  mode = 'tui',
+  cwd = '/repo',
+  opts?: { options?: Record<string, unknown>; onRender?: () => void },
+) {
   const entries: SessionEntry[] = []
   const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
@@ -21,13 +25,13 @@ export function host(mode = 'tui', cwd = '/repo') {
     },
     ui: {
       setFooter(factory) { footerHidden = factory !== undefined },
-      setWidget(_key, factory) { row = factory?.({ requestRender() {} }) },
+      setWidget(_key, factory) { row = factory?.({ requestRender() { opts?.onRender?.() } }) },
       notify() {},
     },
   }
-  // Disable Git for this UI lifecycle test; the real-repository suite owns Git.
+  // Disable Git by default for UI lifecycle tests; callers can opt in explicitly.
   entries.push({ id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
-    data: { enabled: true, options: { repo: false, branch: false, status: false } } })
+    data: { enabled: true, options: opts?.options ?? { repo: false, branch: false, status: false } } })
   const api: OmoApi = {
     on(name, handler) { handlers.set(name, handler); return () => handlers.delete(name) },
     getSubscriptionLimits: () => [],

@@ -771,7 +771,7 @@ export async function readTranscriptState(
 
     let readOffset = canResume && cached ? cached.size : 0
     let committedOffset = readOffset
-    let carry: Buffer = Buffer.alloc(0)
+    const carry: Buffer[] = []
     const buffer = Buffer.allocUnsafe(CHUNK_BYTES)
 
     while (readOffset < info.size) {
@@ -779,16 +779,19 @@ export async function readTranscriptState(
       const { bytesRead } = await handle.read(buffer, 0, toRead, readOffset)
       if (bytesRead <= 0) break
       readOffset += bytesRead
-      const chunk = carry.length > 0
-        ? Buffer.concat([carry, buffer.subarray(0, bytesRead)])
-        : buffer.subarray(0, bytesRead)
+      const chunk = buffer.subarray(0, bytesRead)
 
       let lineStart = 0
       for (;;) {
         const nl = chunk.indexOf(0x0a, lineStart)
         if (nl < 0) break
-        const lineBytes = chunk.subarray(lineStart, nl)
-        committedOffset += (nl - lineStart) + 1
+        let lineBytes: Buffer = chunk.subarray(lineStart, nl)
+        if (carry.length) {
+          if (lineBytes.length) carry.push(lineBytes)
+          lineBytes = carry.length === 1 ? carry[0]! : Buffer.concat(carry)
+          carry.length = 0
+        }
+        committedOffset += lineBytes.length + 1
         lineStart = nl + 1
         const text = lineBytes.toString('utf8').trim()
         if (!text) continue
@@ -798,7 +801,7 @@ export async function readTranscriptState(
           // skip malformed line
         }
       }
-      carry = lineStart < chunk.length ? Buffer.from(chunk.subarray(lineStart)) : Buffer.alloc(0)
+      if (lineStart < chunk.length) carry.push(Buffer.from(chunk.subarray(lineStart)))
     }
 
     const tailHash = await hashWindowAt(handle, committedOffset)
