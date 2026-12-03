@@ -647,11 +647,15 @@ On POSIX, `PaneInput.snapshot()` also captures `#{window_width}` and the worker
 applies the same 500 ms steady-state polling (once the active view's footer is
 suppressed) and 3 s unchanged-update skipping (clamped to keep renewals within
 `REFRESH_GRACE_MS`), while `TmuxOutput` batches POSIX setup, client refreshes,
-and `clearOwner` writes into single `;`-separated invocations, appends
-`list-clients` to POSIX `update()` pane-option writes (still listing and
-refreshing attached clients when no options changed), and lists pane-local
-option names once in `attach()` before fetching raw `-v` values only for
-present overrides. Each successful row update publishes a pane-local deadline five seconds ahead,
+and `clearOwner` writes into single `;`-separated invocations, appends a
+uniquely prefixed `list-clients` query to POSIX `update()` pane-option writes
+(parsing only those prefixed records so option-hook stdout is ignored, while
+still listing and refreshing attached clients when no options changed), and
+queries only the five VArgus pane-local option names (`@vargus_line` and
+freshness options) via one batched `show-options -p -q` invocation in
+`attach()` before modifying the session layout, fetching raw `-v` values only
+for present overrides and rolling back the session layout if a post-layout
+attach step fails. Each successful row update publishes a pane-local deadline five seconds ahead,
 rounded up to the next Unix second, and a width-fitted stale row. The status
 format compares that deadline with the multiplexer’s clock on redraw. Held
 draft readings renew the deadline. A read error for the same identified view

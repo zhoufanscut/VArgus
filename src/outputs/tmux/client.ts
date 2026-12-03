@@ -623,7 +623,35 @@ export class TmuxOutput {
       if (state?.owners.some(owner => owner.pane === this.pane)) throw new Error('VArgus is already running in this pane.')
       let attachedWindowsKey = ''
       let attachedWindowCheckedAt = -Infinity
+      const paneTarget = this.paneTarget()
+      let posixSetupHandled = false
+      let posixStateMutated = false
       try {
+        this.owner.priorLine = undefined
+        this.owner.priorHeader = undefined
+        this.owner.priorFreshness = {}
+        if (process.platform !== 'win32') {
+          const queryArgs: string[] = []
+          for (const name of ['@vargus_line', ...freshnessOptions]) {
+            if (queryArgs.length) queryArgs.push(';')
+            queryArgs.push('show-options', '-p', '-q', '-t', paneTarget, name)
+          }
+          const paneOptions = new Set(
+            (await this.command(...queryArgs))
+              .split('\n')
+              .map(line => line.split(' ', 1)[0]!)
+              .filter(Boolean),
+          )
+          if (paneOptions.has('@vargus_line')) {
+            try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
+          }
+          for (const name of freshnessOptions) {
+            if (!paneOptions.has(name)) continue
+            try {
+              this.owner.priorFreshness[name] = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
+            } catch { /* no pane-local override */ }
+          }
+        }
         if (!state) {
           if (process.platform === 'win32') {
             const snap = await this.nativeOptionsSnapshot('full')
@@ -732,7 +760,9 @@ export class TmuxOutput {
             }
             state.applied = await this.local()
             await this.save(state)
+            posixStateMutated = true
           } catch (error) {
+            posixSetupHandled = true
             state.applied = await this.local()
             await this.save(state)
             await this.restore(state)
@@ -740,8 +770,6 @@ export class TmuxOutput {
           }
           }
         }
-        const paneTarget = this.paneTarget()
-        this.owner.priorFreshness = {}
         if (process.platform === 'win32') {
           // psmux 3.4.0 show-options -p emits unquoted pane-local options only.
           const paneOptions = parseOptionLines(await this.command('show-options', '-p', '-t', paneTarget), false)
@@ -751,26 +779,11 @@ export class TmuxOutput {
             const value = paneOptions.get(name)
             if (value) this.owner.priorFreshness[name] = value
           }
-        } else {
-          const paneOptions = new Set(
-            (await this.command('show-options', '-p', '-t', paneTarget))
-              .split('\n')
-              .map(line => line.split(' ', 1)[0]!)
-              .filter(Boolean),
-          )
-          if (paneOptions.has('@vargus_line')) {
-            try { this.owner.priorLine = await this.command('show-options', '-p', '-v', '-t', paneTarget, '@vargus_line') } catch { /* unset */ }
-          }
-          for (const name of freshnessOptions) {
-            if (!paneOptions.has(name)) continue
-            try {
-              this.owner.priorFreshness[name] = await this.command('show-options', '-p', '-v', '-t', paneTarget, name)
-            } catch { /* no pane-local override */ }
-          }
         }
         this.owner.inheritedMark = state.native?.base?.sharedMark
         state.owners.push(this.owner)
         await this.save(state)
+        posixStateMutated = true
         this.nativeBase = state.native?.base
         this.nativeWindowsKey = attachedWindowsKey
         this.nativeWindowCheckedAt = attachedWindowCheckedAt
@@ -786,6 +799,14 @@ export class TmuxOutput {
           this.nativeWindowsKey = ''
           this.nativeWindowCheckedAt = -Infinity
           this.nativeRows = undefined
+          this.published.clear()
+          await this.clearOwner(this.owner)
+          state.owners = state.owners.filter(owner => owner.token !== this.owner.token)
+          // Retain an ownerless recovery record if restoration itself fails.
+          await this.save(state)
+          if (!state.owners.length) await this.restore(state)
+        } else if (process.platform !== 'win32' && state && posixStateMutated && !posixSetupHandled) {
+          this.attached = false
           this.published.clear()
           await this.clearOwner(this.owner)
           state.owners = state.owners.filter(owner => owner.token !== this.owner.token)
@@ -859,9 +880,12 @@ export class TmuxOutput {
     changes.push({ pane: this.pane, option: '@vargus_clock', value: '%s' },
       { pane: this.pane, option: '@vargus_deadline', value: this.nativeBase ? '' : deadline },
       { pane: this.pane, option: '@vargus_header_deadline', value: this.nativeBase ? deadline : '' })
+    const clientPrefix = process.platform === 'win32'
+      ? ''
+      : `__vargus_client_${randomUUID().replaceAll('-', '').slice(0, 12)}__|`
     const listed = await this.publish(
       changes,
-      process.platform === 'win32' ? undefined : ['list-clients', '-t', this.session, '-F', '#{client_name}'],
+      clientPrefix ? ['list-clients', '-t', this.session, '-F', `${clientPrefix}#{client_name}`] : undefined,
     )
     if (process.platform === 'win32') {
       // Some psmux pane-targeted window routes omit the selection hook.
@@ -871,7 +895,10 @@ export class TmuxOutput {
       }
       return
     }
-    const clients = listed.split('\n').filter(Boolean)
+    const clients = listed.split('\n')
+      .filter(line => line.startsWith(clientPrefix))
+      .map(line => line.slice(clientPrefix.length))
+      .filter(Boolean)
     if (!clients.length) return
     const refreshArgs: string[] = []
     for (const client of clients) {

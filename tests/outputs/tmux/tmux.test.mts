@@ -402,7 +402,13 @@ test('real tmux: attach lists pane-local options once and restores empty, quoted
       const listCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && !args.includes('-v'))
       const valueCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && args.includes('-v'))
       assert.equal(listCalls.length, 1)
+      assert.deepEqual(
+        listCalls[0]!.join(' ').split(' ; '),
+        ['@vargus_line', '@vargus_clock', '@vargus_deadline', '@vargus_header_deadline', '@vargus_stale']
+          .map(name => `show-options -p -q -t ${r.pane} ${name}`),
+      )
       assert.equal(valueCalls.length, 0)
+      assert.equal(output.commands.length, 17)
 
       await output.update('active', 100)
       await output.detach()
@@ -435,6 +441,11 @@ test('real tmux: attach lists pane-local options once and restores empty, quoted
       const listCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && !args.includes('-v'))
       const valueCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && args.includes('-v'))
       assert.equal(listCalls.length, 1)
+      assert.deepEqual(
+        listCalls[0]!.join(' ').split(' ; '),
+        ['@vargus_line', '@vargus_clock', '@vargus_deadline', '@vargus_header_deadline', '@vargus_stale']
+          .map(name => `show-options -p -q -t ${r.pane} ${name}`),
+      )
       assert.deepEqual(valueCalls.map(args => args.at(-1)).sort(), ['@vargus_clock', '@vargus_line', '@vargus_stale'])
 
       await output.update('active', 100)
@@ -450,6 +461,140 @@ test('real tmux: attach lists pane-local options once and restores empty, quoted
       assert.equal(await r.run('show-options', '-v', '-t', 'test', '@vargus_header_deadline'), 'inherited-header')
     } finally {
       await output.detach()
+      await r.close()
+    }
+  }
+})
+
+test('real tmux: batched update ignores after-set-option hook output for detached and attached clients', { timeout: 15000 }, async t => {
+  const r = await rig()
+  const output = new RecordedTmuxOutput(r.socket, r.pane, r.root)
+  const clients: Array<{ close: () => Promise<void> }> = []
+  const nowMock = t.mock.method(Date, 'now', () => 1_700_000_000_000)
+  try {
+    await output.attach()
+    await r.run('set-hook', '-g', 'after-set-option', 'display-message -p fixture-option-changed')
+
+    output.commands.length = 0
+    await output.update('row one', 100)
+    assert.equal(output.commands.length, 1)
+    assert.equal(output.commands[0]![0], 'set-option')
+    const sepDetached = output.commands[0]!.lastIndexOf(';')
+    assert.ok(sepDetached > 0)
+    assert.equal(output.commands[0]![sepDetached + 1], 'list-clients')
+    const fmtDetached = output.commands[0]!.at(-1)!
+    assert.ok(fmtDetached.endsWith('#{client_name}') && fmtDetached.length > '#{client_name}'.length)
+    assert.match(await r.run('display-message', '-p', '-t', r.pane, '#{@vargus_line}'), /row one/)
+
+    output.commands.length = 0
+    await output.update('row one', 100)
+    assert.equal(output.commands.length, 1)
+    assert.equal(output.commands[0]![0], 'list-clients')
+    assert.ok(!output.commands[0]!.includes('set-option'))
+
+    clients.push(await attachControlClient(r))
+
+    output.commands.length = 0
+    await output.update('row two', 100)
+    assert.equal(output.commands.length, 2)
+    assert.equal(output.commands[0]![0], 'set-option')
+    const sepAttached = output.commands[0]!.lastIndexOf(';')
+    assert.ok(sepAttached > 0)
+    assert.equal(output.commands[0]![sepAttached + 1], 'list-clients')
+    assert.equal(output.commands[1]![0], 'refresh-client')
+    assert.ok(output.commands[1]!.includes('-S'))
+    assert.ok(!output.commands[1]!.includes('fixture-option-changed'))
+    assert.match(await r.run('display-message', '-p', '-t', r.pane, '#{@vargus_line}'), /row two/)
+
+    output.commands.length = 0
+    await output.update('row two', 100)
+    assert.equal(output.commands.length, 2)
+    assert.equal(output.commands[0]![0], 'list-clients')
+    assert.ok(!output.commands[0]!.includes('set-option'))
+    assert.equal(output.commands[1]![0], 'refresh-client')
+    assert.ok(output.commands[1]!.includes('-S'))
+    assert.ok(!output.commands[1]!.includes('fixture-option-changed'))
+  } finally {
+    nowMock.mock.restore()
+    for (const client of clients) await client.close().catch(() => {})
+    await output.detach()
+    await r.close()
+  }
+})
+
+test('real tmux: attach ignores >1 MiB unrelated pane option and leaves layout untouched on snapshot or post-layout failure', { timeout: 15000 }, async () => {
+  // Sub-case A: >1 MiB unrelated pane-local option attaches in 17 invocations and restores cleanly.
+  {
+    const r = await rig()
+    const output = new RecordedTmuxOutput(r.socket, r.pane, r.root)
+    try {
+      const chunk = 'x'.repeat(12000)
+      for (let i = 0; i < 90; i++) {
+        await r.run('set-option', '-ap', '-t', r.pane, '@huge_unrelated', chunk)
+      }
+      const before = await r.run('show-options', '-t', 'test')
+      assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+
+      await output.attach()
+      const listCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && !args.includes('-v'))
+      const valueCalls = output.commands.filter(args => args[0] === 'show-options' && args.includes('-p') && args.includes('-v'))
+      assert.equal(listCalls.length, 1)
+      assert.equal(valueCalls.length, 0)
+      assert.equal(output.commands.length, 17)
+      assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), '2')
+
+      await output.update('active', 100)
+      assert.match(await r.run('display-message', '-p', '-t', r.pane, '#{@vargus_line}'), /active/)
+      await output.detach()
+
+      assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+      assert.equal(await r.run('show-options', '-t', 'test'), before)
+      const hugeValue = (await exec('tmux', ['-S', r.socket, 'show-options', '-p', '-v', '-t', r.pane, '@huge_unrelated'], {
+        env: nativeFixtureEnv(r.dir, { TMUX: '' }),
+        maxBuffer: 2 * 1024 * 1024,
+      })).stdout.replace(/\n$/, '')
+      assert.equal(hugeValue.length, 90 * 12000)
+    } finally {
+      await output.detach()
+      await r.close()
+    }
+  }
+
+  // Sub-case B: snapshot failure leaves layout untouched; post-layout failure restores layout.
+  {
+    const r = await rig()
+    class SnapshotFailOutput extends TmuxOutput {
+      override command(...args: string[]): Promise<string> {
+        if (args[0] === 'show-options' && args.includes('-p') && args.includes('-q')) {
+          return Promise.reject(new Error('CONTROLLED SNAPSHOT FAILURE'))
+        }
+        return super.command(...args)
+      }
+    }
+    class OwnerFailOutput extends TmuxOutput {
+      override command(...args: string[]): Promise<string> {
+        if (args[0] === 'set-option' && args.includes('@vargus_owner')) {
+          return Promise.reject(new Error('CONTROLLED OWNER FAILURE'))
+        }
+        return super.command(...args)
+      }
+    }
+    try {
+      const before = await r.run('show-options', '-t', 'test')
+      await assert.rejects(new SnapshotFailOutput(r.socket, r.pane, r.root).attach(), /CONTROLLED SNAPSHOT FAILURE/)
+      assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+      assert.equal(await r.run('show-options', '-t', 'test'), before)
+
+      await assert.rejects(new OwnerFailOutput(r.socket, r.pane, r.root).attach(), /CONTROLLED OWNER FAILURE/)
+      assert.equal(await r.run('show-options', '-A', '-v', '-t', 'test', 'status'), 'on')
+      assert.equal(await r.run('show-options', '-t', 'test'), before)
+
+      const clean = new TmuxOutput(r.socket, r.pane, r.root)
+      await clean.attach()
+      await clean.update('recovered', 100)
+      await clean.detach()
+      assert.equal(await r.run('show-options', '-t', 'test'), before)
+    } finally {
       await r.close()
     }
   }
