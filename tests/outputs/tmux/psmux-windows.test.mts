@@ -191,8 +191,8 @@ test('Windows built-in bar keeps session/window/right information below the VArg
     // the output's valid immutable attachment data.
     await writeFile(stateFile, '')
     try { await output.update('DURING SECOND OWNER SAVE') } finally { await writeFile(stateFile, savedState) }
-    const unwrapped = await run('new-window', '-d', '-P', '-F', '#{pane_id}', '-n', 'UNWRAPPED')
-    await run('select-window', '-t', unwrapped)
+    const [unwrappedWindow, unwrappedPane] = (await run('new-window', '-d', '-P', '-F', '#{window_id}|#{pane_id}', '-n', 'UNWRAPPED')).split('|')
+    await run('select-window', '-t', unwrappedWindow!)
     await waitForStatus(run, 'on')
     frame = JSON.parse(await run('dump-state'))
     assert.equal(frame.status_lines, 1)
@@ -205,6 +205,14 @@ test('Windows built-in bar keeps session/window/right information below the VArg
     await run('select-window', '-t', window)
     await waitForStatus(run, '2')
     assert.equal(JSON.parse(await run('dump-state')).status_lines, 2)
+    // psmux 3.4.0 routes pane-targeted select-window -t %pane through FocusPane
+    // without firing after-select-window; reconcile() still shrinks the bar.
+    await run('select-window', '-t', unwrappedPane!)
+    await output.reconcile()
+    assert.equal(await run('show-options', '-v', 'status'), 'on')
+    assert.equal(JSON.parse(await run('dump-state')).status_lines, 1)
+    await run('select-window', '-t', window)
+    await waitForStatus(run, '2')
     await output.detach()
     // The same raw scalar expressions and width settings are restored.
     assert.equal(await run('show-options', '-v', 'status-left'), 'LEFT #{session_name} ')
@@ -280,25 +288,54 @@ test(`Windows ${layout} window heights follow owners while preserving custom row
       await run('set-hook', '-a', 'after-select-window', 'set-option @user_later AFTER')
       await second.detach()
       const hooks = await run('show-hooks')
-      assert.ok(!hooks.includes('select-rows.mjs'), hooks)
+      assert.ok(!hooks.includes('@vargus_native_hooks') && !hooks.includes('select-rows.mjs'), hooks)
       assert.match(hooks, /set-option @user_hook BEFORE/)
       assert.match(hooks, /set-option @user_second "two words"/)
       assert.match(hooks, /set-option @user_later AFTER/)
       assert.equal(await run('show-options', '-v', 'status-position'), 'top')
       assert.equal(await run('show-options', '-v', 'status-left'), originalLeft)
       // A different height and scalar values belong to the user thereafter.
+      // status-left and status off are protected live in-server; numeric height
+      // and length edits are detected on the next update()/reconcile() tick.
       await first.attach(); await first.update('AGAIN')
-      await run('set-option', 'status', '4')
       await run('set-option', 'status-left', 'NEW LEFT')
       await run('set-option', 'status-right', 'NEW RIGHT')
+      if (layout !== 'hidden') {
+        await run('set-option', 'status', 'off')
+        await run('select-window', '-t', plainWindow)
+        assert.equal(await run('show-options', '-v', 'status'), 'off')
+        assert.equal(await run('show-options', '-v', 'status-left'), 'NEW LEFT')
+        await run('select-window', '-t', window)
+        assert.equal(await run('show-options', '-v', 'status'), 'off')
+        await run('set-option', 'status', String(height))
+      } else {
+        await run('select-window', '-t', plainWindow)
+        assert.equal(await run('show-options', '-v', 'status-left'), 'NEW LEFT')
+        await run('select-window', '-t', window)
+      }
+      await run('set-option', 'status', '4')
+      if (layout === 'scalar') {
+        await run('set-option', 'status-left-length', '25')
+        await run('set-option', 'status-right-length', '25')
+      }
+      await first.update('USER HEIGHT')
       await run('select-window', '-t', plainWindow)
-      // Let the callback run before checking that it left this newer height.
-      await delay(700)
       assert.equal(await run('show-options', '-v', 'status'), '4')
+      assert.equal(await run('show-options', '-v', 'status-left'), 'NEW LEFT')
+      if (layout === 'scalar') {
+        const edited = JSON.parse(await run('dump-state'))
+        assert.equal(edited.status_left_length, 25)
+        assert.equal(edited.status_right_length, 25)
+      }
       await first.detach()
       assert.equal(await run('show-options', '-v', 'status'), '4')
       assert.equal(await run('show-options', '-v', 'status-left'), 'NEW LEFT')
       assert.equal(await run('show-options', '-v', 'status-right'), 'NEW RIGHT')
+      if (layout === 'scalar') {
+        const afterDetach = JSON.parse(await run('dump-state'))
+        assert.equal(afterDetach.status_left_length, 25)
+        assert.equal(afterDetach.status_right_length, 25)
+      }
   })
 })
 }
@@ -319,7 +356,9 @@ test('Windows hook restoration preserves literal indexed names beside real comma
     const output = new TmuxOutput(socket, pane, join(dir, 'state'))
     onCleanup(() => output.detach())
     await output.attach(); await output.update('HOOK OWNER')
-    assert.match(await run('show-hooks'), /select-rows\.mjs/)
+    const installedHooks = await run('show-hooks')
+    assert.match(installedHooks, /if-shell -F .*@vargus_native_hooks/)
+    assert.doesNotMatch(installedHooks, /run-shell|select-rows\.mjs/)
     await output.detach()
     assert.deepEqual(normalized(await run('show-hooks')), original)
     // Switching after detach must not resurrect callbacks.
@@ -536,7 +575,7 @@ test('Windows multi-session psmux isolates status bars, hooks, snapshots and sen
       assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', alphaSid)).status_left, /ALPHA ONLY HEADER/)
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), 'on')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status-left'), '[#S] ')
-      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /select-rows\.mjs/)
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /@vargus_native_hooks|select-rows\.mjs/)
 
       // Attaching beta concurrently keeps both sessions independent.
       await betaOut.attach()
@@ -567,14 +606,14 @@ test('Windows multi-session psmux isolates status bars, hooks, snapshots and sen
       await alphaOut.detach()
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), 'on')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status-left'), '[#S] ')
-      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /@vargus_native_hooks|select-rows\.mjs/)
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2')
       assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /BETA ONLY HEADER/)
 
       await betaOut.detach()
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), 'on')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status-left'), '[#S] ')
-      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /select-rows\.mjs/)
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', betaSid), /@vargus_native_hooks|select-rows\.mjs/)
   })
 })
 
@@ -622,7 +661,7 @@ test('Windows vargus tmux-reset resolves canonical socket and session inside a d
       assert.equal(exitText, 'EXIT=0')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status'), 'on')
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', alphaSid, 'status-left'), '[#S] ')
-      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /select-rows\.mjs/)
+      assert.doesNotMatch(await run('-S', sock, 'show-hooks', '-t', alphaSid), /@vargus_native_hooks|select-rows\.mjs/)
       assert.equal(await run('-S', sock, 'show-options', '-v', '-t', betaSid, 'status'), '2', 'resetting alpha must not disturb beta')
       assert.match(JSON.parse(await run('-S', sock, 'dump-state', '-t', betaSid)).status_left, /LIVE BETA/)
   })
@@ -662,5 +701,51 @@ test('Windows psmux preserves quoted pane-local options across attach/detach and
     assert.equal(await run('show-options', '-p', '-v', '-t', target1, '@vargus_line'), priorLine)
     assert.equal(await run('show-options', '-p', '-v', '-t', target1, '@vargus_header'), priorHeader)
     assert.equal(await run('show-options', '-p', '-t', target2), '')
+  })
+})
+
+test('Windows in-server hooks round-trip empty/tricky status-left values and PaneInput marks inactive windows without blanking headers', { skip: !windows, timeout: 45000 }, async () => {
+  await withPsmuxServer('vargus-windows-inactive-test-', async ({ dir, socket, run, onCleanup }) => {
+    await run('new-session', '-d', '-s', 'test', '-n', 'OWNED', '-x', '120', '-y', '30')
+    const sid = await run('display-message', '-p', '#{session_id}')
+    const pane = await run('display-message', '-p', '#{pane_id}')
+    const ownedWin = await run('display-message', '-p', '#{window_id}')
+    const plainWin = await run('new-window', '-d', '-P', '-F', '#{window_id}', '-n', 'PLAIN')
+    const input = new PaneInput({ socket, pane, session: sid, command: 'pwsh' })
+
+    for (const originalLeft of ['', `#[fg=red]LEFT,a}b {c} '#S' "dbl" ; %H:%M \\`]) {
+      await run('select-window', '-t', ownedWin)
+      await run('set-option', 'status-left', originalLeft)
+      const output = new TmuxOutput(socket, pane, join(dir, 'state'), sid)
+      onCleanup(() => output.detach())
+      await output.attach()
+      await output.update('LIVE CODEX HEADER')
+
+      const activeSnap = await input.snapshot()
+      assert.equal(activeSnap.inactive, undefined)
+      const headerBefore = await run('show-options', '-p', '-v', '-t', `${sid}:${pane}`, '@vargus_header')
+      assert.match(headerBefore, /LIVE CODEX HEADER/)
+
+      // Switch to plain window: in-server hook shrinks immediately and restores raw status-left verbatim.
+      await run('select-window', '-t', plainWin)
+      assert.equal(await run('show-options', '-v', 'status'), 'on')
+      assert.equal(await run('show-options', '-v', 'status-left'), originalLeft)
+      assert.equal(JSON.parse(await run('dump-state')).status_lines, 1)
+
+      // PaneInput reports inactive: true, and reconcile() preserves the inactive pane's @vargus_header.
+      const inactiveSnap = await input.snapshot()
+      assert.equal(inactiveSnap.inactive, true)
+      await output.reconcile()
+      assert.equal(await run('show-options', '-p', '-v', '-t', `${sid}:${pane}`, '@vargus_header'), headerBefore)
+
+      // Switching back restores 2 rows and reveals the intact @vargus_header immediately.
+      await run('select-window', '-t', ownedWin)
+      assert.equal(await run('show-options', '-v', 'status'), '2')
+      assert.match(JSON.parse(await run('dump-state')).status_left, /LIVE CODEX HEADER/)
+
+      await output.detach()
+      assert.equal(await run('show-options', '-v', 'status'), 'on')
+      assert.equal(await run('show-options', '-v', 'status-left'), originalLeft)
+    }
   })
 })

@@ -369,8 +369,8 @@ uses CIM rather than Unix `ps`. With psmux's built-in bar, VArgus appears above
 the original session/window/right-side information. The bar stays at its saved
 top/bottom position, and disabling VArgus restores the original scalar settings.
 Windows without VArgus keep their original height (one line by default).
-Selecting or creating a window adjusts the height automatically through a local
-background callback. All panes in the selected window count toward ownership;
+Selecting or creating a window adjusts the height automatically through in-server
+psmux hooks. All panes in the selected window count toward ownership;
 an unwrapped pane beside an owner keeps that window's row with a blank header.
 Routine updates publish differences together and use psmux's automatic
 redraw instead of forcing another refresh for unchanged readings.

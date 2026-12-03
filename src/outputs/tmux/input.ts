@@ -5,7 +5,7 @@ import type { Target } from './target.ts'
 import { applicationName, tmuxFields, splitTmuxFields } from './process.ts'
 
 const exec = promisify(execFile)
-export type PaneSnapshot = { lines: string[]; x: number; y: number; width: number; visible: boolean; command: string; windowWidth?: number }
+export type PaneSnapshot = { lines: string[]; x: number; y: number; width: number; visible: boolean; command: string; windowWidth?: number; inactive?: boolean }
 type NativeLayout = { type: string; id?: number; children?: NativeLayout[]; cursor_col?: number; cursor_row?: number;
   cols?: number; hide_cursor?: boolean; copy_mode?: boolean; view_offset?: number;
   rows_v2?: { runs: { text: string; flags: number }[] }[] }
@@ -42,7 +42,11 @@ export class PaneInput {
       const pane = nativePane(state.layout, Number(this.target.pane.slice(1)))
       // dump-state covers the active window. An inactive window must wait
       // for a visit before footer commands can be observed or delivered.
-      if (!pane?.rows_v2) {
+      if (!pane) {
+        this.nativeWindow = undefined
+        return { lines: [], x: 0, y: 0, width: 0, visible: false, command: 'unknown', inactive: true }
+      }
+      if (!pane.rows_v2) {
         this.nativeWindow = undefined
         return { lines: [], x: 0, y: 0, width: 0, visible: false, command: 'unknown' }
       }

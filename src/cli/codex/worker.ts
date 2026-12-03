@@ -95,7 +95,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
   const getReader = (targetView: View): RolloutReader => readers.get(targetView)
   const suppressed = new Set<string>()
   let mode = spec.mode, selected: string | undefined, error: string | undefined
-  let stopping = false, attached = false, optionsAt = 0, refreshAt = 0, lastViewsRefreshAt = 0, renderAt = 0
+  let stopping = false, attached = false, inactive = false, optionsAt = 0, refreshAt = 0, lastViewsRefreshAt = 0, renderAt = 0, lastReconcileAt = 0
   let lastConfirmed: string | undefined, readingError: string | undefined, configError: Error | undefined, published = ''
   let lastOutputLine: string | undefined, lastOutputWidth: number | undefined, lastOutputAt = 0
   let pendingCount: number | undefined
@@ -146,6 +146,36 @@ export async function rowWorker(spec: Spec): Promise<number> {
       syncCheckoutOptions()
       optionsAt = Date.now() + 1000
     }
+    const screen = await input.snapshot()
+    const wasInactive = inactive
+    inactive = !!screen.inactive
+    if (inactive) {
+      // On Windows psmux, dump-state only covers the active window. Keep the
+      // pane's last published row intact (without renewing its freshness
+      // deadline) so switching back does not flash a blank row, while still
+      // reconciling height/user-edit markers for any unhooked window routes.
+      if (mode !== 'on') paused = undefined
+      if (mode === 'restore') pendingCount = (await backups(target)).length
+      error = mode === 'restore' && (pendingCount ?? 0) > 0
+        ? 'Footer restoration paused: switch to this window with an empty composer.'
+        : paused
+          ? `Readings paused from ${paused.label} (${paused.thread}); the current view is unknown.`
+          : configError?.message ?? readingError
+      if (!stopRequested() && mode === 'on' && attached) {
+        const now = Date.now()
+        if (!wasInactive || now < lastReconcileAt || now >= lastReconcileAt + IDLE_RENEW_MS) {
+          await output.reconcile()
+          lastReconcileAt = now
+        }
+      }
+      const value = await state(), serialized = JSON.stringify(value)
+      if (!stopRequested() && serialized !== published) { await save(file, value); published = serialized }
+      return
+    }
+    if (wasInactive) {
+      renderAt = 0
+      lastOutputAt = 0
+    }
     let refreshedThisStep = false
     const refreshViews = async () => {
       await views.refresh(mode === 'on' && foldSubagents, mode === 'restore')
@@ -170,7 +200,6 @@ export async function rowWorker(spec: Spec): Promise<number> {
         ? identities.every(value => value === 'first') ? 'first' : 'whole' : 'none'
     }
     updateCandidates()
-    const screen = await input.snapshot()
     let view = select(screen)
     if (!view && !refreshedThisStep && (Date.now() < lastViewsRefreshAt || Date.now() >= lastViewsRefreshAt + 1000)) {
       await refreshViews()
@@ -322,16 +351,16 @@ export async function rowWorker(spec: Spec): Promise<number> {
           mode = request.action === 'on' ? 'on' : 'restore'
           readingError = undefined
           if (mode === 'on') {
-            footerSettings.reset(); optionsAt = 0; refreshAt = 0
+            footerSettings.reset(); optionsAt = 0; refreshAt = 0; inactive = false; lastReconcileAt = 0
             suppressed.clear(); lastOutputLine = undefined; lastOutputAt = 0; renderAt = 0
             if (!attached) { await output.attach(); attached = true }
-          } else if (attached) { await output.detach(); attached = false; lastOutputLine = undefined; lastOutputAt = 0 }
+          } else if (attached) { await output.detach(); attached = false; inactive = false; lastReconcileAt = 0; lastOutputLine = undefined; lastOutputAt = 0 }
           await step()
           await save(replyPath(request.id), await state())
         } catch (e) { await save(replyPath(request.id), { ...await state(), failed: (e as Error).message }) }
       } else await step()
       if (stopRequested() || (mode === 'restore' && (pendingCount !== undefined ? pendingCount === 0 : !(await backups(target)).length))) break
-      const steadyPoll = mode === 'on' && attached && !!selected && suppressed.has(selected)
+      const steadyPoll = mode === 'on' && attached && ((!!selected && suppressed.has(selected)) || inactive)
       const ticks = steadyPoll ? 10 : 5
       for (let i = 0; i < ticks && !stopRequested() && running(target.pid) && !existsSync(requestPath(spec)); i++) await delay(50)
     }

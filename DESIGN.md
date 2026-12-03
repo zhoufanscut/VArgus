@@ -686,7 +686,9 @@ psmux 3.4.0 cannot read back every raw status format. The adapter validates
 its own slot before reuse and keeps unknown slots intact. It restores only
 owned scalar values and row heights. Native window callbacks and the render
 tick reconcile height under the lifecycle lock. This preserves user hooks
-and handles window changes that bypass a callback. Because each `tmux.exe`
+and handles window changes that bypass a callback (in psmux 3.4.0 `20aa1d7`,
+pane-targeted `select-window -t %pane` routes through `FocusPane` without
+firing `after-select-window`). Because each `tmux.exe`
 spawn and `;` subcommand on Windows psmux incurs process and IPC overhead,
 the adapter batches session/global-window/window-list/metadata reads (adding
 `show-options -v status` because psmux's `show-options` listing flattens
@@ -698,29 +700,56 @@ window list changes (while still checking global `#(...)` shell formatters in
 memory on every update) with a per-window fallback if a window closes mid-check,
 registers only the 9 window/ownership-changing hooks (`after-select-window`,
 `after-new-window`, `after-kill-pane`, `after-break-pane`, `after-join-pane`,
-`after-swap-pane`, `window-unlinked`, `pane-exited`, `client-attached`) with
-`enableCompileCache` in `select-rows.mjs`, batches
-setup/restore/`clearOwner` option writes, and skips lock acquisition in
+`after-swap-pane`, `window-unlinked`, `pane-exited`, `client-attached`) using
+in-server `if-shell -F` commands (zero subprocesses on window switches, replacing
+the earlier `run-shell -b` → `pwsh.exe` → `node.exe` `select-rows.mjs` callback),
+batches setup/restore/`clearOwner` option writes, and skips lock acquisition in
 `update()` when the snapshot shows height and scalar options already
-reconciled. On Windows, `PaneInput.snapshot()` also exposes single-pane
-`dump-state` `layout.cols` as `windowWidth` (falling back to `output.width()`
-on splits), and the Codex worker skips redundant unchanged `output.update()`
-calls for up to 3 s (clamped within `REFRESH_GRACE_MS = 5000 ms`) while relaxing
-steady-state `dump-state` polling to 500 ms (keeping 250 ms during footer
-suppression/restoration and 50 ms IPC/stop checks). On a 3-window Windows
-psmux 3.4.0 scalar bar (2026-12-02, Windows 10.0.26300, Node 24.21.0), batching,
-10 s window-check pacing, and the 9-hook trim reduced `attach()` from 3,709 ms /
-50 spawns (~2.2 s / 22 spawns after initial batching) to 2,108 ms median
-(1,928–2,227 ms, 3 runs) / 19 spawns, and steady-state scalar `update()` (+1 s)
-from 1,108 ms / 17 spawns (~450 ms / 4 spawns after initial batching) to 334 ms
-median / 3 spawns within the 10 s hold and 480 ms median / 4 spawns across a
->10 s window check (176 ms median / 2 spawns in appended mode, 0 locks when
-reconciled), with `detach()` at 1,922 ms median / 22 spawns (including 1 batched
-`clearOwner` write). Warm `node-cache` cut direct `select-rows.mjs` invocation
-latency from 304 ms to 255 ms median (5 runs; 321 ms cold write), and defaulting
+reconciled. Each in-server hook is gated on `@vargus_native_hooks` (cleared first
+in `restore()` so any hook retained after late literal-name ambiguity becomes an
+instant no-op) and switches via `#{m/r:[^ ],#{P:#{@vargus_owner}}}`: in scalar
+mode it guards `status-left` live with `@vargus_native_layout` and exact raw
+matches against `@vargus_original_left` / `@vargus_applied_header` (preserving
+user `status-left` edits immediately and stopping scalar writes automatically
+after `nativeAppendFallback()`), and non-hidden layouts guard `#{status}` == `on`
+live (preserving user `status off` edits immediately). Because psmux 3.4.0
+`format.rs` reports `#{status}` only as `on`/`off` (flattening `2`..`5`) and omits
+`#{status-left-length}`/`#{status-right-length}`, numeric height and length edits
+are guarded by `@vargus_native_height`, `@vargus_native_llen`, and
+`@vargus_native_rlen`, which `update()` and `reconcile()` release once observed
+(and `detach()` checks `show-options -v status` directly; an immediate switch
+before the next tick can still revert a manual `status 4` or length change). On
+Windows, `PaneInput.snapshot()` also exposes single-pane `dump-state`
+`layout.cols` as `windowWidth` (falling back to `output.width()` on splits) and
+marks `inactive: true` when `dump-state` omits the target pane (an inactive
+window); while `inactive`, the Codex worker holds 500 ms steady polling, skips
+`views.refresh()` and blanking `@vargus_header` (keeping the pane's last row
+intact without renewing its freshness deadline), calls lightweight
+`output.reconcile()` on entry and every 3 s for unhooked routes, and forces an
+immediate render/deadline renewal on return. Otherwise the Codex worker skips
+redundant unchanged `output.update()` calls for up to 3 s (clamped within
+`REFRESH_GRACE_MS = 5000 ms`) while relaxing steady-state `dump-state` polling
+to 500 ms (keeping 250 ms during footer suppression/restoration and 50 ms
+IPC/stop checks). On a 3-window Windows psmux 3.4.0 scalar bar (2026-12-02,
+Windows 10.0.26300, Node 24.21.0), batching, 10 s window-check pacing, and the
+9-hook trim reduced `attach()` from 3,709 ms / 50 spawns (~2.2 s / 22 spawns
+after initial batching) to 2,108 ms median (1,928–2,227 ms, 3 runs) / 19 spawns,
+and steady-state scalar `update()` (+1 s) from 1,108 ms / 17 spawns (~450 ms / 4
+spawns after initial batching) to 334 ms median / 3 spawns within the 10 s hold
+and 480 ms median / 4 spawns across a >10 s window check (176 ms median / 2
+spawns in appended mode, 0 locks when reconciled), with `detach()` at 1,922 ms
+median / 22 spawns (including 1 batched `clearOwner` write), and defaulting
 `NODE_COMPILE_CACHE` in `bin/vargus.cmd` cut minimal `vargus statusline` startup
 (interleaved medians of 7 runs) from 261–275 ms to 218–227 ms (196 ms to 132 ms
-invoking `node src/cli.ts statusline` directly). The platform-independent
+invoking `node src/cli.ts statusline` directly). On a 2-window Windows psmux
+3.4.0 (`20aa1d7`) scalar bar (2026-12-03, Node 24.21.0), replacing `run-shell -b`
+`select-rows.mjs` (which spent 363.1 ms median in `pwsh.exe` startup alone) with
+in-server `if-shell -F` hooks reduced window-switch reconciliation from
+756–820 ms (`codex -> agy`, 3 rounds) and 671–771 ms (`agy -> codex`, 3 rounds)
+to 127 ms median (121–128 ms, 5 rounds) and 123 ms median (121–126 ms, 5 rounds)
+including the two `tmux.exe` CLI calls (`select-window` + `dump-state`), vs
+122 ms median (122–127 ms, 5 rounds) with no hooks (~1–5 ms server-side hook
+overhead, 0 subprocesses). The platform-independent
 [psmux contract tests](tests/outputs/tmux/psmux-mock.test.mts) exercise these
 branches through fixtures. [Windows psmux](tests/outputs/tmux/psmux-windows.test.mts)
 and [Codex](tests/codex/e2e/windows-codex.test.mts) tests exercise the real

@@ -65,6 +65,7 @@ class NativeServer {
         return option
           .replaceAll('#{m/r:[^ ],#{P:#{@vargus_owner}}}', this.value('@vargus_owner', this.activePane) ? '1' : '0')
           .replaceAll('#{window_width}', '80')
+          .replaceAll('#{@vargus_native_height}', this.options.get('@vargus_native_height') ?? '')
       }
       this.templates++
       return 'ORIGINAL INFO'
@@ -184,7 +185,7 @@ test('native stale readings occupy only the VArgus slot in each layout', async t
 })
 
 test('native attachment rolls back rejected writes before and after their application and can retry', async () => {
-  for (const option of ['@vargus_original_left', 'status-left', 'status-left-length', 'status-right-length', '@vargus_native_layout', 'status', '@vargus_owner']) {
+  for (const option of ['@vargus_original_left', '@vargus_applied_header', 'status-left', 'status-left-length', 'status-right-length', '@vargus_native_layout', '@vargus_native_llen', '@vargus_native_rlen', '@vargus_native_hooks', '@vargus_native_height', 'status', '@vargus_owner']) {
     for (const after of [false, true]) {
       const r = await rig(), output = r.output()
       const original = new Map(r.server.options)
@@ -195,6 +196,9 @@ test('native attachment rolls back rejected writes before and after their applic
         await assert.rejects(output.attach(), /CONTROLLED WRITE FAILURE/)
         await output.detach()
         for (const [name, value] of original) assert.equal(r.server.options.get(name), value, `${option} after=${after}: ${name}`)
+        for (const marker of ['@vargus_native_hooks', '@vargus_native_height', '@vargus_applied_header', '@vargus_native_llen', '@vargus_native_rlen']) {
+          assert.equal(r.server.options.has(marker), false, `${option} after=${after}: leaked ${marker}`)
+        }
         assert.equal(r.server.value('@vargus_line'), 'PRIOR LINE')
         assert.equal(r.server.value('@vargus_header'), 'PRIOR HEADER')
         assert.equal(r.server.value('@vargus_owner'), '')
@@ -553,5 +557,100 @@ test('native updates batch reads, skip reconciled height checks, preserve quoted
     clock.mock.restore()
     await output.detach().catch(() => {})
     await r.close()
+  }
+})
+
+test('native hooks use in-server if-shell -F, release ownership markers on user edits, and reconcile without touching pane content', async () => {
+  for (const scalar of [true, false]) {
+    const r = await rig(), output = r.output()
+    if (!scalar) r.server.formats.push('ORIGINAL')
+    r.server.options.set('@vargus_native_hooks', 'PRIOR_HOOKS')
+    r.server.options.set('@vargus_native_height', 'PRIOR_HEIGHT')
+    if (scalar) {
+      r.server.options.set('@vargus_applied_header', 'PRIOR_HEADER')
+      r.server.options.set('@vargus_native_llen', 'PRIOR_LLEN')
+      r.server.options.set('@vargus_native_rlen', 'PRIOR_RLEN')
+    }
+    try {
+      await output.attach()
+      const hookCmd = r.server.hooks.get('after-select-window')?.[0] ?? ''
+      assert.match(hookCmd, /^if-shell -F /)
+      assert.doesNotMatch(hookCmd, /run-shell|select-rows\.mjs/)
+      assert.ok(hookCmd.includes('@vargus_native_hooks'))
+      assert.ok(hookCmd.includes('@vargus_native_height'))
+      assert.equal(hookCmd.includes('@vargus_applied_header'), scalar)
+
+      await output.update('LIVE READING')
+      const headerBefore = r.server.value('@vargus_header', '%0')
+      const lineBefore = r.server.value('@vargus_line', '%0')
+      const deadlineBefore = r.server.value(scalar ? '@vargus_header_deadline' : '@vargus_deadline', '%0')
+
+      // Switching to a plain window without firing hooks: reconcile() shrinks height
+      // without clearing pane-local row content or renewing its deadline.
+      r.server.activePane = '%1'
+      await output.reconcile()
+      assert.equal(r.server.options.get('status'), 'on')
+      assert.equal(r.server.value('@vargus_header', '%0'), headerBefore)
+      assert.equal(r.server.value('@vargus_line', '%0'), lineBefore)
+      assert.equal(r.server.value(scalar ? '@vargus_header_deadline' : '@vargus_deadline', '%0'), deadlineBefore)
+
+      // Returning to owned pane and applying user edits releases the matching ownership markers.
+      r.server.activePane = '%0'
+      await output.reconcile()
+      assert.equal(r.server.options.get('status'), '2')
+      r.server.options.set('status', '4')
+      if (scalar) {
+        r.server.options.set('status-left-length', '25')
+        r.server.options.set('status-right-length', '25')
+      }
+      await output.update('AFTER USER EDITS')
+      assert.equal(r.server.options.get('@vargus_native_height'), 'PRIOR_HEIGHT')
+      if (scalar) {
+        assert.equal(r.server.options.get('@vargus_native_llen'), 'PRIOR_LLEN')
+        assert.equal(r.server.options.get('@vargus_native_rlen'), 'PRIOR_RLEN')
+      }
+
+      // After release, a later user edit to the marker option must not be overwritten
+      // (including through a fresh owner with no cached published map), and returning
+      // status/lengths to VArgus's original or applied values must stay owned by the user.
+      r.server.options.set('@vargus_native_height', 'USER_CUSTOM_MARKER')
+      const second = r.output('%1')
+      await second.attach()
+      assert.equal(r.server.options.get('@vargus_native_height'), 'USER_CUSTOM_MARKER')
+      r.server.options.set('status', 'on')
+      if (scalar) {
+        r.server.options.set('status-left-length', '10')
+        r.server.options.set('status-right-length', '40')
+      }
+      await output.reconcile()
+      await output.update('AFTER USER RECLAIMED ORIGINAL VALUES')
+      assert.equal(r.server.options.get('status'), 'on')
+      if (scalar) {
+        assert.equal(r.server.options.get('status-left-length'), '10')
+        assert.equal(r.server.options.get('status-right-length'), '40')
+      }
+      // Even if the user sets status back to 2 (or lengths back to applied values)
+      // after taking ownership, detach must leave their settings intact.
+      r.server.options.set('status', '2')
+      if (scalar) {
+        r.server.options.set('status-left-length', '65535')
+        r.server.options.set('status-right-length', '0')
+      }
+      await second.detach()
+      await output.detach()
+      assert.equal(r.server.options.get('status'), '2')
+      assert.equal(r.server.options.get('@vargus_native_hooks'), 'PRIOR_HOOKS')
+      assert.equal(r.server.options.get('@vargus_native_height'), 'USER_CUSTOM_MARKER')
+      if (scalar) {
+        assert.equal(r.server.options.get('status-left-length'), '65535')
+        assert.equal(r.server.options.get('status-right-length'), '0')
+        assert.equal(r.server.options.get('@vargus_applied_header'), 'PRIOR_HEADER')
+        assert.equal(r.server.options.get('@vargus_native_llen'), 'PRIOR_LLEN')
+        assert.equal(r.server.options.get('@vargus_native_rlen'), 'PRIOR_RLEN')
+      }
+    } finally {
+      await output.detach().catch(() => {})
+      await r.close()
+    }
   }
 })
