@@ -1,6 +1,6 @@
 {
   "name": "vargus",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Status line for Claude Code, OmO Native, Antigravity CLI, and Codex CLI",
   "license": "MIT",
   "repository": {

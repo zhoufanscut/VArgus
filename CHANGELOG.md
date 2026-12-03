@@ -6,6 +6,101 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-03
+
+### Added
+
+- Fixed-priority narrow-row fragment hiding (`DROP_ORDER`: `repo`, `branch`,
+  `session`, `callCounts`, `status`, `tokens`, `rateLimits`, `folder`,
+  `context`, `model`) across all four hosts, keeping remaining fragments in
+  their left-to-right display order and retaining at least the highest-priority
+  fragment on live rows. Stale rows trim in the same priority order, backed by
+  an Antigravity v3 row cache (`{ version: 3, parts: RenderedPart[] }`) with
+  legacy v2 and v1 fallbacks.
+- Multi-session Windows `psmux` isolation for Codex CLI via `--session SESSION`
+  and `--pane [SESSION:]%ID` across `!vargus on|off|status|reload` and startup
+  hooks, scoping control/footer state keys and every `psmux` command per
+  session while migrating pre-session Windows records, `.reload` files, footer
+  backups, and `.off` markers automatically.
+- Multi-provider model-family shortening and speed-suffix extraction in Claude
+  Code (shared with OmO Native): strips trailing `[1m]` context suffixes,
+  extracts `-fast`, `-ultrafast`, `-highspeed`, and Venice `kimi-k3-fast-api`
+  into `(fast)` / `(ultrafast)` badges, shortens recognized gateway and Bedrock
+  model families (and foundation-model ARNs while mapping opaque `arn:`
+  inference profiles to their AWS service without inferring a speed marker),
+  and preserves unrecognized IDs whole instead of truncating to the first word.
+
+### Changed
+
+- Enabled default `NODE_COMPILE_CACHE` under `TMPDIR`/`TEMP` in `bin/vargus`
+  and `bin/vargus.cmd` (preserving explicit overrides) to cut CLI cold-start
+  latency.
+- Replaced Windows `psmux` `run-shell -b` (`pwsh.exe` → `node.exe`
+  `select-rows.mjs`) window-switch hooks with synchronous in-server
+  `if-shell -F` hooks gated on `@vargus_native_*` markers (zero subprocesses on
+  window switches, retaining `selectNativeRows()` for pre-upgrade sessions),
+  batched Windows `psmux` polling and setup/restore/`clearOwner` writes, paced
+  per-window `show-options -w` checks to 10 s, added `TmuxOutput.reconcile()`
+  for unhooked window routes, and kept inactive Windows Codex pane headers
+  intact without renewing freshness deadlines.
+- Unified 500 ms steady-state polling and 3 s unchanged-update skipping
+  (`IDLE_RENEW_MS`) across POSIX and Windows Codex workers, exposed
+  `#{window_width}` in POSIX `PaneInput.snapshot()` (and single-pane
+  `layout.cols` on Windows), and batched POSIX `attach()`, `update()`
+  `list-clients`, multi-client `refresh-client`, and cross-platform
+  `clearOwner()` calls.
+- Reduced host collection overhead across all four hosts: paced Codex worker
+  `Views.refresh` calls to 3 s with `YYYY/MM/DD` date-directory pruning in
+  `on` mode, `stat`-before-open rollout polling, and newline-gated
+  `readFirstRolloutLine`;
+  switched Codex (plain and `.jsonl.zst`), OmO child, and Antigravity
+  transcript readers to single-pass newline-gated chunk buffering (eliminating
+  quadratic partial-line carry); deferred OmO VCS refreshes on read-only `read`
+  and `grep` tool completions to the 5 s poll and skipped redundant redraws;
+  overlapped Antigravity row-cache reads and parallelized post-transcript
+  subagent (concurrency 4), rate, and VCS reads; ran Claude `readGit` and
+  `readSvn` probes concurrently; and hoisted `svnBucket()` regexes.
+- Hardened `.github/workflows/ci.yml` (`pull_request` scoped to `main`,
+  `workflow_dispatch`, read-only `permissions`, `concurrency` cancellation, and
+  15-minute job timeout), added the 5-step CI-before-tag release checklist in
+  `docs/maintenance.md`, added Windows CIM fixture process cleanup in
+  `tests/native-fixture.mts`, and updated `DESIGN.md` with 2026-12-02/03
+  Windows benchmarks and the Linux `agy` 1.5.23 wide-character redraw probe.
+
+### Fixed
+
+- Fixed `vargus tmux-reset` on Windows `psmux` by resolving the canonical
+  `#{socket_path}|#{session_id}` via `tmux display-message -p` instead of using
+  `$env:TMUX`'s synthetic path.
+- Recognized `--session` in Codex `install`/`remove` hook detection and
+  `vargus doctor`.
+- Kept Codex readings visible in Shell mode (`! `) when subagents are present
+  (`Main [default] · Shell mode` with a confirmed `! ` composer), and added a
+  token-scoped `.stop` file for graceful Windows Codex worker shutdown (with
+  PID/token re-verification before `SIGKILL` escalation and abandoned-row
+  cleanup on startup failure).
+- Isolated POSIX batched `list-clients` output with a per-call random prefix
+  (preventing `after-set-option` hook collisions), scoped POSIX `attach()`
+  pane-local option snapshots to the 5 `@vargus_*` options via `-p -q`
+  (avoiding `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` on large unrelated options),
+  and rolled back post-layout POSIX `attach()` failures while reconciling
+  active window height when another owner remains.
+- Deferred Windows `psmux` `@vargus_native_height` removal until after `status`
+  restoration so interrupted `detach()` calls stay retryable, guarded empty
+  `show-options -v status` reads on hidden bars, gated `@vargus_applied_header`
+  cleanup on `hookToken` for pre-upgrade state files, and split `list-panes` /
+  Windows hook listings on `/\r?\n/`.
+- Unified Antigravity `terminal_width` parsing (`parseTerminalWidth`) across
+  normal, `configError`, and stale fallback paths, and normalized
+  `customSkillRoots`, `resolveSkillRoots`, and `.agents/skills.json` paths
+  across Windows, POSIX, UNC, and drive/POSIX roots.
+- Matched Windows drive home prefixes (`^[A-Za-z]:`) case-insensitively across
+  `/` and `\` in `shortenHome()`, raised Windows `windowsQuery` CIM timeout to
+  30,000 ms for cold PowerShell startup under load, hardened Windows
+  `codexRead` subprocess cleanup and offline rollout test `PATH` isolation, and
+  resolved `tmpdir()` realpaths in POSIX setup/rollout/launcher tests for
+  macOS.
+
 ## [1.0.0] - 2026-11-29
 
 VArgus 1.0.0 stabilizes the user-facing CLI, `vargus.jsonc` configuration,
@@ -652,7 +747,8 @@ or subagents work. Needs Claude Code 2.1.299 or later.
   limit's dollars, 256/16-colour conversion, bar gauges, custom themes, label overrides and the
   zh-CN labels.
 
-[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/zhoufanscut/VArgus/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/zhoufanscut/VArgus/compare/v0.9.0...v1.0.0
 [0.9.0]: https://github.com/zhoufanscut/VArgus/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/zhoufanscut/VArgus/compare/v0.8.0...v0.8.1
