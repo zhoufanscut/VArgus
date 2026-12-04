@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { renderAntigravityStatusLine } from '../../src/cli/antigravity.ts'
 import { type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
@@ -244,44 +244,67 @@ test('Antigravity includeSubagents parses anchored GENERIC spawns, guards agains
     const s2Cached = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(s2Cached.subagentIds, [child1, child2])
 
-    // Legacy v3/v4 caches (lacking v5+ fields) and v5 caches (older version) trigger full replay and upgrade to v6.
+    // Legacy v3/v4/v5/v6 caches trigger full replay and upgrade to v7.
     const cacheFile = cachePath(cacheDir, 'transcript', transcript)
-    const v6Cache = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, unknown>
-    assert.equal(v6Cache.version, 6)
-    const v3Cache: Record<string, unknown> = { ...v6Cache, version: 3 }
+    const v7Cache = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, unknown>
+    assert.equal(v7Cache.version, 7)
+    const v3Cache: Record<string, unknown> = { ...v7Cache, version: 3 }
     delete v3Cache.batchHasSubagentSpawn
+    delete v3Cache.batchHasSwarmAdd
     delete v3Cache.subagents
     delete v3Cache.skillContextKey
     await writeFile(cacheFile, JSON.stringify(v3Cache))
     const sUpgradedV3 = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(sUpgradedV3.subagentIds, [child1, child2])
-    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 7)
 
-    const v4Cache: Record<string, unknown> = { ...v6Cache, version: 4, subagentIds: [child1] }
+    const v4Cache: Record<string, unknown> = { ...v7Cache, version: 4, subagentIds: [child1] }
+    delete v4Cache.batchHasSwarmAdd
     delete v4Cache.subagents
     delete v4Cache.skillContextKey
     await writeFile(cacheFile, JSON.stringify(v4Cache))
     const sUpgradedV4 = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(sUpgradedV4.subagentIds, [child1, child2])
-    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 7)
 
-    const v5Cache: Record<string, unknown> = { ...v6Cache, version: 5, counts: { tokens: 1, tools: 99, agents: 0, skills: 0 } }
+    const v5Cache: Record<string, unknown> = { ...v7Cache, version: 5, counts: { tokens: 1, tools: 99, agents: 0, skills: 0 } }
+    delete v5Cache.batchHasSwarmAdd
     await writeFile(cacheFile, JSON.stringify(v5Cache))
     const sUpgradedV5 = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(sUpgradedV5.subagentIds, [child1, child2])
     assert.equal(sUpgradedV5.counts.tools, 9)
-    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 7)
 
-    // Poisoned v6 caches with an unsafe subagent ID or non-absolute workspaceDir force full replay instead of trusting cached entries.
-    for (const poisonedSubagents of [
-      [{ id: '../escape' }],
-      [{ id: child1, workspaceDirs: ['relative/escape'] }],
-      [{ id: child1, workspaceDirs: [] }],
+    const v6Cache: Record<string, unknown> = { ...v7Cache, version: 6, counts: { tokens: 1, tools: 88, agents: 0, skills: 0 } }
+    delete v6Cache.batchHasSwarmAdd
+    await writeFile(cacheFile, JSON.stringify(v6Cache))
+    const sUpgradedV6 = await readTranscriptState(transcript, cacheDir)
+    assert.deepEqual(sUpgradedV6.subagentIds, [child1, child2])
+    assert.equal(sUpgradedV6.counts.tools, 9)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 7)
+
+    // Poisoned v7 caches with an unsafe subagent ID, UNC/non-absolute workspaceDir, or invalid batchHasSwarmAdd force full replay.
+    for (const patch of [
+      { subagents: [{ id: '../escape' }] },
+      { subagents: [{ id: child1, workspaceDirs: ['relative/escape'] }] },
+      { subagents: [{ id: child1, workspaceDirs: ['\\\\server\\share'] }] },
+      { subagents: [{ id: child1, workspaceDirs: ['/\\server\\share'] }] },
+      { subagents: [{ id: child1, workspaceDirs: [] }] },
+      { batchHasSwarmAdd: 'yes' },
     ]) {
-      await writeFile(cacheFile, JSON.stringify({ ...v6Cache, subagents: poisonedSubagents }))
+      await writeFile(cacheFile, JSON.stringify({ ...v7Cache, counts: { tokens: 1, tools: 77, agents: 0, skills: 0 }, ...patch }))
       const sRecovered = await readTranscriptState(transcript, cacheDir)
       assert.deepEqual(sRecovered.subagentIds, [child1, child2])
+      assert.equal(sRecovered.counts.tools, 9)
+      assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, false)
     }
+    const missingSwarmFlag: Record<string, unknown> = { ...v7Cache, counts: { tokens: 1, tools: 77, agents: 0, skills: 0 } }
+    delete missingSwarmFlag.batchHasSwarmAdd
+    await writeFile(cacheFile, JSON.stringify(missingSwarmFlag))
+    const sMissingFlag = await readTranscriptState(transcript, cacheDir)
+    assert.deepEqual(sMissingFlag.subagentIds, [child1, child2])
+    assert.equal(sMissingFlag.counts.tools, 9)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, false)
 
     // Mid-transcript `/rewind` (same line 1, larger total bytes, changed bytes before cached.size) drops rewound child IDs.
     const rewound = [
@@ -712,13 +735,13 @@ test('Antigravity includeSubagents resolves isolated worktree and multi-root chi
       assert.equal(freshChild, '  token:30 | 🔧1 ⚡1', `${label} fresh child`)
     }
 
-    // 2. Stale v4 caches (parent lacking workspaceUris, child holding poisoned skills:0) upgrade to v6 and recover skills:1.
+    // 2. Stale v4 caches (parent lacking workspaceUris, child holding poisoned skills:0) upgrade to v7 and recover skills:1.
     const upgradeCacheDir = join(root, 'cache-upgrade')
     const upParentId = 'parent-worktree'
     const upChildId = 'child-worktree'
     const upParentTr = join(brainDir, upParentId, '.system_generated', 'logs', 'transcript.jsonl')
     const upChildTr = join(brainDir, upChildId, '.system_generated', 'logs', 'transcript.jsonl')
-    // Seed valid v6 caches first, then downgrade both on disk to poisoned v4 entries.
+    // Seed valid v7 caches first, then downgrade both on disk to poisoned v4 entries.
     const upParentState = await readTranscriptState(upParentTr, upgradeCacheDir, { cwd: parentWs, projectDir: parentWs, home, appDataDir })
     assert.deepEqual(upParentState.subagents, [{ id: upChildId, workspaceDirs: [childWs] }])
     await readTranscriptState(upChildTr, upgradeCacheDir, { cwd: childWs, projectDir: childWs, home, appDataDir })
@@ -732,7 +755,7 @@ test('Antigravity includeSubagents resolves isolated worktree and multi-root chi
       conversation_id: upParentId, transcript_path: upParentTr, cwd: parentWs, workspace: { current_dir: parentWs, project_dir: parentWs },
     }, { home, appDataDir, cacheDir: upgradeCacheDir, noColor: true, givenOptions: { ...baseOpts, includeSubagents: true } })
     assert.equal(upgradedParent, '  token:130 | 🔧2 🤖1 ⚡1')
-    assert.equal(JSON.parse(await readFile(cCacheFile, 'utf8')).version, 6)
+    assert.equal(JSON.parse(await readFile(cCacheFile, 'utf8')).version, 7)
 
     // 3. Cross-workspace cache isolation: a child first read under parentWs (skills:0) replays under childWs (skills:1)
     //    while preserving transcript epoch when underlying bytes have not changed.
@@ -1128,12 +1151,12 @@ test('Antigravity readTranscriptState skips discarded tool_calls on errored PLAN
     assert.deepEqual(sRetryDone.counts, { tokens: 915, tools: 2, agents: 0, skills: 1 })
     assert.equal(sRetryDone.plannerStepsSeen, 2)
 
-    // 4. Legacy v5 cache (matching size/hashes/epoch, inflated by pre-fix errored tool_calls) upgrades to v6, fixes counts, and keeps epoch.
+    // 4. Legacy v5/v6 cache (matching size/hashes/epoch, inflated by pre-fix errored tool_calls) upgrades to v7, fixes counts, and keeps epoch.
     const errCacheFile = cachePath(cacheDir, 'transcript', errPlannerTr)
-    const errCacheV6 = JSON.parse(await readFile(errCacheFile, 'utf8')) as Record<string, unknown>
-    assert.equal(errCacheV6.version, 6)
+    const errCacheV7 = JSON.parse(await readFile(errCacheFile, 'utf8')) as Record<string, unknown>
+    assert.equal(errCacheV7.version, 7)
     await writeFile(errCacheFile, JSON.stringify({
-      ...errCacheV6,
+      ...errCacheV7,
       version: 5,
       plannerStepsSeen: 3,
       mutatingToolsSeen: 1,
@@ -1143,8 +1166,8 @@ test('Antigravity readTranscriptState skips discarded tool_calls on errored PLAN
     assert.deepEqual(sUpgraded.counts, { tokens: 915, tools: 2, agents: 0, skills: 1 })
     assert.equal(sUpgraded.mutatingToolsSeen, 0)
     assert.equal(sUpgraded.plannerStepsSeen, 2)
-    assert.equal(sUpgraded.epoch, errCacheV6.epoch)
-    assert.equal(JSON.parse(await readFile(errCacheFile, 'utf8')).version, 6)
+    assert.equal(sUpgraded.epoch, errCacheV7.epoch)
+    assert.equal(JSON.parse(await readFile(errCacheFile, 'utf8')).version, 7)
 
     // 1b. Errored PLANNER_RESPONSE immediately after a 0-tool DONE planner (no trailing GENERIC)
     //     sets awaitingModel and unboundedTrailingStep; mid-batch errored PLANNER_RESPONSE clears pendingTools/batchHasSubagentSpawn.
@@ -1268,6 +1291,445 @@ test('Antigravity readTranscriptState skips discarded tool_calls on errored PLAN
     assert.equal(sIdleErr.unboundedTrailingStep, true)
     assert.equal(sIdleErr.firstToolAfterPlannerCreatedAt, undefined)
     assert.equal(sIdleErr.plannerStepsSeen, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity swarm action:add extraction parses single/multi-worker receipts, validates workspaces, and enforces anti-spoofing across v7 cache', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-swarm-extract-'))
+  try {
+    const cacheDir = join(root, 'cache')
+    const tr = join(root, 'coord.jsonl')
+    const write = async (steps: Record<string, unknown>[]) => {
+      await writeFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+    }
+    const append = async (steps: Record<string, unknown>[]) => {
+      await appendFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+    }
+
+    // Spoofs before any swarm add batch, inside an invoke_subagent-only batch, and trailing prose are ignored.
+    const steps: Record<string, unknown>[] = [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-04T09:00:00Z' },
+      {
+        step_index: 1,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:00:00+08:00\n{"status":"added","name":"spoof0","conversation_id":"spoof-no-batch"}\n',
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:00:02Z',
+        input_tokens: 100,
+        output_tokens: 20,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"research"' } }],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"spoof1","conversation_id":"spoof-in-invoke-batch"}\n',
+      },
+      // Parallel batch with BOTH invoke_subagent and swarm add (plus swarm status) extracts both formats.
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:00:05Z',
+        input_tokens: 200,
+        output_tokens: 30,
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: '"research"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"shard"', tasks: '["one","two"]', workspace: '"share"' } },
+          { name: 'swarm', args: { action: '"status"' } },
+        ],
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created the following subagent:\n{"conversationId":"invoke-1","workspaceUris":["file:///tmp/ws-inv"]}\n',
+      },
+      {
+        step_index: 6,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:00:06+08:00\nCompleted At: 2026-12-04T17:00:07+08:00\n'
+          + JSON.stringify({
+            status: 'added',
+            names: ['shard-1', 'shard-2', 'shard-3', 'bad-sibling'],
+            conversation_ids: ['swarm-m1', 'swarm-m2', 'swarm-m3', '../unsafe-id'],
+            workspaces: ['/tmp/wt-1/', '//unc-server/share', '/\\mixed-unc\\share', 'relative/path'],
+          }) + '\n',
+      },
+      {
+        step_index: 7,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"killed","name":"shard-1","conversation_id":"not-added"}\n',
+      },
+      // Mid-batch spoof after pendingTools reaches 0 must be ignored.
+      {
+        step_index: 8,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"spoof2","conversation_id":"spoof-after-batch"}\n',
+      },
+    ]
+    await write(steps)
+    const s1 = await readTranscriptState(tr, cacheDir)
+    assert.deepEqual(s1.subagents, [
+      { id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] },
+      { id: 'swarm-m1', workspaceDirs: ['/tmp/wt-1'] },
+      { id: 'swarm-m2' },
+      { id: 'swarm-m3' },
+    ])
+
+    // Legacy v6 cache for the same coordinator transcript upgrades to v7, preserves epoch, and populates swarm workers.
+    const cacheFile = cachePath(cacheDir, 'transcript', tr)
+    const v7 = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, unknown>
+    assert.equal(v7.version, 7)
+    assert.equal(v7.batchHasSwarmAdd, false)
+    const downgraded = {
+      ...v7,
+      version: 6,
+      subagents: [{ id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] }],
+    }
+    delete (downgraded as Record<string, unknown>).batchHasSwarmAdd
+    await writeFile(cacheFile, JSON.stringify(downgraded))
+    const sUpgraded = await readTranscriptState(tr, cacheDir)
+    assert.equal(sUpgraded.epoch, v7.epoch)
+    assert.deepEqual(sUpgraded.subagentIds, ['invoke-1', 'swarm-m1', 'swarm-m2', 'swarm-m3'])
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 7)
+
+    // Incremental resume mid-batch with ERROR_MESSAGE and status: "ERROR" GENERIC:
+    // swarm-only batch rejects Created the following subagent, trailing prose, ERROR GENERIC, missing/empty name(s),
+    // preserves batchHasSwarmAdd in v7 cache across ERROR_MESSAGE, and parses Windows paths & single-worker add.
+    await append([
+      {
+        step_index: 9,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:01:00Z',
+        input_tokens: 50,
+        output_tokens: 10,
+        tool_calls: [
+          { name: 'swarm', args: { action: '"add"', name: '"win"', workspace: '"share"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"prose"', workspace: '"inherit"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"err"', workspace: '"inherit"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"cross"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"no-name"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"empty-names"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"s1"', workspace: '"inherit"' } },
+        ],
+      },
+      {
+        step_index: 10,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:01:01+08:00\n'
+          + JSON.stringify({ status: 'added', name: 'win', conversation_id: 'swarm-win', workspace: 'C:\\repo\\wt\\..\\wt-win' }) + '\n',
+      },
+      {
+        step_index: 11,
+        type: 'GENERIC',
+        status: 'ERROR',
+        content: JSON.stringify({ status: 'added', name: 'err', conversation_id: 'swarm-err-generic' }) + '\n',
+      },
+      {
+        step_index: 12,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'transient mid-batch error',
+      },
+    ])
+    const sMid = await readTranscriptState(tr, cacheDir)
+    assert.deepEqual(sMid.subagentIds, ['invoke-1', 'swarm-m1', 'swarm-m2', 'swarm-m3', 'swarm-win'])
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, true)
+
+    await append([
+      {
+        step_index: 13,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"prose","conversation_id":"swarm-trailing-prose"} trailing non-json\n',
+      },
+      {
+        step_index: 14,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created the following subagent:\n{"conversationId":"invoke-in-swarm-only-batch"}\n',
+      },
+      {
+        step_index: 15,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"  ","conversation_id":"swarm-blank-name"}\n',
+      },
+      {
+        step_index: 16,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","names":[],"conversation_ids":["swarm-empty-names"]}\n',
+      },
+      {
+        step_index: 17,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:01:05+08:00\n{"status":"added","name":"s1","conversation_id":"swarm-single-inherit"}\n',
+      },
+    ])
+    const sAfterResume = await readTranscriptState(tr, cacheDir)
+    assert.deepEqual(sAfterResume.subagents, [
+      { id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] },
+      { id: 'swarm-m1', workspaceDirs: ['/tmp/wt-1'] },
+      { id: 'swarm-m2' },
+      { id: 'swarm-m3' },
+      { id: 'swarm-win', workspaceDirs: [win32.normalize('C:\\repo\\wt\\..\\wt-win')] },
+      { id: 'swarm-single-inherit' },
+    ])
+
+    // USER_INPUT, CHECKPOINT, and mid-batch errored PLANNER_RESPONSE clear batchHasSwarmAdd in both memory and v7 cache; rewind drops rewound workers.
+    await append([
+      {
+        step_index: 18,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:01:55Z',
+        input_tokens: 10,
+        output_tokens: 5,
+        tool_calls: [{ name: 'swarm', args: { action: '"add"', name: '"pending"' } }],
+      },
+      {
+        step_index: 19,
+        type: 'PLANNER_RESPONSE',
+        status: 'ERROR',
+        created_at: '2026-12-04T09:02:00Z',
+        input_tokens: 10,
+        output_tokens: 5,
+        tool_calls: [{ name: 'swarm', args: { action: '"add"', name: '"errplan"' } }],
+      },
+    ])
+    await readTranscriptState(tr, cacheDir)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, false)
+    await append([
+      {
+        step_index: 20,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"errplan","conversation_id":"spoof-after-errored-planner"}\n',
+      },
+      {
+        step_index: 21,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:02:05Z',
+        input_tokens: 10,
+        output_tokens: 5,
+        tool_calls: [{ name: 'swarm', args: { action: '"add"', name: '"cp"' } }],
+      },
+      { step_index: 22, type: 'CHECKPOINT', input_tokens: 10, output_tokens: 5 },
+    ])
+    await readTranscriptState(tr, cacheDir)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, false)
+    await append([
+      {
+        step_index: 23,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"cp","conversation_id":"spoof-after-checkpoint"}\n',
+      },
+      {
+        step_index: 24,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:02:10Z',
+        input_tokens: 10,
+        output_tokens: 5,
+        tool_calls: [{ name: 'swarm', args: { action: '"add"', name: '"usr"' } }],
+      },
+      { step_index: 25, type: 'USER_INPUT', created_at: '2026-12-04T09:02:11Z' },
+    ])
+    await readTranscriptState(tr, cacheDir)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).batchHasSwarmAdd, false)
+    await append([
+      {
+        step_index: 26,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"added","name":"usr","conversation_id":"spoof-after-user-input"}\n',
+      },
+    ])
+    const sCleared = await readTranscriptState(tr, cacheDir)
+    assert.equal(sCleared.subagentIds.includes('spoof-after-errored-planner'), false)
+    assert.equal(sCleared.subagentIds.includes('spoof-after-checkpoint'), false)
+    assert.equal(sCleared.subagentIds.includes('spoof-after-user-input'), false)
+
+    await write(steps.slice(0, 4))
+    const sRewound = await readTranscriptState(tr, cacheDir)
+    assert.deepEqual(sRewound.subagentIds, [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('renderAntigravityStatusLine recursively folds swarm workers (inherit, worktrees, killed worktrees, nested helpers) and respects includeSubagents', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-swarm-e2e-'))
+  try {
+    const home = join(root, 'home')
+    const appDataDir = join(home, '.gemini', 'antigravity-cli')
+    const brainDir = join(appDataDir, 'brain')
+    const cacheDir = join(root, 'cache')
+    const coordWs = join(root, 'coord-ws')
+    const liveWt = join(appDataDir, 'worktrees', 'coord-swarm', 'swarm-shard-1')
+    const killedWt = join(appDataDir, 'worktrees', 'coord-swarm', 'swarm-shard-2')
+    const coordId = 'coord-swarm'
+    const worker1Id = 'worker-shard-1'
+    const worker2Id = 'worker-shard-2'
+    const workerInheritId = 'worker-inherit'
+    const helperId = 'worker-nested-helper'
+
+    // Coordinator workspace + isolated live worktree custom skill roots; killedWt stays absent on disk to simulate post-kill cleanup.
+    await mkdir(join(coordWs, '.agents'), { recursive: true })
+    await mkdir(join(liveWt, '.agents'), { recursive: true })
+    await writeFile(join(coordWs, '.agents', 'skills.json'), JSON.stringify({ entries: [{ path: join(root, 'coord-skills') }] }))
+    await mkdir(join(root, 'coord-skills', 'shared-skill'), { recursive: true })
+    await writeFile(join(root, 'coord-skills', 'shared-skill', 'SKILL.md'), '---\nname: shared-skill\n---\n')
+    await writeFile(join(liveWt, '.agents', 'skills.json'), JSON.stringify({ entries: [{ path: join(root, 'wt-skills') }] }))
+    await mkdir(join(root, 'wt-skills', 'shard-skill'), { recursive: true })
+    await writeFile(join(root, 'wt-skills', 'shard-skill', 'SKILL.md'), '---\nname: shard-skill\n---\n')
+
+    const writeConv = async (id: string, steps: Record<string, unknown>[]) => {
+      const tr = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl')
+      await mkdir(dirname(tr), { recursive: true })
+      await writeFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+      return tr
+    }
+
+    const coordTr = await writeConv(coordId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-04T09:10:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:10:02Z',
+        input_tokens: 1000,
+        output_tokens: 100,
+        tool_calls: [
+          { name: 'swarm', args: { action: '"add"', name: '"shard"', tasks: '["one","two"]', workspace: '"share"' } },
+          { name: 'swarm', args: { action: '"add"', name: '"scout"', workspace: '"inherit"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:10:02+08:00\nCompleted At: 2026-12-04T17:10:03+08:00\n'
+          + JSON.stringify({
+            status: 'added',
+            names: ['shard-1', 'shard-2'],
+            conversation_ids: [worker1Id, worker2Id],
+            workspaces: [liveWt, killedWt],
+          }) + '\n',
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created At: 2026-12-04T17:10:03+08:00\nCompleted At: 2026-12-04T17:10:04+08:00\n'
+          + JSON.stringify({ status: 'added', name: 'scout', conversation_id: workerInheritId }) + '\n',
+      },
+    ])
+
+    // worker1 reads a custom skill inside its isolated worktree and spawns a nested helper via invoke_subagent.
+    await writeConv(worker1Id, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-04T09:10:04Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:10:05Z',
+        input_tokens: 2000,
+        output_tokens: 200,
+        tool_calls: [
+          { name: 'read_file', args: { Path: JSON.stringify(join(root, 'wt-skills', 'shard-skill', 'SKILL.md')) } },
+          { name: 'invoke_subagent', args: { TypeName: '"research"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Created the following subagent:\n' + JSON.stringify({ conversationId: helperId, workspaceUris: [pathToFileURL(liveWt).href] }) + '\n',
+      },
+    ])
+
+    // worker2 uses a deleted worktree (simulating swarm kill) plus a non-mutating post_message call.
+    await writeConv(worker2Id, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-04T09:10:04Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:10:06Z',
+        input_tokens: 3000,
+        output_tokens: 300,
+        tool_calls: [{ name: 'post_message', args: { text: '"@coordinator [done] OK"' } }],
+      },
+    ])
+
+    // workerInherit omits workspace in its receipt, inheriting coordWs custom skill resolution.
+    await writeConv(workerInheritId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-04T09:10:05Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:10:06Z',
+        input_tokens: 1000,
+        output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(join(root, 'coord-skills', 'shared-skill', 'SKILL.md')) } }],
+      },
+    ])
+
+    await writeConv(helperId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-04T09:10:06Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T09:10:07Z',
+        input_tokens: 400,
+        output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(join(root, 'wt-skills', 'shard-skill', 'SKILL.md')) } }],
+      },
+    ])
+
+    const payload = {
+      conversation_id: coordId,
+      transcript_path: coordTr,
+      cwd: coordWs,
+      workspace: { current_dir: coordWs, project_dir: coordWs },
+    }
+    const baseOpts = {
+      folder: false, model: false, rateLimits: false, context: false, session: false,
+      repo: false, branch: false, status: false, tokens: true, callCounts: true,
+    }
+
+    // includeSubagents: false keeps root totals only (1100 tokens, 2 tools, 3 agents, 0 skills) and skips child transcripts.
+    const rootOnly = await renderAntigravityStatusLine(payload, {
+      home, appDataDir, cacheDir, noColor: true, givenOptions: { ...baseOpts, includeSubagents: false },
+    })
+    assert.equal(rootOnly, '  token:1.1k | 🔧2 🤖3')
+
+    // Toggling includeSubagents: true on the warm v7 cache hit immediately folds worker1 (2200, 🔧2 🤖1 ⚡1),
+    // worker2 (3300, 🔧1), workerInherit (1100, 🔧1 ⚡1), and helper (500, 🔧1 ⚡1) => 8.2k tokens, 🔧7 🤖4 ⚡3.
+    const folded = await renderAntigravityStatusLine(payload, {
+      home, appDataDir, cacheDir, noColor: true, givenOptions: { ...baseOpts, includeSubagents: true },
+    })
+    assert.equal(folded, '  token:8.2k | 🔧7 🤖4 ⚡3')
   } finally {
     await rm(root, { recursive: true, force: true })
   }

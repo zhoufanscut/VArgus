@@ -8,6 +8,11 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- Fold Antigravity CLI `swarm` `action: "add"` worker transcripts
+  (single-worker `conversation_id`/`workspace` and multi-worker
+  `conversation_ids`/`workspaces`) recursively under `includeSubagents: true`,
+  bumping the Antigravity transcript cache to v7 so cached logs replay cleanly
+  while keeping `run_workflow` child transcripts excluded.
 - Fold Codex CLI `guardian` review subagent tokens (`source.subagent.other === "guardian"`)
   into parent and subagent subtrees under `includeSubagents: true` when `tokens`
   is enabled, without adding `guardian` views to navigation/footer selection or
@@ -27,7 +32,8 @@ Notable changes to this project. The format follows
   planner attempts while ignoring discarded `tool_calls` and preserving prior
   `t/s` and skill deduplication, leaves `pendingTools` and subagent-spawn batch
   state intact across `ERROR_MESSAGE` steps, and bumps the Antigravity
-  transcript cache to v6 so cached logs replay cleanly.
+  transcript cache to v6 (subsequently bumped to v7 for `swarm` folding) so
+  cached logs replay cleanly.
 - Included Claude Code `session.compact` summarizer usage (`SessionCompacted.usage`:
   uncached input, cache writes, and output, excluding cache reads) in main and
   subagent `token:` totals (including `precompute` and subagent compactions)

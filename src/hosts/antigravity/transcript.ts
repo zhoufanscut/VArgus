@@ -30,7 +30,7 @@ export type SpawnedSubagent = {
 }
 
 type TranscriptCache = {
-  version: 6
+  version: 7
   path: string
   skillContextKey: string
   epoch: string
@@ -51,6 +51,7 @@ type TranscriptCache = {
   firstToolAfterPlannerCreatedAt?: number
   unboundedTrailingStep: boolean
   batchHasSubagentSpawn: boolean
+  batchHasSwarmAdd: boolean
   subagents: SpawnedSubagent[]
 }
 
@@ -443,6 +444,60 @@ function parseWorkspaceUri(raw: unknown): string | null {
   }
 }
 
+function parseWorkspaceDir(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('\0')) return null
+  if (trimmed.startsWith('file://')) return parseWorkspaceUri(trimmed)
+  if (/^[\\/]{2}/.test(trimmed)) return null
+  if (isWindowsAbs(trimmed)) return win32.normalize(trimmed)
+  if (posix.isAbsolute(trimmed)) return posix.resolve(trimmed)
+  return null
+}
+
+function extractSwarmSpawns(content: string): SpawnedSubagent[] {
+  const tsMatch = TIMESTAMP_WRAPPER.exec(content)
+  const offset = tsMatch ? tsMatch[0].length : 0
+  const rawJson = extractLeadingJsonObject(content, offset)
+  if (!rawJson || content.slice(offset + rawJson.length).trim() !== '') return []
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      status?: unknown
+      name?: unknown
+      names?: unknown
+      conversation_id?: unknown
+      conversation_ids?: unknown
+      workspace?: unknown
+      workspaces?: unknown
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return []
+    if (parsed.status !== 'added') return []
+
+    const entries: SpawnedSubagent[] = []
+    const seenIds = new Set<string>()
+    const pushEntry = (rawId: unknown, rawWorkspace: unknown) => {
+      if (typeof rawId !== 'string') return
+      const id = rawId.trim()
+      if (!SAFE_ID.test(id) || seenIds.has(id)) return
+      seenIds.add(id)
+      const dir = parseWorkspaceDir(rawWorkspace)
+      entries.push(dir ? { id, workspaceDirs: [dir] } : { id })
+    }
+
+    if (typeof parsed.conversation_id === 'string' && typeof parsed.name === 'string' && parsed.name.trim() !== '') {
+      pushEntry(parsed.conversation_id, parsed.workspace)
+    } else if (Array.isArray(parsed.conversation_ids) && Array.isArray(parsed.names) && parsed.names.length > 0) {
+      const workspaces = Array.isArray(parsed.workspaces) ? parsed.workspaces : undefined
+      for (let i = 0; i < parsed.conversation_ids.length; i++) {
+        pushEntry(parsed.conversation_ids[i], workspaces?.[i])
+      }
+    }
+    return entries
+  } catch {
+    return []
+  }
+}
+
 function extractSpawnedSubagent(content: string): SpawnedSubagent | null {
   const tsMatch = TIMESTAMP_WRAPPER.exec(content)
   const offset = tsMatch ? tsMatch[0].length : 0
@@ -491,6 +546,7 @@ function isValidCachedSubagent(value: unknown): value is SpawnedSubagent {
     }
     for (const dir of entry.workspaceDirs) {
       if (typeof dir !== 'string' || dir === '' || dir.includes('\0')) return false
+      if (/^[\\/]{2}/.test(dir)) return false
       if (!isWindowsAbs(dir) && !posix.isAbsolute(dir)) return false
     }
   }
@@ -532,6 +588,7 @@ function applyStep(
     firstToolAfterPlannerCreatedAt: number | undefined
     unboundedTrailingStep: boolean
     batchHasSubagentSpawn: boolean
+    batchHasSwarmAdd: boolean
     subagents: Map<string, readonly string[] | undefined>
   },
   context: TranscriptReadContext,
@@ -562,6 +619,7 @@ function applyStep(
   const erroredPlanner = step.type === 'PLANNER_RESPONSE' && step.status === 'ERROR'
   let validToolCalls = 0
   let hasSubagentSpawn = false
+  let hasSwarmAdd = false
   if (!erroredPlanner && Array.isArray(step.tool_calls)) {
     for (const call of step.tool_calls) {
       if (!call || typeof call !== 'object') continue
@@ -576,6 +634,7 @@ function applyStep(
         state.counts.agents += 1
         hasSubagentSpawn = true
       } else if (name === 'swarm' && unwrapArg(args?.action) === 'add') {
+        hasSwarmAdd = true
         const tasks = unwrapArg(args?.tasks)
         const copies = unwrapArg(args?.n)
         if (Array.isArray(tasks) && tasks.length > 0) state.counts.agents += tasks.length
@@ -599,6 +658,7 @@ function applyStep(
     state.seenSkills.clear()
     state.pendingTools = 0
     state.batchHasSubagentSpawn = false
+    state.batchHasSwarmAdd = false
     state.awaitingModel = true
     state.firstToolAfterPlannerCreatedAt = undefined
     if (state.lastPlanner) state.unboundedTrailingStep = true
@@ -607,6 +667,7 @@ function applyStep(
     // already added above, but its tool_calls do not run and prior t/s is preserved.
     state.pendingTools = 0
     state.batchHasSubagentSpawn = false
+    state.batchHasSwarmAdd = false
     state.awaitingModel = true
     state.firstToolAfterPlannerCreatedAt = undefined
     if (state.lastPlanner) state.unboundedTrailingStep = true
@@ -615,6 +676,7 @@ function applyStep(
     state.lastPlanner = { stepCount: state.stepCount, outputTokens }
     state.pendingTools = validToolCalls
     state.batchHasSubagentSpawn = hasSubagentSpawn
+    state.batchHasSwarmAdd = hasSwarmAdd
     state.awaitingModel = false
     state.firstToolAfterPlannerCreatedAt = undefined
     state.unboundedTrailingStep = false
@@ -622,6 +684,7 @@ function applyStep(
     state.compactionsSeen += 1
     state.pendingTools = 0
     state.batchHasSubagentSpawn = false
+    state.batchHasSwarmAdd = false
     state.awaitingModel = true
     state.firstToolAfterPlannerCreatedAt = undefined
     if (state.lastPlanner) state.unboundedTrailingStep = true
@@ -635,9 +698,16 @@ function applyStep(
       state.firstToolAfterPlannerCreatedAt = undefined
     }
   } else if (typeof step.type === 'string' && step.type !== '' && state.pendingTools > 0) {
-    if (state.batchHasSubagentSpawn && step.type === 'GENERIC' && typeof step.content === 'string') {
-      const spawn = extractSpawnedSubagent(step.content)
-      if (spawn) mergeSpawnedSubagent(state.subagents, spawn)
+    if (step.type === 'GENERIC' && step.status !== 'ERROR' && typeof step.content === 'string') {
+      if (state.batchHasSubagentSpawn) {
+        const spawn = extractSpawnedSubagent(step.content)
+        if (spawn) mergeSpawnedSubagent(state.subagents, spawn)
+      }
+      if (state.batchHasSwarmAdd) {
+        for (const spawn of extractSwarmSpawns(step.content)) {
+          mergeSpawnedSubagent(state.subagents, spawn)
+        }
+      }
     }
     if (createdMs === undefined) state.unboundedTrailingStep = true
     else if (state.firstToolAfterPlannerCreatedAt === undefined) state.firstToolAfterPlannerCreatedAt = createdMs
@@ -645,6 +715,7 @@ function applyStep(
     if (state.pendingTools === 0) {
       state.awaitingModel = true
       state.batchHasSubagentSpawn = false
+      state.batchHasSwarmAdd = false
     }
   } else if (state.lastPlanner) {
     state.unboundedTrailingStep = true
@@ -725,7 +796,7 @@ export async function readTranscriptState(
     const canResume = Boolean(
       sameBytes
       && cached
-      && cached.version === 6
+      && cached.version === 7
       && cached.skillContextKey === skillContextKey
       && typeof cached.stepCount === 'number'
       && typeof cached.plannerStepsSeen === 'number'
@@ -734,6 +805,7 @@ export async function readTranscriptState(
       && typeof cached.awaitingModel === 'boolean'
       && typeof cached.unboundedTrailingStep === 'boolean'
       && typeof cached.batchHasSubagentSpawn === 'boolean'
+      && typeof cached.batchHasSwarmAdd === 'boolean'
       && Array.isArray(cached.subagents)
       && cached.subagents.every(isValidCachedSubagent),
     )
@@ -787,6 +859,7 @@ export async function readTranscriptState(
       firstToolAfterPlannerCreatedAt: canResume && cached ? cached.firstToolAfterPlannerCreatedAt : undefined,
       unboundedTrailingStep: canResume && cached ? cached.unboundedTrailingStep : false,
       batchHasSubagentSpawn: canResume && cached ? cached.batchHasSubagentSpawn : false,
+      batchHasSwarmAdd: canResume && cached ? cached.batchHasSwarmAdd : false,
       subagents: initialSubagents,
     }
 
@@ -829,7 +902,7 @@ export async function readTranscriptState(
     const subagents = serializeSubagents(state.subagents)
     const subagentIds = subagents.map(s => s.id)
     const updated: TranscriptCache = {
-      version: 6,
+      version: 7,
       path: transcriptPath,
       skillContextKey,
       epoch,
@@ -850,6 +923,7 @@ export async function readTranscriptState(
       firstToolAfterPlannerCreatedAt: state.firstToolAfterPlannerCreatedAt,
       unboundedTrailingStep: state.unboundedTrailingStep,
       batchHasSubagentSpawn: state.batchHasSubagentSpawn,
+      batchHasSwarmAdd: state.batchHasSwarmAdd,
       subagents,
     }
     await writeCache(cacheDir, file, updated).catch(() => {})

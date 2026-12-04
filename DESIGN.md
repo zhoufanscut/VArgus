@@ -989,9 +989,9 @@ the displayed five-hour and weekly windows.
 [Transcript lookup](src/hosts/antigravity/transcript.ts) scopes supplied paths
 to a normalized `brain/<id>` segment and has a CLI-directory fallback for
 paths reported under the IDE directory. Replay tracks a byte
-offset (cache version 6) together with a normalized workspace/skill-context
+offset (cache version 7) together with a normalized workspace/skill-context
 fingerprint (`skillContextKey`), advancing through complete newline-delimited
-records across chunks with buffered partial-line carry, upgrading older v3/v4/v5
+records across chunks with buffered partial-line carry, upgrading older v3/v4/v5/v6
 caches on read and replaying when
 evaluated under a different workspace so a child transcript cached under one
 workspace cannot poison another while preserving `epoch` when underlying bytes
@@ -1019,25 +1019,36 @@ skills are untouched and `seenSkills` is not polluted), clear pending
 tool/subagent-batch state, set `awaitingModel` for retries, leave `lastPlanner`
 and `plannerStepsSeen` untouched (preserving prior `t/s`), and set
 `unboundedTrailingStep` when following an earlier planner step. `ERROR_MESSAGE`
-steps leave `pendingTools` and `batchHasSubagentSpawn` intact (preventing
-mid-batch error notices from consuming a pending tool slot or dropping an
-`invoke_subagent` `GENERIC` receipt), set `awaitingModel` when `pendingTools`
+steps leave `pendingTools`, `batchHasSubagentSpawn`, and `batchHasSwarmAdd`
+intact (preventing mid-batch error notices from consuming a pending tool slot
+or dropping an `invoke_subagent` or `swarm` `add` `GENERIC` receipt), set
+`awaitingModel` when `pendingTools`
 is zero, and set `unboundedTrailingStep` while clearing
 `firstToolAfterPlannerCreatedAt` when following a planner step.
 
-[transcript.ts](src/hosts/antigravity/transcript.ts) tracks `invoke_subagent`
-spawn batches and records validated `{ id, workspaceDirs? }` entries in cache
-v6 on root reads so toggling `includeSubagents` takes effect immediately on a
-cache hit: it inspects subsequent `GENERIC` tool results only after stripping
-leading `Created At:` / `Completed At:` wrapper lines, requiring an anchored
-`Created the following subagent:\n{` header (verified against `agy` 1.5.14 on
+[transcript.ts](src/hosts/antigravity/transcript.ts) tracks both `invoke_subagent`
+and `swarm` `action: "add"` spawn batches separately (`batchHasSubagentSpawn`
+and `batchHasSwarmAdd`) and records validated `{ id, workspaceDirs? }` entries
+in cache v7 on root reads so toggling `includeSubagents` takes effect
+immediately on a cache hit: after stripping leading `Created At:` /
+`Completed At:` wrapper lines on non-error (`status !== "ERROR"`) pending
+`GENERIC` tool results, `invoke_subagent` batches require an anchored
+`Created the following subagent:\n{` header with `conversationId` and
+optional `file://` `workspaceUris` (verified against `agy` 1.5.14 on
 2026-11-23, with isolated-worktree `workspaceUris` receipts checked on `agy`
-1.5.15 on 2026-11-23), and scanning
-the leading balanced JSON object so trailing prose and parallel standard tool
+1.5.15 on 2026-11-23; capped at 16 unique local directories), scanning the
+leading balanced JSON object so trailing prose and parallel standard tool
 outputs (such as `read_file` and `run_command`, which emit their own headers)
-do not produce false positives. Local `file://` `workspaceUris` entries are
-converted via `fileURLToPath` (capped at 16 unique local directories; non-file
-or malformed URIs are ignored without dropping `conversationId`).
+do not produce false positives, while `swarm` `add` batches require a standalone
+`{"status":"added",...}` JSON object (no trailing text), extracting
+single-worker (`conversation_id`, optional local `workspace` path) and
+multi-worker (`conversation_ids`, paired local `workspaces` array — verified on
+`agy` 1.5.23 on 2026-12-04 for both `workspace: "inherit"` and `tasks` +
+`workspace: "share"`). Unpaired, relative, non-file, malformed, or UNC/network
+URIs and paths are ignored without dropping a valid worker `conversationId`/`conversation_id`,
+and when `swarm` `kill` deletes a worker's isolated worktree while leaving its
+transcript on disk, child skill resolution falls back safely without failing
+the parent row.
 With `includeSubagents: false`, or when both `tokens` and `callCounts`
 are `false`, Antigravity performs no child transcript I/O. With
 `includeSubagents: true` (default) and `tokens` or `callCounts` enabled,
@@ -1047,7 +1058,7 @@ are `false`, Antigravity performs no child transcript I/O. With
 lazily at most once per unique workspace context (sharing the parent promise for
 same-workspace children and skipping manifest reads on cache hits), carries each
 child's verified `workspaceDirs` (or inherits its spawning parent's workspace
-when `workspaceUris` is absent) into child skill resolution and cache reuse, and
+when `workspaceUris`/`workspace`/`workspaces` is absent) into child skill resolution and cache reuse, and
 performs cycle-safe breadth-first traversal (in bounded waves of 4) over sibling
 `<brainDir>/<childId>/.system_generated/logs/transcript.jsonl` files verified
 through `resolveContainedTranscriptCandidate` (never following raw `file://`
@@ -1057,17 +1068,16 @@ subagent traversal, rate updates, and cached VCS reads concurrently after root
 transcript state is read. Traversal is capped at
 depth 8, 64 child transcripts, and a 400 ms budget to stay within `agy`'s
 refresh and command-timeout limits. Tokens, tools, agents and skills fold
-recursively across `invoke_subagent` trees; context, cache hit %, output speed
+recursively across `invoke_subagent` and `swarm` trees; context, cache hit %, output speed
 (`t/s`), session age, model, effort, quotas and VCS/mutating-tool triggers stay
-strictly on the root conversation. `swarm` and `run_workflow` child transcripts
-are excluded: a 2026-12-04 Linux `agy` 1.5.23 live background `run_workflow` probe
-created a standard sibling `<brainDir>/<childId>/.system_generated/logs/transcript.jsonl`
-(with no parent ID backlink) whose parent `GENERIC` step remained
-`status: "RUNNING"` with only a task ID (`<parentId>/task-<step>`), surfacing the child
-ID only later in a `SYSTEM_MESSAGE` log line (`- [agent:self] <role>: done (<childId>): ...`);
-synchronous `WaitMsBeforeAsync` `run_workflow` receipts and live `swarm`
-`action: "add"` transcripts (`0` hits across `290` local transcripts audited on
-2026-12-04, alongside `1` `action: "models"` hit) remain unverified.
+strictly on the root conversation. `run_workflow` child transcripts are
+excluded: 2026-12-04 Linux `agy` 1.5.23 live probes established that
+backgrounded `run_workflow` leaves the parent `GENERIC` step at
+`status: "RUNNING"` with only `<parentId>/task-<step>` and surfaces child IDs
+only later in a `SYSTEM_MESSAGE` log line (`- [agent:self] <role>: done (<childId>): ...`),
+while synchronous `WaitMsBeforeAsync: 10000` writes that same free-form log
+line inside `GENERIC` (`status: "DONE"`), with no structured receipt object or
+`.system_generated/subagents/<childId>.json` metadata on either path.
 
 The status-line payload supplies the cache reading in `context_window.current_usage`.
 A saved Linux 1.5.8 payload reported 2,669 uncached input tokens, 8,113 cache
@@ -1503,7 +1513,7 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
 | Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
-| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. Linux `agy` 1.5.23 on 2026-12-03 verified monotonic `vargus statusline` output across a live turn and isolated `agy`'s width-2 character full-row `\x1b[K` redraw behavior across altscreen, inline, and `tmux 3.5a` replay; on 2026-12-04, a 283-transcript audit covered errored `PLANNER_RESPONSE`/`ERROR_MESSAGE` steps, a 290-transcript scan confirmed zero `swarm` `action: "add"` hits alongside 1 `action: "models"` hit, a two-turn `claude-sonnet-5-5-low` probe confirmed no separate `cache_creation_tokens` field, and a live background `run_workflow` probe captured sibling child transcript layout and `SYSTEM_MESSAGE` child-ID reporting. | Live macOS rendering, synchronous `WaitMsBeforeAsync` `run_workflow` receipts, and live `swarm` `action: "add"` transcripts need their own checks. |
+| Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. Linux `agy` 1.5.23 on 2026-12-03 verified monotonic `vargus statusline` output across a live turn and isolated `agy`'s width-2 character full-row `\x1b[K` redraw behavior across altscreen, inline, and `tmux 3.5a` replay; on 2026-12-04, a 283-transcript audit covered errored `PLANNER_RESPONSE`/`ERROR_MESSAGE` steps, a 290-transcript scan confirmed zero `swarm` `action: "add"` hits alongside 1 `action: "models"` hit, a two-turn `claude-sonnet-5-5-low` probe confirmed no separate `cache_creation_tokens` field, live background and synchronous `WaitMsBeforeAsync: 10000` `run_workflow` probes captured child log formatting, and live single-worker (`inherit`) plus multi-worker (`tasks` + `share`) `/swarm` `action: "add"` probes verified worker receipt formats and folded counts across `./bin/vargus statusline`. | Live macOS rendering needs its own check; `run_workflow` child transcripts remain excluded (no structured receipt or `.system_generated/subagents/` link on `agy` 1.5.23). |
 
 Keep evidence with its host build, platform and scope when revising these
 contracts.

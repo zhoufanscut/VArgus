@@ -749,7 +749,7 @@ test('Antigravity end-to-end transcript wiring fails closed on intervening/trail
   }
 })
 
-test('Antigravity rate preserves prior t/s across errored PLANNER_RESPONSE and ERROR_MESSAGE retries and resets cleanly on v5->v6 plannerStepsSeen drop', async () => {
+test('Antigravity rate preserves prior t/s across errored PLANNER_RESPONSE and ERROR_MESSAGE retries and resets cleanly on v6->v7 plannerStepsSeen drop', async () => {
   const root = await mkdtemp(join(tmpdir(), 'vargus-agy-rate-error-'))
   try {
     const home = join(root, 'home')
@@ -867,13 +867,13 @@ test('Antigravity rate preserves prior t/s across errored PLANNER_RESPONSE and E
     await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed, u4, errApi1, errApi2, pRetryApi], baseTime + 46000)
     assert.match(await run(baseTime + 46050, 'idle'), /\(250t\/s\)$/)
 
-    // 4. v5 -> v6 upgrade where plannerStepsSeen decreases resets the rate cache cleanly (returns undefined without throwing).
+    // 4. v6 -> v7 upgrade where plannerStepsSeen decreases resets the rate cache cleanly (returns undefined without throwing).
     const trFile = cachePath(cacheDir, 'transcript', tr)
     const trCache = JSON.parse(await readFile(trFile, 'utf8')) as Record<string, unknown>
-    assert.equal(trCache.version, 6)
+    assert.equal(trCache.version, 7)
     const rateFile = cachePath(cacheDir, 'rate', tr)
     const rateCache = JSON.parse(await readFile(rateFile, 'utf8')) as Record<string, unknown>
-    await writeFile(trFile, JSON.stringify({ ...trCache, version: 5, plannerStepsSeen: (trCache.plannerStepsSeen as number) + 3 }))
+    await writeFile(trFile, JSON.stringify({ ...trCache, version: 6, plannerStepsSeen: (trCache.plannerStepsSeen as number) + 3 }))
     await writeFile(rateFile, JSON.stringify({ ...rateCache, plannerStepsSeen: (trCache.plannerStepsSeen as number) + 3 }))
     const replayed = await readTranscriptState(tr, cacheDir, { cwd: workspace, projectDir: workspace, home })
     assert.equal(replayed.epoch, trCache.epoch)
