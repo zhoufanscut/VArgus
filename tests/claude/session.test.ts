@@ -33,6 +33,8 @@ type World = {
   restore: unknown
   // a session.compact answers skipped (a hook vetoed it)
   compactSkipped: boolean
+  // optional usage reported by session.compact
+  compactUsage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
   // the session id; an ended session's id is written no more, so a test
   // moves it on as /clear and a resume do
   id: string
@@ -83,7 +85,9 @@ function world(on: On, clock: MockClock, mockProcess = true): World {
   on('tool.call', async () => ({ result: 'ok' }) as never)
   on('session.measure', async ($, e) => ({ changed: e.changed }))
   on('session.compact', async () =>
-    (w.compactSkipped ? { skip: 'no' } : { messages: [{ role: 'user', text: 'summary', toolUses: [] }] }) as never)
+    (w.compactSkipped
+      ? { skip: 'no', ...(w.compactUsage ? { usage: w.compactUsage } : {}) }
+      : { messages: [{ role: 'user', text: 'summary', toolUses: [] }], ...(w.compactUsage ? { usage: w.compactUsage } : {}) }) as never)
   on('session.end', async ($, e) => ({ sessionId: e.sessionId }))
   // The kit answers $.state beneath these.
   on('state.set', async ($, e, next) => {
@@ -807,5 +811,127 @@ describe('session collector', () => {
     expect(await line(clock, w)).toBe('opus | ctx:0%')
     await step($)
     expect(await line(clock, w)).toBe('opus | ctx:20% | token:8.5k(91.8%) | session:0m')
+  })
+
+  test('installed main compaction folds SessionCompacted.usage into token:, skips cache_read and skipped compactions, and persists across reload', MINE, async ($, on) => {
+    const clock = mock.clock(on, { now: 1000 })
+    const w = world(on, clock)
+    await $.session.start(start)
+    w.streamChunks = [
+      { chunk: { kind: 'text', index: 0, text: 'a' } },
+      { delayMs: 1000, chunk: { kind: 'text', index: 0, text: 'b' } },
+      { chunk: { kind: 'stop', stopReason: 'end_turn', usage: { ...w.usage!, model: 'claude-opus-5-5' } } },
+    ]
+    await step($)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:8.5k(91.8%, 500t/s) | session:0m')
+
+    // 1400 + 500 + 1100 = 3000 added (25500 cache_read excluded); ctx drops to 0% and cache%/t/s clear.
+    w.percent = 0
+    w.compactUsage = { input_tokens: 1400, output_tokens: 1100, cache_read_input_tokens: 25500, cache_creation_input_tokens: 500 }
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:11.5k | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({ tokens: 11500, tools: 0, agents: 0, skills: 0 })
+
+    // Hot reload preserves the folded compaction tokens.
+    w.restore = w.saved
+    await $.session.start(start)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:11.5k | session:0m')
+
+    // Omitted usage and cache-read-only usage add 0 without changing tokens.
+    w.compactUsage = undefined
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:11.5k | session:0m')
+    w.compactUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 500, cache_creation_input_tokens: 0 }
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:11.5k | session:0m')
+
+    // Skipped compaction leaves tokens and context/cache%/t/s from the preceding step untouched.
+    w.percent = 20
+    await step($)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:20.0k(91.8%, 500t/s) | session:0m')
+    w.compactSkipped = true
+    w.compactUsage = { input_tokens: 900, output_tokens: 100, cache_read_input_tokens: 500, cache_creation_input_tokens: 200 }
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:20.0k(91.8%, 500t/s) | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({
+      tokens: 20000, tools: 0, agents: 0, skills: 0,
+      cacheHitPercent: 9000 / 98, tokensPerSecond: 500,
+    })
+  })
+
+  test('precompute compaction folds SessionCompacted.usage without clearing readings or double-counting reused auto compact', MINE, async ($, on) => {
+    const clock = mock.clock(on, { now: 1000 })
+    const w = world(on, clock)
+    await $.session.start(start)
+    w.streamChunks = [
+      { chunk: { kind: 'text', index: 0, text: 'a' } },
+      { delayMs: 1000, chunk: { kind: 'text', index: 0, text: 'b' } },
+      { chunk: { kind: 'stop', stopReason: 'end_turn', usage: { ...w.usage!, model: 'claude-opus-5-5' } } },
+    ]
+    await step($)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:8.5k(91.8%, 500t/s) | session:0m')
+
+    w.compactUsage = { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 10000, cache_creation_input_tokens: 500 }
+    await $.session.compact({ trigger: 'precompute', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:10.5k(91.8%, 500t/s) | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({
+      tokens: 10500, tools: 0, agents: 0, skills: 0,
+      cacheHitPercent: 9000 / 98, tokensPerSecond: 500,
+    })
+
+    // Reused precomputed summary installs with usage omitted: keeps 10.5k while clearing ctx/cache%/t/s.
+    w.compactUsage = undefined
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:10.5k | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({ tokens: 10500, tools: 0, agents: 0, skills: 0 })
+  })
+
+  test('subagent compaction folds SessionCompacted.usage into subagentCounts (respecting includeSubagents) and leaves main readings intact', MINE, async ($, on) => {
+    const clock = mock.clock(on, { now: 1000 })
+    const w = world(on, clock)
+    await $.session.start(start)
+    w.streamChunks = [
+      { chunk: { kind: 'text', index: 0, text: 'a' } },
+      { delayMs: 1000, chunk: { kind: 'text', index: 0, text: 'b' } },
+      { chunk: { kind: 'stop', stopReason: 'end_turn', usage: { ...w.usage!, model: 'claude-opus-5-5' } } },
+    ]
+    await step($)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:8.5k(91.8%, 500t/s) | session:0m')
+
+    w.compactUsage = { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 10000, cache_creation_input_tokens: 500 }
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }], agentId: 'a1' } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:10.5k(91.8%, 500t/s) | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({
+      tokens: 8500, tools: 0, agents: 0, skills: 0,
+      subagents: { tokens: 2000, tools: 0, agents: 0, skills: 0 },
+      cacheHitPercent: 9000 / 98, tokensPerSecond: 500,
+    })
+
+    // Subagent-only compaction when main tokens are zero still renders when includeSubagents is true.
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    w.id = 'S2'
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }], agentId: 'a2' } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:0% | token:2.0k')
+  })
+
+  test('subagent compaction hides tokens under includeSubagents: false while still persisting subagents in $.state', MINE_MAIN_ONLY, async ($, on) => {
+    const clock = mock.clock(on, { now: 0 })
+    const w = world(on, clock)
+    await $.session.start(start)
+    await step($)
+    w.compactUsage = { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 10000, cache_creation_input_tokens: 500 }
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }], agentId: 'a1' } as never)
+    expect(await line(clock, w)).toBe('opus | ctx:20% | token:8.5k(91.8%) | session:0m')
+    await clock.settle()
+    expect(w.saved).toEqual({
+      tokens: 8500, tools: 0, agents: 0, skills: 0,
+      subagents: { tokens: 2000, tools: 0, agents: 0, skills: 0 },
+      cacheHitPercent: 9000 / 98,
+    })
   })
 })

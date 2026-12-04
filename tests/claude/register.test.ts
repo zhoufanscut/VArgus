@@ -21,7 +21,10 @@ const SENTINEL = {
     usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4, model: 'm' },
   },
   tool: { result: 'sentinel output' },
-  compact: { messages: [{ role: 'user', text: 'sentinel summary', toolUses: [] }] },
+  compact: {
+    messages: [{ role: 'user', text: 'sentinel summary', toolUses: [] }],
+    usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 40 },
+  },
   end: { sessionId: 'sentinel-session' },
 }
 

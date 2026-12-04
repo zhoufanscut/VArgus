@@ -141,8 +141,9 @@ export const register: Register = (on, given) => {
     return next(e)
   })
 
-  // A compaction that stands resets the live window with no session.measure
-  // until the next turn's end (DESIGN, "Data sources").
+  // A compaction that stands records any summarizer request usage in tokens
+  // and resets the main live window with no session.measure until the next
+  // turn's end (DESIGN, "Data sources").
   on('session.compact', async ($, e, next) => {
     const r = await next(e)
     compacted($, e, r, values.session)

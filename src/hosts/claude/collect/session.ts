@@ -5,14 +5,15 @@
 //
 // What each count means, against VantageHUD 0.6.0 (src/hud/token-tally.js):
 // - tokens: `input_tokens + cache_creation_input_tokens + output_tokens` of
-//   `turn.step` results' usage. Deliberately departs from VantageHUD 0.6.0's
+//   `turn.step` results' usage and `session.compact` summarizer requests
+//   (`SessionCompacted.usage`). Deliberately departs from VantageHUD 0.6.0's
 //   `tokensFromUsage` by including newly written cache tokens alongside
 //   uncached input and output (matching OpenAI, Gemini and direct Kimi),
 //   while leaving `cache_read_input_tokens` out; `input_tokens` is the part
 //   neither read from nor written to the prompt cache (`ModelUsage`), so
-//   nothing is counted twice. One `turn.step` is one request with its settled
-//   usage, so VantageHUD's per-message.id de-duplication and its `~` for
-//   unsettled rows have nothing to do here.
+//   nothing is counted twice. One `turn.step` or `session.compact` usage object
+//   is one request with its settled usage, so VantageHUD's per-message.id
+//   de-duplication and its `~` for unsettled rows have nothing to do here.
 // - tools, agents, skills: `tool.call` starts, including a call later refused.
 //   Calls to `Agent` and `Skill` also increment their respective totals.
 //   Counting `agent.spawn` would include agents started by plugins.
@@ -31,8 +32,9 @@ import {
 } from '../../../core/session'
 export { initialSession, type SessionValues } from '../../../core/session'
 import type {
-  EngineInterface, SessionCompactInput, SessionCompactResult, SessionContextUsage, SessionEndInput,
-  SessionMeasureInput, ToolCallInput, TurnStepInput, TurnStepResult, TurnStepServerToolUse,
+  EngineInterface, ModelUsage, SessionCompactInput, SessionCompactResult, SessionContextUsage,
+  SessionEndInput, SessionMeasureInput, ToolCallInput, TurnStepInput, TurnStepResult,
+  TurnStepServerToolUse,
 } from 'claude-code'
 import type { VargusCounts } from '../state'
 
@@ -73,6 +75,12 @@ export function effectiveCounts(values: SessionValues, includeSubagents: boolean
 
 function nonnegative(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+function tokensFromUsage(usage: Partial<ModelUsage>): number {
+  return nonnegative(usage.input_tokens)
+    + nonnegative(usage.cache_creation_input_tokens)
+    + nonnegative(usage.output_tokens)
 }
 
 function hasCounts(c: Counts): boolean {
@@ -216,9 +224,7 @@ export async function stepDone(
   const usage = r.usage
   if (usage) {
     const target = e.agentId === undefined ? values.counts : subagentCounts
-    target.tokens += nonnegative(usage.input_tokens)
-      + nonnegative(usage.cache_creation_input_tokens)
-      + nonnegative(usage.output_tokens)
+    target.tokens += tokensFromUsage(usage)
   }
   const mainResponse = e.agentId === undefined && (usage !== null || r.stopReason !== null)
   if (mainResponse) {
@@ -273,17 +279,28 @@ export function sessionEnding($: EngineInterface, e: SessionEndInput, values: Se
   save($, values)
 }
 
-// A compaction that stands replaces the conversation: the live window starts
-// over, and usage() answers the window alone until its first response (types,
-// SessionContextUsage). session.measure is raised at a turn's end, not at a
-// compaction, so drop the old fill here; the next main-loop step reads the new
-// window's first response. A hook's skip, a precompute (nothing installed) and
-// a subagent's own transcript leave the main conversation's fill alone.
+// A compaction that stands adds any summarizer request usage (`SessionCompacted.usage`)
+// to main or subagent tokens (including `precompute` and subagent compactions; omitted
+// when a later compaction reuses a precomputed summary). When installed on the main
+// loop, it also drops the old fill and clears cache%/t/s until the next main step;
+// a hook's skip leaves counts and readings alone.
 export function compacted($: EngineInterface, e: SessionCompactInput, r: SessionCompactResult, values: SessionValues): void {
-  if (e.agentId !== undefined || e.trigger === 'precompute' || r.skip !== undefined) return
-  values.contextPercent = undefined
-  values.compactPending = true
-  values.cacheHitPercent = undefined
-  values.tokensPerSecond = undefined
-  save($, values)
+  if (r.skip !== undefined) return
+  let changed = false
+  if (r.usage) {
+    const added = tokensFromUsage(r.usage)
+    if (added > 0) {
+      const target = e.agentId === undefined ? values.counts : subagentCounts
+      target.tokens += added
+      changed = true
+    }
+  }
+  if (e.agentId === undefined && e.trigger !== 'precompute') {
+    values.contextPercent = undefined
+    values.compactPending = true
+    values.cacheHitPercent = undefined
+    values.tokensPerSecond = undefined
+    changed = true
+  }
+  if (changed) save($, values)
 }

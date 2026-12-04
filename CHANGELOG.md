@@ -28,6 +28,10 @@ Notable changes to this project. The format follows
   `t/s` and skill deduplication, leaves `pendingTools` and subagent-spawn batch
   state intact across `ERROR_MESSAGE` steps, and bumps the Antigravity
   transcript cache to v6 so cached logs replay cleanly.
+- Included Claude Code `session.compact` summarizer usage (`SessionCompacted.usage`:
+  uncached input, cache writes, and output, excluding cache reads) in main and
+  subagent `token:` totals (including `precompute` and subagent compactions)
+  while preserving main-only reset rules.
 - Preserved Codex CLI history, cumulative tokens, start time, and call/skill
   counts across live rollout stem rotations (`-<threadId>_<uuid>.jsonl`, such as
   after reverting a turn) by tracking continuation chains and replaying `history_base`
