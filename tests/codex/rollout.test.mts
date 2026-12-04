@@ -1494,3 +1494,214 @@ test('token_usage_record covers rotated continuations, guards foreign/malformed/
   legacy.observe(count)
   assert.equal(legacy.collector.snapshot()!.session.counts.tokens, 3201)
 })
+
+test('findRollout fallback resolves unambiguous rotated chains and rejects unorderable conflicts', async () => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'vargus-find-rotated-'))
+  try {
+    const sessions = join(dir, 'sessions')
+    await mkdir(sessions)
+    const thread = '019a0000-0000-7000-8000-000000000099'
+    const u1 = '019a0000-0001-7000-8000-00000000009a'
+    const u2 = '019a0000-0002-7000-8000-00000000009b'
+    const f0 = join(sessions, `rollout-2026-12-04T01-00-00-${thread}.jsonl`)
+    const f1 = join(sessions, `rollout-2026-12-04T02-00-00-${thread}_${u1}.jsonl`)
+    const f2 = join(sessions, `rollout-2026-12-04T03-00-00-${thread}_${u2}.jsonl`)
+    const writeSeg = (file: string, ts: string, extra: Record<string, unknown> = {}) => writeFile(file, JSON.stringify({
+      type: 'session_meta',
+      timestamp: ts,
+      payload: { id: thread, cwd: '/repo', timestamp: ts, ...extra },
+    }) + '\n')
+
+    // 1. 2-hop history_base chain selects F2 when RPC fails.
+    await writeSeg(f0, '2026-12-04T01:00:00Z')
+    await writeSeg(f1, '2026-12-04T02:00:00Z', { history_base: { thread_id: thread, end_ordinal_exclusive: 10 } })
+    await writeSeg(f2, '2026-12-04T03:00:00Z', { history_base: { thread_id: u1, end_ordinal_exclusive: 20 } })
+    assert.equal(await withoutCodexOnPath(dir, () => findRollout(dir, thread)), await realpath(f2))
+
+    // 2. Timestamp ordering without history_base (revert before Turn 1) resolves F1 over F0.
+    await rm(f2)
+    await writeSeg(f1, '2026-12-04T02:00:00Z')
+    assert.equal(await withoutCodexOnPath(dir, () => findRollout(dir, thread)), await realpath(f1))
+
+    // 3. Unorderable non-v7 continuations without timestamps or history_base throw original error.
+    await rm(f1)
+    const nonV7 = join(sessions, `rollout-alt-${thread}_11111111-1111-1111-1111-111111111111.jsonl`)
+    await writeFile(f0, JSON.stringify({ type: 'session_meta', payload: { id: thread, cwd: '/repo' } }) + '\n')
+    await writeFile(nonV7, JSON.stringify({ type: 'session_meta', payload: { id: thread, cwd: '/repo' } }) + '\n')
+    await assert.rejects(withoutCodexOnPath(dir, () => findRollout(dir, thread)))
+
+    // 4. Duplicate base stems reject cleanly.
+    await rm(nonV7)
+    await mkdir(join(sessions, 'dup'))
+    await writeFile(join(sessions, 'dup', `rollout-dup-${thread}.jsonl`), JSON.stringify({
+      type: 'session_meta', payload: { id: thread, cwd: '/repo' },
+    }) + '\n')
+    await assert.rejects(withoutCodexOnPath(dir, () => findRollout(dir, thread)))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('RolloutReader replays history_base prefixes across plain and zstd segments cleanly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-prefix-replay-'))
+  try {
+    const jsonl = (records: unknown[]) => records.map(r => JSON.stringify(r) + '\n').join('')
+    const thread = 'thread-rot'
+    const catalogMsg = (cwd: string) => ({
+      type: 'response_item',
+      payload: {
+        type: 'message', role: 'developer',
+        content: [{ type: 'input_text', text: `- alpha (file: ${cwd}/alpha/SKILL.md)` }],
+        internal_chat_message_metadata_passthrough: { content_item_kinds: ['skills.catalog'] },
+      },
+    })
+    const skillRead = (turnId: string, cwd: string) => ({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: thread,
+        turn_id: turnId,
+        item: { type: 'CommandExecution', id: `cmd-${turnId}`, status: 'completed', exit_code: 0, cwd, parsed_cmd: [{ type: 'read', path: 'alpha/SKILL.md' }] },
+      },
+    })
+    const skillInj = (turnId: string, cwd: string) => ({
+      type: 'response_item',
+      payload: {
+        type: 'message', role: 'user',
+        content: [{ type: 'input_text', text: `<skill>\n<name>alpha</name>\n<path>${cwd}/alpha/SKILL.md</path>\nbody\n</skill>` }],
+        internal_chat_message_metadata_passthrough: { turn_id: turnId, content_item_kinds: ['skills.selected_skill_instructions'] },
+      },
+    })
+    const tc = (input: number, cached: number, output: number, ctx = input + output) => ({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output, total_tokens: input + output },
+          last_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output, total_tokens: ctx },
+          model_context_window: 200_000,
+        },
+      },
+    })
+
+    // 1. Plain F0 + rotated F1: preserves startedAt, counts up to endOrdinalExclusive, drops reverted turn, keeps skill catalog.
+    const f0 = join(dir, 'f0.jsonl')
+    const f1 = join(dir, 'f1.jsonl')
+    await writeFile(f0, jsonl([
+      { ordinal: 0, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai' } },
+      { ordinal: 1, type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      { ordinal: 2, ...catalogMsg('/repo') },
+      { ordinal: 3, ...skillInj('t1', '/repo') },
+      { ordinal: 4, type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, item: { type: 'FileChange', id: 'fc-1' } } },
+      { ordinal: 5, type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, item: { type: 'SubAgentActivity', id: 'sa-1', kind: 'started' } } },
+      { ordinal: 6, type: 'token_usage_record', payload: { thread_id: thread, thread_token_usage: { input_tokens: 2_500, cached_input_tokens: 500, output_tokens: 100 } } },
+      { ordinal: 7, ...tc(2_500, 500, 100, 20_000) },
+      // Reverted turn at ordinals 8..10 must be excluded by endOrdinalExclusive = 8:
+      { ordinal: 8, type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, item: { type: 'FileChange', id: 'fc-reverted' } } },
+      { ordinal: 9, type: 'token_usage_record', payload: { thread_id: thread, thread_token_usage: { input_tokens: 99_000, cached_input_tokens: 0, output_tokens: 9_000 } } },
+      { ordinal: 10, ...tc(99_000, 0, 9_000) },
+    ]))
+    await writeFile(f1, jsonl([
+      { ordinal: 8, type: 'session_meta', payload: { id: thread, cwd: '/repo/sub', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai' } },
+      { ordinal: 9, type: 'event_msg', payload: { type: 'task_started', turn_id: 't2' } },
+      { ordinal: 10, ...skillRead('t2', '/repo') },
+    ]))
+    const reader = new RolloutReader(f1, thread, '/repo', dir, undefined, [{ file: f0, endOrdinalExclusive: 8 }])
+    await reader.poll(false)
+    assert.equal(reader.attributable, true)
+    assert.equal(reader.prefixesReady, true)
+    const snap = reader.collector.snapshot()!
+    assert.equal(snap.core.cwd, '/repo/sub')
+    assert.equal(snap.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.equal(snap.session.cacheHitPercent, 20)
+    assert.equal(snap.session.contextPercent, 4) // round((20000-12000)/(200000-12000)*100)
+    assert.deepEqual(snap.session.counts, { tokens: 2_100, tools: 2, agents: 1, skills: 2 })
+
+    // 2. 2-hop chain with compressed F0.zst -> plain F1 -> F2: keeps cumulative progression without replaying deleted/reverted items.
+    const f0Zst = join(dir, 'f0.jsonl.zst')
+    await writeFile(f0Zst, zlib.zstdCompressSync(await readFile(f0)))
+    const f2 = join(dir, 'f2.jsonl')
+    await appendFile(f1, jsonl([
+      { ordinal: 11, type: 'token_usage_record', payload: { thread_id: thread, thread_token_usage: { input_tokens: 4_500, cached_input_tokens: 500, output_tokens: 300 } } },
+      { ordinal: 12, ...tc(4_500, 500, 300) },
+      { ordinal: 13, type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, item: { type: 'FileChange', id: 'fc-f1-reverted' } } },
+    ]))
+    await writeFile(f2, jsonl([
+      { ordinal: 13, type: 'session_meta', payload: { id: thread, cwd: '/repo/sub2', timestamp: '2026-12-04T03:00:00Z', model_provider: 'openai' } },
+      { ordinal: 14, type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, item: { type: 'WebSearch', id: 'ws-2' } } },
+    ]))
+    const twoHop = new RolloutReader(f2, thread, '/repo', dir, undefined, [
+      { file: f0Zst, endOrdinalExclusive: 8 },
+      { file: f1, endOrdinalExclusive: 13 },
+    ])
+    await twoHop.poll(false)
+    await twoHop.poll(false)
+    assert.equal(twoHop.prefixesReady, true)
+    assert.equal(twoHop.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(twoHop.collector.snapshot()!.session.counts, { tokens: 4_300, tools: 3, agents: 1, skills: 2 })
+
+    // 3. Paginated subagent prefix skips pre-historyStart activity while preserving catalog for post-revert reads.
+    const c0 = join(dir, 'c0.jsonl')
+    const c1 = join(dir, 'c1.jsonl')
+    await writeFile(c0, jsonl([
+      { ordinal: 0, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', history_mode: 'paginated', subagent_history_start_ordinal: 3 } },
+      { ordinal: 1, ...catalogMsg('/repo') },
+      { ordinal: 2, ...tc(80_000, 0, 1_000) },
+      { ordinal: 3, ...tc(1_500, 0, 200) },
+    ]))
+    await writeFile(c1, jsonl([
+      { ordinal: 4, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z' } },
+      { ordinal: 5, type: 'event_msg', payload: { type: 'task_started', turn_id: 'c-t2' } },
+      { ordinal: 6, ...skillRead('c-t2', '/repo') },
+    ]))
+    const childReader = new RolloutReader(c1, thread, '/repo', dir, undefined, [{ file: c0, endOrdinalExclusive: 4 }])
+    await childReader.poll(false)
+    assert.equal(childReader.attributable, true)
+    assert.deepEqual(childReader.collector.snapshot()!.session.counts, { tokens: 1_700, tools: 1, agents: 0, skills: 1 })
+
+    // 4. Corrupt/missing-ordinal/foreign prefixes latch errors, while missing ENOENT prefix recovers once created.
+    const missingOrdPrefix = join(dir, 'missing-ord.jsonl')
+    await writeFile(missingOrdPrefix, jsonl([
+      { type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z' } },
+    ]))
+    const rMissingOrd = new RolloutReader(f1, thread, '/repo', dir, undefined, [{ file: missingOrdPrefix, endOrdinalExclusive: 2 }])
+    await assert.rejects(rMissingOrd.poll(false), /ordinal/)
+    assert.equal(rMissingOrd.attributable, false)
+    await assert.rejects(rMissingOrd.poll(false), /ordinal/)
+
+    const badJsonPrefix = join(dir, 'bad-json.jsonl')
+    await writeFile(badJsonPrefix, '{bad\n')
+    const rBadJson = new RolloutReader(f1, thread, '/repo', dir, undefined, [{ file: badJsonPrefix, endOrdinalExclusive: 2 }])
+    await assert.rejects(rBadJson.poll(false), /invalid JSON/)
+    assert.equal(rBadJson.attributable, false)
+
+    const badZstPrefix = join(dir, 'bad.jsonl.zst')
+    await writeFile(badZstPrefix, Buffer.from('not zstd\n'))
+    const rBadZst = new RolloutReader(f1, thread, '/repo', dir, undefined, [{ file: badZstPrefix, endOrdinalExclusive: 2 }])
+    await assert.rejects(rBadZst.poll(false), /decompressed/)
+    assert.equal(rBadZst.attributable, false)
+
+    const foreignPrefix = join(dir, 'foreign.jsonl')
+    await writeFile(foreignPrefix, jsonl([
+      { ordinal: 0, type: 'session_meta', payload: { id: 'other-thread', cwd: '/repo', timestamp: '2026-12-04T01:00:00Z' } },
+    ]))
+    const rForeign = new RolloutReader(f1, thread, '/repo', dir, undefined, [{ file: foreignPrefix, endOrdinalExclusive: 2 }])
+    await assert.rejects(rForeign.poll(false), /another Codex thread/)
+    assert.equal(rForeign.attributable, false)
+
+    const delayedPrefix = join(dir, 'delayed.jsonl')
+    const f1Clean = join(dir, 'f1-clean.jsonl')
+    await writeFile(f1Clean, jsonl([
+      { ordinal: 8, type: 'session_meta', payload: { id: thread, cwd: '/repo/sub', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai' } },
+    ]))
+    const rDelayed = new RolloutReader(f1Clean, thread, '/repo', dir, undefined, [{ file: delayedPrefix, endOrdinalExclusive: 8 }])
+    await assert.rejects(rDelayed.poll(false), { code: 'ENOENT' })
+    assert.equal(rDelayed.prefixesReady, false)
+    await writeFile(delayedPrefix, await readFile(f0))
+    await rDelayed.poll(false)
+    assert.equal(rDelayed.prefixesReady, true)
+    assert.equal(rDelayed.collector.snapshot()!.session.counts.tokens, 2_100)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

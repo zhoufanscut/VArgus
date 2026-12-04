@@ -452,12 +452,16 @@ reload metadata needs an `off` and `on` with the original options.
 [Transcript resolution](src/hosts/codex/rollout.ts) prefers the path reported
 by read-only `thread/read`. It checks the real path under the selected home's
 `sessions` directory and the first record's thread ID. Filename lookup is a
-fallback when the RPC fails and exactly one candidate matches. This handles
-opaque suffixes without picking an older same-thread file by name or mtime.
-A reported path that fails validation fails activation.
+fallback when the RPC fails and either one candidate matches or a rotated
+continuation chain (`-<threadId>_<uuid>.jsonl`) resolves unambiguously by
+`history_base`, header timestamps, or UUIDv7 ordering, without picking an older
+same-thread file by name or mtime alone. A reported path that fails validation
+fails activation.
 
 [View selection](src/hosts/codex/views.ts) considers the bound root and its
-known children. An exact visible UUID can select a known log. The first-field
+known children (keeping internal `guardian` review rollouts in a separate map
+outside `known`, `family()`, footer settings preloading, and restoration
+candidates). An exact visible UUID can select a known log. The first-field
 exception for clipped footers requires a saved Thread ID in that position and
 a complete ID. Other positions require an unclipped footer with one UUID.
 `session-id` is the legacy alias of `thread-id`. Otherwise selection uses the
@@ -499,18 +503,50 @@ are `false`, the worker polls only the displayed thread and skips `.jsonl.zst`
 discovery so background compressed children are not decompressed. With
 `includeSubagents: true` (default) and `tokens` or `callCounts` enabled, the worker also
 discovers and polls saved descendant threads of the viewed thread
-(`Views.descendants`), including zstd-compressed `.jsonl.zst` rollouts produced
+(`Views.descendants`), plus subtree `guardian` review rollouts (`Views.guardiansFor`
+when `tokens` is enabled), including zstd-compressed `.jsonl.zst` rollouts produced
 by Codex compression, without creating per-descendant VCS pollers or resolving
-descendant model defaults. `Views.refresh` treats `<stem>.jsonl` and
+descendant model defaults. Across a 2026-12-04 audit of all 413 local Codex
+rollouts (`0.142.3`–`0.173.0`), 283 were `source: { subagent: { other: "guardian" } }`
+reviews carrying top-level `parent_thread_id` (37 under `thread_spawn` children,
+257 compressed `.jsonl.zst`, 46 with `subagent_history_start_ordinal > 0`, 283/283
+attributable through `RolloutReader` totaling `18,446,336` uncached+output
+tokens), with no other `source.subagent.other` kind present. Guardians keep the
+same `.jsonl`/`.jsonl.zst`, rotation, and distinct-stem ambiguity rules as
+descendant views, fold `tokens` only (zeroing `tools`, `agents`, and `skills`) in
+`foldDescendantCounts`, stay excluded from `Views.known`/`family()`/`restoreCandidates()`,
+and are skipped by `worker.ts` (avoiding full-file polling and decompression
+when `options.tokens` is `false`, while `Views.refresh(true)` still reads the
+first-line header of new `.jsonl.zst` files once to classify them; `includeSubagents: false`
+or setting both `tokens` and `callCounts` to `false` skips `.jsonl.zst` discovery
+altogether). `Views.refresh` treats `<stem>.jsonl` and
 `<stem>.jsonl.zst` as one logical history (preferring `.jsonl` while both
 coexist and switching to `.jsonl.zst` once the plain file disappears, without
-marking it ambiguous) while still rejecting genuinely distinct stems for the
-same thread ID. During normal `on`-mode refreshes, when the reported root
+marking it ambiguous) while still rejecting genuinely distinct stems, role
+conflicts (guardian vs `thread_spawn`), or unorderable continuations for the same
+non-root thread ID. Across the 413 audited rollouts, all 3 multi-file threads
+(`01a1edd5` on `0.169.1`, `01a1f232` on `0.170.0`, `01a20796` on `0.171.0`) and
+all 3 `-<threadId>_<uuid>` continuation files carried `payload.history_base`; live
+`codex 0.173.0` `app-server --stdio` `thread/revert` probes further established
+that reverting before Turn 2+ emits a timestamped `-<threadId>_<uuidv7>.jsonl`
+continuation whose `session_meta` sits at `ordinal = end_ordinal_exclusive` with
+`payload.history_base = { thread_id: <prevSegmentKey>, end_ordinal_exclusive, end_byte_offset }`,
+whereas reverting before Turn 1 starts at `ordinal: 0` with no `history_base`
+and a newer timestamp, and continuation files carry cumulative token totals
+forward without repeating earlier `startedAt`, `item_completed` tool/agent
+events, or skill catalogs/injections. `Views.refresh` collects segments
+order-independently and updates active root (`activeRootRealStem`, preserving
+initial pinned-root matching and `refresh(false)` `.jsonl.zst` tracking) as well
+as child and guardian views along unambiguous `history_base`/timestamp/UUIDv7
+chains; `RolloutReader` replays `history_base` prefixes (`ordinal < endOrdinalExclusive`)
+across plain and `.jsonl.zst` segments before tailing the active file. During normal `on`-mode refreshes, when the reported root
 rollout sits under a `YYYY/MM/DD/` session subfolder, `Views.refresh` skips
-older date directories more than one day before the root's folder date (with
-the worker polling `Views.refresh` every 3 s in steady state and immediately on
-an unidentified view after 1 s), while `restore` mode scans all dates so older
-backed-up roots stay restorable. `RolloutReader` validates RFC 8878 frame, block and checksum spans on the
+older date directories more than one day before the root's folder date (except
+for filename-matched `-<threadId>` / `-<threadId>_<uuid>` segments needed to
+resolve an open `history_base` chain, avoiding decompression of unrelated older
+rollouts), while the worker polls `Views.refresh` every 3 s in steady state and
+immediately on an unidentified view after 1 s, and `restore` mode scans all dates
+so older backed-up roots stay restorable. `RolloutReader` validates RFC 8878 frame, block and checksum spans on the
 open descriptor and streams each validated data frame through
 `zlib.createZstdDecompress` into the existing JSONL and paginated ordinal parser
 (covering multi-frame and skippable-frame files and catching premature EOF and
@@ -521,10 +557,13 @@ remaining decompressed records after a foreign `session_meta` so a directly
 viewed mixed `.jsonl.zst` drains them on the next poll without re-decompressing
 (matching plain JSONL while keeping `attributable: false` for descendant folding),
 and latches replacement or decompression/JSONL errors. The worker's `RolloutReaderCache` replaces a cached
-reader (and its view line closure) when `view.file` changes across a
-storage-format transition. Each attributable descendant's tokens, tools, agents
+reader (and its view line closure) when `view.file` changes, an unresolved
+(`!prefixesReady`) prefix changes, or `view.prefixes` introduces a previously
+unreplayed prefix segment (while leaving already-replayed readers intact and
+avoiding re-decompression if a replayed prefix later compresses to `.jsonl.zst`
+or disappears). Each attributable descendant's tokens, tools, agents
 and skills fold into the rendered row and paused draft snapshot without mutating
-the viewed collector. Ephemeral, ambiguous, unreadable, corrupt, replaced and
+the viewed collector (with subtree `guardian` reviews contributing tokens only when `tokens` is enabled). Ephemeral, ambiguous, unreadable, corrupt, replaced and
 unpaginated mixed-history descendants are skipped so inherited parent activity
 is never double-counted. Context, cache hit %, output speed (`t/s`), model,
 effort, Fast mode, session age, rate limits and VCS remain on the viewed thread.
@@ -648,7 +687,9 @@ instruction injections or successful recognised reads of catalogued
 `SKILL.md` files, deduplicated by path and turn. Replay interprets `file://`
 paths on the current platform, including UNC paths on Windows. By default
 (`includeSubagents: true`), the viewed thread sums attributable descendants
-(Main shows the whole saved family; a child view shows its own subtree);
+(Main shows the whole saved family; a child view shows its own subtree; internal
+`guardian` review sidecars contribute tokens only under `tokens: true` without
+adding tools, agents, skills, or view entries);
 `includeSubagents: false` keeps parent and child counts separate.
 
 ### Opt-in tmux row
@@ -1329,7 +1370,11 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   `rollout/compress` fixture (Linux, Codex 0.171.0) verified that a 15-day-old
   child compressed to `.jsonl.zst` preserves the 9,000-token total across both
   live reader transition and fresh discovery while keeping folding-off at 2,000
-  without decompressing compressed children. A later run in the `includeSubagents`
+  without decompressing compressed children. On Linux with Codex 0.173.0, a
+  separate stdio `thread/revert` fixture verified live rollout stem rotation across
+  two reverts (pre-next-turn Turn 1 history preservation, Turn 3 accumulation, and
+  2-hop `history_base` chain resolution in `Views`, `RolloutReaderCache`, and
+  `findRollout` fallback). A later run in the `includeSubagents`
   fixture (Linux, Codex 0.172.0, tmux 3.5a) also reloaded the Codex worker under
   `WSLENV` vs `WSL_DISTRO_NAME` to check icons/text counts and stale markers in
   tmux. Both POSIX and Windows native suites verify process exit before deleting

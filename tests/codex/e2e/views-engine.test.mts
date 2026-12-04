@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import zlib, { zstdDecompressSync } from 'node:zlib'
 import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { codexComposer } from '../../../src/hosts/codex/footer.ts'
-import { RolloutReader } from '../../../src/hosts/codex/rollout.ts'
+import { RolloutReader, findRollout } from '../../../src/hosts/codex/rollout.ts'
 import { Views, selectedView } from '../../../src/hosts/codex/views.ts'
 import { foldDescendantCounts, RolloutReaderCache } from '../../../src/cli/codex/worker.ts'
 import { detectWsl } from '../../../src/node/wsl.ts'
@@ -901,6 +901,162 @@ test('official Codex includeSubagents retains compressed child rollouts after ro
       const kill = setTimeout(() => child.kill('SIGKILL'), 2000)
       try { await exit } finally { clearTimeout(kill) }
     }
+    await removeNativeFixture(dir)
+  }
+})
+
+test('official Codex thread/revert rollout rotation preserves history across Views, RolloutReaderCache and findRollout', { timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-codex-revert-e2e-'))
+  const cfg = join(dir, 'codex'), project = join(dir, 'project'), temporary = join(dir, 'tmp')
+  for (const folder of [cfg, project, temporary]) await mkdir(folder)
+
+  let posts = 0
+  const provider = createServer(async (req, res) => {
+    if (req.method !== 'POST') { res.end('{}'); return }
+    for await (const _ of req) {}
+    const id = `resp_${++posts}`
+    const events = [
+      { type: 'response.created', response: { id } },
+      { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', id: `msg_${id}`,
+        content: [{ type: 'output_text', text: `REVERT_E2E_${posts}` }] } },
+      { type: 'response.completed', response: { id, usage: {
+        input_tokens: 1000 * posts, input_tokens_details: { cached_tokens: 0 },
+        output_tokens: 100 * posts, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 1100 * posts,
+      } } },
+    ]
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' })
+    res.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+  })
+  provider.listen(0, '127.0.0.1'); await once(provider, 'listening')
+  const port = (provider.address() as { port: number }).port
+
+  await writeFile(join(cfg, 'config.toml'), `model = "gpt-6.1-sol"
+model_provider = "local_mock"
+model_reasoning_effort = "low"
+model_context_window = 200000
+check_for_update_on_startup = false
+[features]
+plugins = false
+[model_providers.local_mock]
+name = "Local test"
+base_url = "http://127.0.0.1:${port}/v1"
+env_key = "VARGUS_LOCAL_TEST_KEY"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = false
+[projects.${JSON.stringify(project)}]
+trust_level = "trusted"
+`)
+
+  const env = nativeFixtureEnv(dir, {
+    CODEX_HOME: cfg, TMPDIR: temporary, VARGUS_LOCAL_TEST_KEY: 'local-test-only',
+    NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+  })
+  const child = spawn('codex', ['app-server', '--stdio'], { cwd: project, env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const lines = createInterface({ input: child.stdout })
+  let errors = '', sequence = 0
+  child.stderr.on('data', data => { errors = (errors + String(data)).slice(-4000) })
+  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  const turnDone: Array<(params: any) => void> = []
+  lines.on('line', line => {
+    let message: any; try { message = JSON.parse(line) } catch { return }
+    if (message.id && pending.has(message.id)) {
+      const request = pending.get(message.id)!; pending.delete(message.id); clearTimeout(request.timer)
+      if (message.error) request.reject(new Error(JSON.stringify(message.error)))
+      else request.resolve(message.result)
+    } else if (message.method === 'turn/completed') {
+      const done = turnDone.shift()
+      if (done) done(message.params)
+    }
+  })
+  const rpc = (method: string, params: unknown): Promise<any> => new Promise((resolve, reject) => {
+    const id = ++sequence
+    const timer = setTimeout(() => reject(new Error(`${method} timed out: ${errors}`)), 15000)
+    pending.set(id, { resolve, reject, timer })
+    child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
+  })
+  const waitTurn = (): Promise<any> => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`turn/completed timed out: ${errors}`)), 15000)
+    turnDone.push(params => { clearTimeout(timer); resolve(params) })
+  })
+
+  try {
+    await rpc('initialize', { clientInfo: { name: 'vargus_revert_test', version: '0.1.0' }, capabilities: { experimentalApi: true } })
+    const started = await rpc('thread/start', { cwd: project })
+    const threadId: string = started.thread.id
+    const f0: string = started.thread.path
+
+    const w1 = waitTurn()
+    const t1 = await rpc('turn/start', { threadId, input: [{ type: 'text', text: 'turn one' }] })
+    await w1
+    const w2 = waitTurn()
+    const t2 = await rpc('turn/start', { threadId, input: [{ type: 'text', text: 'turn two' }] })
+    await w2
+
+    const views = new Views(cfg, threadId, f0)
+    const replaced: string[] = []
+    const readers = new RolloutReaderCache(cfg, undefined, id => replaced.push(id))
+    await views.refresh(false)
+    const r0 = readers.get(views.known.get(threadId)!)
+    await r0.poll(false)
+    const startedAt = r0.collector.snapshot()!.session.startedAt
+    assert.equal(r0.collector.snapshot()!.session.counts.tokens, 3300) // Turn 1 (1100) + Turn 2 (2200)
+
+    // Revert before Turn 2: creates continuation F1 with history_base pointing to F0; immediately before Turn 3, Turn 1 totals remain intact.
+    const rev1 = await rpc('thread/revert', { threadId, beforeTurnId: t2.turn.id })
+    const f1: string = rev1.thread.path
+    assert.notEqual(f1, f0)
+    await views.refresh(false)
+    assert.equal(views.known.get(threadId)?.file, f1)
+    assert.equal(views.known.get(threadId)?.prefixes?.length, 1)
+    const r1 = readers.get(views.known.get(threadId)!)
+    assert.deepEqual(replaced, [threadId])
+    await r1.poll(false)
+    assert.equal(r1.collector.snapshot()!.session.startedAt, startedAt)
+    assert.equal(r1.collector.snapshot()!.session.counts.tokens, 1100)
+
+    // Turn 3 on F1 updates cumulative tokens cleanly without duplicating Turn 1.
+    const w3 = waitTurn()
+    const t3 = await rpc('turn/start', { threadId, input: [{ type: 'text', text: 'turn three' }] })
+    await w3
+    await r1.poll(false)
+    assert.equal(r1.collector.snapshot()!.session.counts.tokens, 4400) // Turn 1 (1100) + Turn 3 (3300)
+
+    // Turn 4 + second revert before Turn 4: produces 2-hop chain F0 -> F1 -> F2 and verifies findRollout fallback with codex off PATH.
+    const w4 = waitTurn()
+    const t4 = await rpc('turn/start', { threadId, input: [{ type: 'text', text: 'turn four' }] })
+    await w4
+    const rev2 = await rpc('thread/revert', { threadId, beforeTurnId: t4.turn.id })
+    const f2: string = rev2.thread.path
+    assert.notEqual(f2, f1)
+    await views.refresh(false)
+    assert.equal(views.known.get(threadId)?.file, f2)
+    assert.equal(views.known.get(threadId)?.prefixes?.length, 2)
+    const r2 = readers.get(views.known.get(threadId)!)
+    await r2.poll(false)
+    assert.equal(r2.collector.snapshot()!.session.counts.tokens, 4400)
+
+    const emptyBin = join(dir, 'empty-bin')
+    await mkdir(emptyBin)
+    const priorPath = process.env.PATH
+    process.env.PATH = emptyBin
+    try {
+      assert.equal(await findRollout(cfg, threadId), f2)
+    } finally {
+      if (priorPath === undefined) delete process.env.PATH
+      else process.env.PATH = priorPath
+    }
+    void t1
+    void t3
+  } finally {
+    for (const request of pending.values()) clearTimeout(request.timer)
+    lines.close()
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit'); child.kill('SIGTERM')
+      const kill = setTimeout(() => child.kill('SIGKILL'), 2000)
+      try { await exit } finally { clearTimeout(kill) }
+    }
+    provider.closeAllConnections(); await new Promise<void>(done => provider.close(() => done()))
     await removeNativeFixture(dir)
   }
 })

@@ -227,11 +227,13 @@ that saved layout; it does not remove your `thread-id` preference.
 ## Readings and view changes
 
 The helper follows the displayed parent or subagent through Alt+Left/Right and
-`/subagents`. By default (`includeSubagents: true`), each view folds saved,
-attributable descendant threads' tokens, tools, agents and skills into the
-displayed view (Main shows the whole saved family; a subagent view shows its own
-subtree; ephemeral, ambiguous, unreadable, corrupt, replaced and unsupported
-mixed-history logs are skipped). Setting `includeSubagents: false` shows each
+`/subagents`, including live rollout rotations after reverting a turn. By default
+(`includeSubagents: true`), each view folds saved, attributable descendant
+threads' tokens, tools, agents and skills into the displayed view (Main shows
+the whole saved family; a subagent view shows its own subtree; internal
+`guardian` review subagents fold their tokens when `tokens` is enabled without
+adding view entries or tool/agent/skill counts; ephemeral, ambiguous,
+unreadable, corrupt, replaced and unsupported mixed-history logs are skipped). Setting `includeSubagents: false` shows each
 view's own recorded readings without aggregating children. Context, cache hit %,
 output speed (`t/s`), model, effort, Fast mode, session age, rate limits and
 repository readings always follow the displayed thread. VArgus matches Codex's
@@ -336,7 +338,8 @@ restoration uses saved configuration, including its default layout when unset.
 
 Codex can report a current transcript with an extra UUID suffix while an older
 same-thread file remains. VArgus uses the reported path and validates its metadata;
-it does not pick the newest filename. The root view stays pinned to that path.
+it does not pick the newest filename. The root view starts pinned to that path
+and advances only along validated continuation rotations (`-<threadId>_<uuid>`).
 
 Saved session logs and composer recognition are version-sensitive. Linux tmux
 checks used Codex 0.167.0 through 0.172.0. For coverage by build, including native

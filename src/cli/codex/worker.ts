@@ -6,7 +6,7 @@ import { addCounts, type Counts } from '../../core/session.ts'
 import { restoreFooter, clearFooter, codexComposer, footerCommandError, footerIdentity, savedFooterSettings, FooterSettings } from '../../hosts/codex/footer.ts'
 import { cachedModelDefault, type ModelDefault } from '../../hosts/codex/model-defaults.ts'
 import { CODEX_THEME, resolveCodexOptions, workerOptions, type SavedOptions } from '../../hosts/codex/options.ts'
-import { RolloutReader } from '../../hosts/codex/rollout.ts'
+import { RolloutReader, rolloutStem, type RolloutPrefix } from '../../hosts/codex/rollout.ts'
 import { Views, readingHold, selectedView, type View, type ViewScreen } from '../../hosts/codex/views.ts'
 import { en } from '../../i18n/en.ts'
 import { OptionsPoller } from '../../node/options.ts'
@@ -30,6 +30,24 @@ type Request = { id: string; action: 'on' | 'off' }
 const IDLE_RENEW_MS = 3000
 const VIEWS_REFRESH_MS = 3000
 
+function needsPrefixReload(
+  reader: RolloutReader,
+  nextPrefixes: readonly RolloutPrefix[] | undefined,
+): boolean {
+  const current = reader.prefixes
+  const next = nextPrefixes ?? []
+  if (!reader.prefixesReady) {
+    if (current.length !== next.length) return true
+    for (let i = 0; i < current.length; i++) {
+      const l = current[i]!, r = next[i]!
+      if (l.endOrdinalExclusive !== r.endOrdinalExclusive || l.file !== r.file) return true
+    }
+    return false
+  }
+  return next.some(n => !current.some(c =>
+    c.endOrdinalExclusive === n.endOrdinalExclusive && rolloutStem(c.file) === rolloutStem(n.file)))
+}
+
 export class RolloutReaderCache {
   private readers = new Map<string, RolloutReader>()
   private home: string
@@ -40,9 +58,9 @@ export class RolloutReaderCache {
   }
   get(view: View): RolloutReader {
     let reader = this.readers.get(view.thread)
-    if (!reader || reader.file !== view.file) {
+    if (!reader || reader.file !== view.file || needsPrefixReload(reader, view.prefixes)) {
       if (reader) this.onReplace?.(view.thread)
-      reader = new RolloutReader(view.file, view.thread, view.cwd, this.home, this.modelDefault)
+      reader = new RolloutReader(view.file, view.thread, view.cwd, this.home, this.modelDefault, view.prefixes)
       this.readers.set(view.thread, reader)
     }
     return reader
@@ -52,20 +70,28 @@ export class RolloutReaderCache {
 export async function foldDescendantCounts(
   descendants: readonly View[],
   getReader: (view: View) => RolloutReader,
+  tokenOnly: readonly View[] = [],
 ): Promise<Counts | undefined> {
   let extraCounts: Counts | undefined
-  for (const child of descendants) {
-    const childReader = getReader(child)
-    try {
-      await childReader.poll(false)
-      if (childReader.attributable) {
-        const counts = childReader.collector.snapshot()?.session.counts
-        if (counts) extraCounts = extraCounts ? addCounts(extraCounts, counts) : { ...counts }
+  const fold = async (views: readonly View[], tokensOnly: boolean) => {
+    for (const child of views) {
+      const childReader = getReader(child)
+      try {
+        await childReader.poll(false)
+        if (childReader.attributable) {
+          const counts = childReader.collector.snapshot()?.session.counts
+          if (counts) {
+            const delta = tokensOnly ? { tokens: counts.tokens, tools: 0, agents: 0, skills: 0 } : counts
+            extraCounts = extraCounts ? addCounts(extraCounts, delta) : { ...delta }
+          }
+        }
+      } catch {
+        // Skip unreadable, corrupt, replaced, or mixed-history descendant logs without affecting the active view.
       }
-    } catch {
-      // Skip unreadable, corrupt, replaced, or mixed-history descendant logs without affecting the active view.
     }
   }
+  await fold(descendants, false)
+  await fold(tokenOnly, true)
   return extraCounts
 }
 
@@ -268,7 +294,11 @@ export async function rowWorker(spec: Spec): Promise<number> {
             lines.set(view.thread, viewLine)
           }
           const extraCounts = foldSubagents
-            ? await foldDescendantCounts(views.descendants(view.thread), getReader)
+            ? await foldDescendantCounts(
+                views.descendants(view.thread),
+                getReader,
+                options.tokens ? views.guardiansFor(view.thread) : undefined,
+              )
             : undefined
           width = await getWidth()
           parts = await viewLine.parts(width, extraCounts)

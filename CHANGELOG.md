@@ -8,6 +8,11 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- Fold Codex CLI `guardian` review subagent tokens (`source.subagent.other === "guardian"`)
+  into parent and subagent subtrees under `includeSubagents: true` when `tokens`
+  is enabled, without adding `guardian` views to navigation/footer selection or
+  folding their tool, agent, or skill counts (and skipping guardian polling when
+  `tokens` is `false`).
 - Include prompt cache-write tokens (`cache_creation_input_tokens` in Claude Code
   and `cacheWrite` in OmO Native, across both main sessions and subagents) in
   `token:` while keeping cache reads excluded.
@@ -17,6 +22,11 @@ Notable changes to this project. The format follows
 
 ### Fixed
 
+- Preserved Codex CLI history, cumulative tokens, start time, and call/skill
+  counts across live rollout stem rotations (`-<threadId>_<uuid>.jsonl`, such as
+  after reverting a turn) by tracking continuation chains and replaying `history_base`
+  prefix segments in `Views`, `RolloutReader`, `RolloutReaderCache`, and
+  `findRollout`.
 - Recovered missing Codex CLI context-compaction tokens by reading cumulative
   `token_usage_record.payload.thread_token_usage` alongside
   `token_count.info.total_token_usage` when `token_count` omits compaction

@@ -1,7 +1,7 @@
 // Read-only adapter for official Codex JSONL history (0.167.0).
 // Hooks document this format as unstable; keep fixtures and live checks current.
 import { open, readdir, realpath, stat } from 'node:fs/promises'
-import { join, relative, isAbsolute, sep } from 'node:path'
+import { basename, join, relative, isAbsolute, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { createZstdDecompress } from 'node:zlib'
 import { codexRead } from './read.ts'
@@ -13,6 +13,129 @@ import type { Usage } from './protocol.ts'
 export const isCompressedRollout = (path: string): boolean => path.endsWith('.jsonl.zst')
 export const isRolloutFile = (path: string): boolean => path.endsWith('.jsonl') || isCompressedRollout(path)
 export const rolloutStem = (path: string): string => isCompressedRollout(path) ? path.slice(0, -4) : path
+
+export type RolloutPrefix = { file: string; endOrdinalExclusive: number }
+export type RolloutHistoryBase = { threadId: string; endOrdinalExclusive: number }
+export type RolloutSegmentMeta = {
+  file: string
+  kind: 'base' | 'continuation' | 'other'
+  key: string
+  tsMs?: number
+  historyBase?: RolloutHistoryBase
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+const isUuidV7 = (id: string): boolean => UUID_PATTERN.test(id) && id[14] === '7'
+
+export function parseRolloutSegment(file: string, threadId: string): { kind: 'base' | 'continuation' | 'other'; key: string } {
+  const base = basename(rolloutStem(file))
+  if (base.endsWith(`-${threadId}.jsonl`)) return { kind: 'base', key: threadId }
+  const prefix = `-${threadId}_`
+  const idx = base.lastIndexOf(prefix)
+  if (idx >= 0 && base.endsWith('.jsonl')) {
+    const suffix = base.slice(idx + prefix.length, -6)
+    if (UUID_PATTERN.test(suffix)) return { kind: 'continuation', key: suffix }
+  }
+  return { kind: 'other', key: rolloutStem(file) }
+}
+
+export function parseRolloutHistoryBase(payload: any): RolloutHistoryBase | undefined {
+  const hb = payload?.history_base
+  if (!hb || typeof hb !== 'object') return undefined
+  if (typeof hb.thread_id !== 'string' || !hb.thread_id) return undefined
+  if (!Number.isSafeInteger(hb.end_ordinal_exclusive) || hb.end_ordinal_exclusive < 0) return undefined
+  return { threadId: hb.thread_id, endOrdinalExclusive: hb.end_ordinal_exclusive }
+}
+
+export function parseRolloutTimestampMs(meta: any): number | undefined {
+  for (const raw of [meta?.payload?.timestamp, meta?.timestamp]) {
+    if (typeof raw !== 'string') continue
+    const ms = Date.parse(raw)
+    if (Number.isFinite(ms)) return ms
+  }
+  return undefined
+}
+
+function isHistoryAncestor<T extends RolloutSegmentMeta>(
+  descendant: T,
+  ancestorKey: string,
+  segments: ReadonlyMap<string, T>,
+): boolean {
+  const visited = new Set<string>([descendant.key])
+  let cur: T | undefined = descendant
+  while (cur?.historyBase) {
+    const parentKey = cur.historyBase.threadId
+    if (parentKey === ancestorKey) return true
+    if (visited.has(parentKey)) return false
+    visited.add(parentKey)
+    cur = segments.get(parentKey)
+  }
+  return false
+}
+
+export function compareRolloutSegments<T extends RolloutSegmentMeta>(
+  a: T,
+  b: T,
+  segments: ReadonlyMap<string, T>,
+): -1 | 0 | 1 {
+  if (a.key === b.key) return 0
+  const aDesc = isHistoryAncestor(a, b.key, segments)
+  const bDesc = isHistoryAncestor(b, a.key, segments)
+  if (aDesc && !bDesc) return 1
+  if (bDesc && !aDesc) return -1
+  if (aDesc && bDesc) return 0
+  if (a.kind === 'base' && b.kind === 'continuation') {
+    if (a.tsMs !== undefined && b.tsMs !== undefined && b.tsMs > a.tsMs) return -1
+    if (isUuidV7(a.key) && isUuidV7(b.key) && b.key > a.key
+      && (a.tsMs === undefined || b.tsMs === undefined || b.tsMs === a.tsMs)) return -1
+    return 0
+  }
+  if (a.kind === 'continuation' && b.kind === 'base') {
+    if (a.tsMs !== undefined && b.tsMs !== undefined && a.tsMs > b.tsMs) return 1
+    if (isUuidV7(a.key) && isUuidV7(b.key) && a.key > b.key
+      && (a.tsMs === undefined || b.tsMs === undefined || a.tsMs === b.tsMs)) return 1
+    return 0
+  }
+  if (a.tsMs !== undefined && b.tsMs !== undefined && a.tsMs !== b.tsMs) return a.tsMs > b.tsMs ? 1 : -1
+  if (isUuidV7(a.key) && isUuidV7(b.key) && a.key !== b.key) return a.key > b.key ? 1 : -1
+  return 0
+}
+
+export function selectActiveSegment<T extends RolloutSegmentMeta>(segments: ReadonlyMap<string, T>): T | undefined {
+  if (segments.size === 0) return undefined
+  if (segments.size === 1) return segments.values().next().value
+  for (const seg of segments.values()) if (seg.kind === 'other') return undefined
+  const list = [...segments.values()]
+  let winner: T | undefined
+  for (const candidate of list) {
+    if (list.every(other => other === candidate || compareRolloutSegments(candidate, other, segments) > 0)) {
+      if (winner) return undefined
+      winner = candidate
+    }
+  }
+  return winner
+}
+
+export function buildRolloutPrefixes<T extends RolloutSegmentMeta>(
+  active: T,
+  segments: ReadonlyMap<string, T>,
+): RolloutPrefix[] | undefined {
+  const prefixes: RolloutPrefix[] = []
+  const visited = new Set<string>([active.key])
+  let cur: T | undefined = active
+  while (cur?.historyBase) {
+    const parentKey = cur.historyBase.threadId
+    if (visited.has(parentKey)) break
+    const prev = segments.get(parentKey)
+    if (!prev) break
+    visited.add(parentKey)
+    prefixes.push({ file: prev.file, endOrdinalExclusive: cur.historyBase.endOrdinalExclusive })
+    cur = prev
+  }
+  if (prefixes.length === 0) return undefined
+  prefixes.reverse()
+  return prefixes
+}
 
 type ZstdFrameSpan = { kind: 'data' | 'skip'; start: number; end: number }
 
@@ -222,8 +345,31 @@ export async function findRollout(home: string, thread: string, reported?: strin
       if (!stems.has(stem) || !isCompressedRollout(file)) stems.set(stem, file)
     }
     const found = [...stems.values()]
-    if (found.length !== 1) throw error
-    return savedTranscript(home, thread, join(directory, found[0]!))
+    if (found.length === 0) throw error
+    if (found.length === 1) return savedTranscript(home, thread, join(directory, found[0]!))
+    const segments = new Map<string, RolloutSegmentMeta>()
+    for (const rel of found) {
+      const file = join(directory, rel)
+      const line = await readFirstRolloutLine(file).catch(() => undefined)
+      if (!line) throw error
+      let meta: any
+      try { meta = JSON.parse(line) } catch { throw error }
+      if (!meta || typeof meta !== 'object' || meta.type !== 'session_meta' || meta.payload?.id !== thread) {
+        throw error
+      }
+      const segInfo = parseRolloutSegment(file, thread)
+      if (segInfo.kind === 'other' || segments.has(segInfo.key)) throw error
+      segments.set(segInfo.key, {
+        file,
+        kind: segInfo.kind,
+        key: segInfo.key,
+        tsMs: parseRolloutTimestampMs(meta),
+        historyBase: parseRolloutHistoryBase(meta.payload),
+      })
+    }
+    const active = selectActiveSegment(segments)
+    if (!active) throw error
+    return savedTranscript(home, thread, active.file)
   }
   if (result?.thread?.id !== thread || result.thread.ephemeral || typeof result.thread.path !== 'string') {
     throw new Error(`Cannot resolve a current saved Codex transcript for thread ${thread}. Ephemeral chats are not supported.`)
@@ -254,13 +400,27 @@ export class RolloutReader {
   private historyError: string | undefined
   private zstReplay: { ino: number; mtimeMs: number; size: number } | undefined
   readonly file: string
+  readonly prefixes: readonly RolloutPrefix[]
+  private nextPrefix = 0
   private thread: string
   private modelProvider: string | undefined
   private modelDefault: ModelDefault | undefined
-  constructor(file: string, thread: string, cwd: string, home: string, modelDefault?: ModelDefault) {
+  constructor(
+    file: string,
+    thread: string,
+    cwd: string,
+    home: string,
+    modelDefault?: ModelDefault,
+    prefixes?: readonly RolloutPrefix[],
+  ) {
     this.file = file; this.thread = thread
     this.modelDefault = modelDefault
+    this.prefixes = prefixes ? [...prefixes] : []
     this.collector = new CodexCollector(cwd, home)
+  }
+
+  get prefixesReady(): boolean {
+    return this.nextPrefix >= this.prefixes.length
   }
 
   get attributable(): boolean {
@@ -342,13 +502,21 @@ export class RolloutReader {
         if (counts) { counts.agents = 0; counts.skills = 0 }
         throw new Error(FOREIGN_THREAD_ERROR)
       }
-      if (!this.selected && p.history_mode === 'paginated'
-        && Number.isSafeInteger(p.subagent_history_start_ordinal) && p.subagent_history_start_ordinal > 0) {
-        this.historyStart = p.subagent_history_start_ordinal
+      if (!this.selected) {
+        if (p.history_mode === 'paginated'
+          && Number.isSafeInteger(p.subagent_history_start_ordinal) && p.subagent_history_start_ordinal > 0) {
+          this.historyStart = p.subagent_history_start_ordinal
+        }
+        this.collector.start(p.cwd, Date.parse(p.timestamp ?? record.timestamp!) / 1000)
+        this.modelProvider = p.model_provider
+        this.selected = true
+      } else {
+        this.collector.snapshot()!.core.cwd = p.cwd
+        this.modelProvider = p.model_provider
+        this.modelOutputPending = false
+        this.sawUsageRecordForStep = false
+        this.clearGenTiming()
       }
-      this.collector.start(p.cwd, Date.parse(p.timestamp ?? record.timestamp!) / 1000)
-      this.modelProvider = p.model_provider
-      this.selected = true
     }
     if (!this.selected) return
     const v = this.collector.snapshot()!
@@ -583,8 +751,136 @@ export class RolloutReader {
     } finally { await file.close() }
   }
 
+  private async replayPrefix(prefix: RolloutPrefix): Promise<void> {
+    if (prefix.endOrdinalExclusive <= 0) return
+    const handle = await open(prefix.file, 'r')
+    let pending = ''
+    const decoder = new TextDecoder()
+    let stop = false
+    const drain = (flushTrailing = false): void => {
+      for (;;) {
+        const end = pending.indexOf('\n')
+        let rawLine: string | undefined
+        if (end >= 0) {
+          rawLine = pending.slice(0, end)
+          pending = pending.slice(end + 1)
+        } else if (flushTrailing) {
+          rawLine = pending
+          pending = ''
+        } else {
+          break
+        }
+        const line = rawLine.trim()
+        if (!line) {
+          if (flushTrailing && end < 0) break
+          continue
+        }
+        let record: unknown
+        try {
+          record = JSON.parse(line)
+        } catch {
+          this.failHistory('The Codex transcript contains invalid JSON.')
+        }
+        if (!record || typeof record !== 'object' || Array.isArray(record)
+          || typeof (record as RecordLine).type !== 'string' || (record as RecordLine).type === '') {
+          this.failHistory('The Codex transcript contains an invalid record.')
+        }
+        const rec = record as RecordLine
+        if (!Number.isSafeInteger(rec.ordinal) || rec.ordinal! < 0) {
+          this.failHistory('The paginated Codex transcript is missing a valid ordinal; turn VArgus off and on again.')
+        }
+        if (rec.ordinal! >= prefix.endOrdinalExclusive) {
+          stop = true
+          pending = ''
+          return
+        }
+        try {
+          this.observe(rec)
+        } catch (error) {
+          if (error instanceof Error && error.message === FOREIGN_THREAD_ERROR) {
+            this.failHistory(FOREIGN_THREAD_ERROR)
+          }
+          throw error
+        }
+        if (flushTrailing && end < 0) break
+      }
+    }
+    try {
+      if (isCompressedRollout(prefix.file)) {
+        const info = await handle.stat()
+        if (info.size === 0) this.failHistory('The compressed Codex transcript could not be decompressed.')
+        const frames = await validateZstdFrames(handle, info.size)
+        if (!frames) this.failHistory('The compressed Codex transcript could not be decompressed.')
+        let decompressedBytes = 0
+        try {
+          for (const frame of frames) {
+            if (stop) break
+            const source = Readable.from(readHandleSpan(handle, frame.start, frame.end))
+            const zstd = createZstdDecompress()
+            source.on('error', error => zstd.destroy(error))
+            source.pipe(zstd)
+            try {
+              for await (const chunk of zstd) {
+                const buf = chunk as Buffer
+                decompressedBytes += buf.length
+                pending += decoder.decode(buf, { stream: true })
+                if (buf.includes(0x0a)) drain()
+                if (stop) break
+              }
+            } finally {
+              source.on('error', () => {})
+              zstd.on('error', () => {})
+              source.unpipe(zstd)
+              source.destroy()
+              zstd.destroy()
+            }
+          }
+          if (!stop) {
+            pending += decoder.decode()
+            drain(true)
+            if (decompressedBytes === 0) {
+              this.failHistory('The compressed Codex transcript could not be decompressed.')
+            }
+          }
+        } catch (error) {
+          if (this.historyError !== undefined) throw error
+          const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? '')
+          if (code.startsWith('ZSTD_') || decompressedBytes > 0) {
+            this.failHistory('The compressed Codex transcript could not be decompressed.')
+          }
+          throw error
+        }
+      } else {
+        const buffer = Buffer.allocUnsafe(64 * 1024)
+        let offset = 0
+        for (;;) {
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
+          if (!bytesRead) break
+          offset += bytesRead
+          const chunk = buffer.subarray(0, bytesRead)
+          pending += decoder.decode(chunk, { stream: true })
+          if (chunk.includes(0x0a)) drain()
+          if (stop) break
+        }
+        if (!stop) {
+          pending += decoder.decode()
+          drain(true)
+        }
+      }
+      this.modelOutputPending = false
+      this.sawUsageRecordForStep = false
+      this.clearGenTiming()
+    } finally {
+      await handle.close()
+    }
+  }
+
   async poll(resolveModelDefault = true): Promise<void> {
     if (this.historyError !== undefined) throw new Error(this.historyError)
+    while (this.nextPrefix < this.prefixes.length) {
+      await this.replayPrefix(this.prefixes[this.nextPrefix]!)
+      this.nextPrefix++
+    }
     if (isCompressedRollout(this.file)) {
       await this.pollCompressed()
     } else if (this.offset > 0) {

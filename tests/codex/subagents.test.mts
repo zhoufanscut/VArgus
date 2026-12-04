@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, appendFile, readFile, rm } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -406,6 +406,277 @@ test('Codex descendant folding recovers compacted child tokens from thread_token
     assert.match(rendered, /token:15\.3k\(80%\)/)
     assert.match(rendered, /ctx:0%/)
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('foldDescendantCounts folds guardian tokens only and skips guardian decompression when tokens are disabled', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-codex-guardians-'))
+  const sessions = join(dir, 'sessions')
+  await mkdir(sessions)
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const parentFile = join(sessions, 'rollout-parent.jsonl')
+    await writeFile(parentFile, jsonl([
+      sessionMeta('parent', '/repo'),
+      settings('parent', 'gpt-6.1-sol', 'high', '/repo'),
+      tokenCount(2_500, 0, 0),
+      toolItem('parent', 'p-t1'),
+      agentSpawn('parent', 'p-a1'),
+    ]))
+    await writeFile(join(sessions, 'rollout-child.jsonl'), jsonl([
+      sessionMeta('child', '/repo', 'parent', '/root/child'),
+      tokenCount(4_000, 0, 0),
+      toolItem('child', 'c-t1'),
+      toolItem('child', 'c-t2'),
+      agentSpawn('child', 'c-a1'),
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'c1' } },
+      skillInjection('c1', 'beta'),
+    ]))
+    // Root guardian (plain): 5000 tokens + 2 tools + 1 skill — only tokens may fold.
+    await writeFile(join(sessions, 'rollout-g-root.jsonl'), jsonl([
+      {
+        type: 'session_meta',
+        payload: {
+          id: 'g-root', cwd: '/repo', timestamp: '2026-12-04T01:00:00Z',
+          source: { subagent: { other: 'guardian' } }, parent_thread_id: 'parent', thread_source: 'guardian_review',
+        },
+      },
+      tokenCount(5_000, 0, 0),
+      toolItem('g-root', 'gr-t1'),
+      toolItem('g-root', 'gr-t2'),
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'gr1' } },
+      skillInjection('gr1', 'guard-skill'),
+    ]))
+    // Child guardian (.jsonl.zst, paginated): skips pre-historyStart, counts 3000 tokens, zeroes 1 tool.
+    await writeFile(join(sessions, 'rollout-g-child.jsonl.zst'), zlib.zstdCompressSync(Buffer.from(jsonl([
+      {
+        ordinal: 0, type: 'session_meta',
+        payload: {
+          id: 'g-child', cwd: '/repo', timestamp: '2026-12-04T01:00:00Z',
+          source: { subagent: { other: 'guardian' } }, parent_thread_id: 'child',
+          history_mode: 'paginated', subagent_history_start_ordinal: 2,
+        },
+      },
+      { ...tokenCount(80_000, 0, 0), ordinal: 1 },
+      { ...tokenCount(3_000, 0, 0), ordinal: 2 },
+      { ...toolItem('g-child', 'gc-t1'), ordinal: 3 },
+    ]))))
+    // Foreign guardian & corrupt guardian: both must be ignored.
+    await writeFile(join(sessions, 'rollout-g-foreign.jsonl'), jsonl([
+      {
+        type: 'session_meta',
+        payload: { id: 'g-foreign', cwd: '/other', source: { subagent: { other: 'guardian' } }, parent_thread_id: 'other' },
+      },
+      tokenCount(9_000, 0, 0),
+    ]))
+    await writeFile(join(sessions, 'rollout-g-corrupt.jsonl'), jsonl([
+      {
+        type: 'session_meta',
+        payload: { id: 'g-corrupt', cwd: '/repo', source: { subagent: { other: 'guardian' } }, parent_thread_id: 'parent' },
+      },
+    ]) + '{broken\n')
+
+    const views = new Views(dir, 'parent', parentFile)
+    const readers = new RolloutReaderCache(dir)
+    await views.refresh(true)
+    const callsAfterRefresh = decompressCalls
+    assert.equal(callsAfterRefresh, 1, 'positive control: refresh(true) inspects compressed guardian header once')
+    const rootReader = readers.get(views.known.get('parent')!)
+    await rootReader.poll(true)
+
+    const rootExtra = await foldDescendantCounts(views.descendants('parent'), v => readers.get(v), views.guardiansFor('parent'))
+    assert.deepEqual(rootExtra, { tokens: 12_000, tools: 2, agents: 1, skills: 1 })
+    assert.equal(decompressCalls, callsAfterRefresh + 1, 'positive control: folding guardians decompresses g-child once')
+
+    const opts = resolveCodexOptions({ session: false, repo: false, branch: false, status: false, includeSubagents: true })
+    const rendered = await codexLine(rootReader.collector, opts, theme)(500, rootExtra)
+    assert.match(rendered, /token:14\.5k\(0%\)/)
+    assert.match(rendered, /🔧3 🤖2 ⚡1/)
+
+    // Child subtree folds only its own child guardian's tokens.
+    const childExtra = await foldDescendantCounts(views.descendants('child'), v => readers.get(v), views.guardiansFor('child'))
+    assert.deepEqual(childExtra, { tokens: 3_000, tools: 0, agents: 0, skills: 0 })
+
+    // When tokens are disabled (only callCounts enabled -> no guardians passed), compressed guardians are not polled/decompressed during fold.
+    const noTokReaders = new RolloutReaderCache(dir)
+    const callsBeforeNoTok = decompressCalls
+    const noTokExtra = await foldDescendantCounts(views.descendants('parent'), v => noTokReaders.get(v))
+    assert.deepEqual(noTokExtra, { tokens: 4_000, tools: 2, agents: 1, skills: 1 })
+    assert.equal(decompressCalls, callsBeforeNoTok)
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('live rollout rotation via Views and RolloutReaderCache preserves counts, updates readers, and skips compressed replayed prefixes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-codex-live-rotation-'))
+  const sessions = join(dir, 'sessions')
+  await mkdir(sessions)
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const parentId = '019a0000-0000-7000-8000-000000000101'
+    const childId = '019a0000-0000-7000-8000-000000000102'
+    const pU = '019a0000-0001-7000-8000-000000000103'
+    const cU = '019a0000-0002-7000-8000-000000000104'
+    const f0 = join(sessions, `rollout-2026-12-04T01-00-00-${parentId}.jsonl`)
+    const f1 = join(sessions, `rollout-2026-12-04T02-00-00-${parentId}_${pU}.jsonl`)
+    const f0Zst = `${f0}.zst`
+    const c0 = join(sessions, `rollout-2026-12-04T01-00-00-${childId}.jsonl`)
+    const c1 = join(sessions, `rollout-2026-12-04T02-00-00-${childId}_${cU}.jsonl`)
+
+    await writeFile(f0, jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai', source: 'cli' } },
+      { ordinal: 1, ...settings(parentId, 'gpt-6.1-sol', 'high', '/repo') },
+      { ordinal: 2, ...tokenCount(2_500, 0, 0) },
+      { ordinal: 3, ...toolItem(parentId, 'p-t1') },
+      { ordinal: 4, type: 'event_msg', payload: { type: 'task_started', turn_id: 'pt1' } },
+      { ordinal: 5, ...skillInjection('pt1', 'alpha') },
+    ]))
+    await writeFile(c0, jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: childId, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: '/root/child' } } } } },
+      { ordinal: 1, ...tokenCount(1_000, 0, 0) },
+    ]))
+
+    const replaced: string[] = []
+    const views = new Views(dir, parentId, f0)
+    const readers = new RolloutReaderCache(dir, undefined, id => replaced.push(id))
+    const getReader = (v: View) => readers.get(v)
+
+    await views.refresh(true)
+    await getReader(views.known.get(parentId)!).poll(false)
+    let extra = await foldDescendantCounts(views.descendants(parentId), getReader)
+    assert.deepEqual(extra, { tokens: 1_000, tools: 0, agents: 0, skills: 0 })
+
+    // Append reverted turn to F0 and create rotated F1 before any Turn 3 usage arrives.
+    await appendFile(f0, jsonl([
+      { ordinal: 6, ...tokenCount(50_000, 0, 0) },
+      { ordinal: 7, ...toolItem(parentId, 'p-reverted') },
+    ]))
+    await writeFile(f1, jsonl([
+      { ordinal: 6, type: 'session_meta', timestamp: '2026-12-04T02:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai', source: 'cli', history_base: { thread_id: parentId, end_ordinal_exclusive: 6 } } },
+    ]))
+    await views.refresh(true)
+    const rotatedRoot = getReader(views.known.get(parentId)!)
+    assert.deepEqual(replaced, [parentId])
+    await rotatedRoot.poll(false)
+    assert.equal(rotatedRoot.prefixesReady, true)
+    assert.equal(rotatedRoot.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(rotatedRoot.collector.snapshot()!.session.counts, { tokens: 2_500, tools: 1, agents: 0, skills: 1 })
+
+    // Compressing already-replayed prefix F0 must NOT replace the reader or decompress F0.zst on next poll.
+    await writeFile(f0Zst, zlib.zstdCompressSync(await readFile(f0)))
+    await rm(f0)
+    await appendFile(f1, jsonl([
+      { ordinal: 7, type: 'token_usage_record', payload: { thread_id: parentId, thread_token_usage: { input_tokens: 4_000, cached_input_tokens: 0, output_tokens: 200 } } },
+    ]))
+    await views.refresh(true)
+    const callsAfterViews = decompressCalls
+    assert.equal(getReader(views.known.get(parentId)!), rotatedRoot)
+    await rotatedRoot.poll(false)
+    assert.equal(decompressCalls, callsAfterViews, 'already-replayed compressed prefix must not be re-decompressed')
+    assert.equal(rotatedRoot.collector.snapshot()!.session.counts.tokens, 4_200)
+
+    // Removing the already-replayed prefix F0.zst altogether keeps the live reader intact (retaining F0 startedAt/tools/skills).
+    await rm(f0Zst)
+    await views.refresh(true)
+    assert.equal(views.known.get(parentId)?.prefixes, undefined)
+    assert.equal(getReader(views.known.get(parentId)!), rotatedRoot)
+    assert.deepEqual(replaced, [parentId])
+    assert.equal(rotatedRoot.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(rotatedRoot.collector.snapshot()!.session.counts, { tokens: 4_200, tools: 1, agents: 0, skills: 1 })
+
+    // Starting on F1 with refresh(false) when compressed prefix F0.zst was skipped, then enabling refresh(true):
+    // must reload the reader once F0.zst is discovered in prefixes.
+    const lateDir = join(dir, 'late')
+    const lateSessions = join(lateDir, 'sessions')
+    await mkdir(lateSessions, { recursive: true })
+    const l0 = join(lateSessions, `rollout-2026-12-04T01-00-00-${parentId}.jsonl`)
+    const l0Zst = `${l0}.zst`
+    const l1 = join(lateSessions, `rollout-2026-12-04T02-00-00-${parentId}_${pU}.jsonl`)
+    await writeFile(l0Zst, zlib.zstdCompressSync(Buffer.from(jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai', source: 'cli' } },
+      { ordinal: 1, ...toolItem(parentId, 'l-t1') },
+      { ordinal: 2, ...tokenCount(2_500, 0, 0) },
+    ]))))
+    await writeFile(l1, jsonl([
+      { ordinal: 3, type: 'session_meta', timestamp: '2026-12-04T02:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai', source: 'cli', history_base: { thread_id: parentId, end_ordinal_exclusive: 3 } } },
+    ]))
+    const lateReplaced: string[] = []
+    const lateViews = new Views(lateDir, parentId, l1)
+    const lateReaders = new RolloutReaderCache(lateDir, undefined, id => lateReplaced.push(id))
+    await lateViews.refresh(false)
+    assert.equal(lateViews.known.get(parentId)?.prefixes, undefined)
+    const lateInitial = lateReaders.get(lateViews.known.get(parentId)!)
+    await lateInitial.poll(false)
+    assert.equal(lateInitial.collector.snapshot()!.session.counts.tokens, 0)
+    await lateViews.refresh(true)
+    assert.equal(lateViews.known.get(parentId)?.prefixes?.length, 1)
+    const lateReloaded = lateReaders.get(lateViews.known.get(parentId)!)
+    assert.notEqual(lateReloaded, lateInitial)
+    assert.deepEqual(lateReplaced, [parentId])
+    await lateReloaded.poll(false)
+    assert.equal(lateReloaded.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(lateReloaded.collector.snapshot()!.session.counts, { tokens: 2_500, tools: 1, agents: 0, skills: 0 })
+
+    // Compressing an UNPOLLED plain prefix (!prefixesReady) before first poll must reload the reader onto .jsonl.zst.
+    const unreadyDir = join(dir, 'unready')
+    const unreadySessions = join(unreadyDir, 'sessions')
+    await mkdir(unreadySessions, { recursive: true })
+    const u0 = join(unreadySessions, `rollout-2026-12-04T01-00-00-${parentId}.jsonl`)
+    const u0Zst = `${u0}.zst`
+    const u1 = join(unreadySessions, `rollout-2026-12-04T02-00-00-${parentId}_${pU}.jsonl`)
+    await writeFile(u0, jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai', source: 'cli' } },
+      { ordinal: 1, ...toolItem(parentId, 'u-t1') },
+      { ordinal: 2, ...tokenCount(2_500, 0, 0) },
+    ]))
+    await writeFile(u1, jsonl([
+      { ordinal: 3, type: 'session_meta', timestamp: '2026-12-04T02:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai', source: 'cli', history_base: { thread_id: parentId, end_ordinal_exclusive: 3 } } },
+    ]))
+    const unreadyReplaced: string[] = []
+    const unreadyViews = new Views(unreadyDir, parentId, u1)
+    const unreadyReaders = new RolloutReaderCache(unreadyDir, undefined, id => unreadyReplaced.push(id))
+    await unreadyViews.refresh(true)
+    const uInitial = unreadyReaders.get(unreadyViews.known.get(parentId)!)
+    assert.equal(uInitial.prefixesReady, false)
+    await writeFile(u0Zst, zlib.zstdCompressSync(await readFile(u0)))
+    await rm(u0)
+    await unreadyViews.refresh(true)
+    const uReloaded = unreadyReaders.get(unreadyViews.known.get(parentId)!)
+    assert.notEqual(uReloaded, uInitial)
+    assert.deepEqual(unreadyReplaced, [parentId])
+    await uReloaded.poll(false)
+    assert.equal(uReloaded.prefixesReady, true)
+    assert.equal(uReloaded.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(uReloaded.collector.snapshot()!.session.counts, { tokens: 2_500, tools: 1, agents: 0, skills: 0 })
+
+    // Child rotation transitions via onReplace and keeps pre-revert + new counts.
+    await writeFile(c1, jsonl([
+      { ordinal: 2, type: 'session_meta', timestamp: '2026-12-04T02:00:00Z', payload: { id: childId, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: '/root/child' } } }, history_base: { thread_id: childId, end_ordinal_exclusive: 2 } } },
+      { ordinal: 3, ...toolItem(childId, 'c-t2') },
+    ]))
+    await views.refresh(true)
+    extra = await foldDescendantCounts(views.descendants(parentId), getReader)
+    assert.deepEqual(replaced, [parentId, childId])
+    assert.deepEqual(extra, { tokens: 1_000, tools: 1, agents: 0, skills: 0 })
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
     await rm(dir, { recursive: true, force: true })
   }
 })

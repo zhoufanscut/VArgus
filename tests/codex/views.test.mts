@@ -495,3 +495,293 @@ test('Views.refresh skips older date folders by default while scanning yesterday
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('Views isolates guardian subagents, preserves child subtrees with cycle safety, and rejects distinct-stem ambiguity', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'vargus-views-guardians-'))
+  const sessions = join(home, 'sessions')
+  await mkdir(sessions)
+  const metaLine = (
+    id: string,
+    extra: Record<string, unknown> = {},
+  ) => JSON.stringify({
+    type: 'session_meta',
+    payload: { id, cwd: '/project', timestamp: '2026-12-04T01:00:00Z', ...extra },
+  }) + '\n'
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const rootFile = join(sessions, 'rollout-root.jsonl')
+    const childFile = join(sessions, 'rollout-child.jsonl')
+    const foreignFile = join(sessions, 'rollout-foreign.jsonl')
+    const gRootPlain = join(sessions, 'rollout-g-root.jsonl')
+    const gRootZst = join(sessions, 'rollout-g-root.jsonl.zst')
+    const gChildZst = join(sessions, 'rollout-g-child.jsonl.zst')
+    const gForeign = join(sessions, 'rollout-g-foreign.jsonl')
+    const gOrphan = join(sessions, 'rollout-g-orphan.jsonl')
+    const gNested = join(sessions, 'rollout-g-nested.jsonl')
+    const gCycA = join(sessions, 'rollout-g-cyca.jsonl')
+    const gCycB = join(sessions, 'rollout-g-cycb.jsonl')
+
+    await writeFile(rootFile, metaLine('root', { source: 'cli' }))
+    await writeFile(childFile, metaLine('child', { source: { subagent: { thread_spawn: { parent_thread_id: 'root', agent_path: '/root/child' } } } }))
+    await writeFile(foreignFile, metaLine('foreign', { source: 'cli' }))
+    await writeFile(gRootPlain, metaLine('g-root', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'root', thread_source: 'guardian_review' }))
+    await writeFile(gChildZst, zlib.zstdCompressSync(Buffer.from(
+      metaLine('g-child', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'child', thread_source: 'guardian_review' }),
+    )))
+    await writeFile(gForeign, metaLine('g-foreign', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'foreign', thread_source: 'guardian_review' }))
+    await writeFile(gOrphan, metaLine('g-orphan', { source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review' }))
+    await writeFile(gNested, metaLine('g-nested', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'g-root' }))
+    await writeFile(gCycA, metaLine('g-cyca', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'g-cycb' }))
+    await writeFile(gCycB, metaLine('g-cycb', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'g-cyca' }))
+
+    // refresh(false) must not decompress g-child.jsonl.zst.
+    const viewsOff = new Views(home, 'root', rootFile)
+    await viewsOff.refresh(false)
+    assert.equal(decompressCalls, 0)
+    assert.deepEqual(new Set(viewsOff.guardiansFor('root').map(v => v.thread)), new Set(['g-root', 'g-nested']))
+
+    // Full refresh discovers compressed guardians while keeping them strictly out of known/family/descendants/restoreCandidates/selected.
+    const views = new Views(home, 'root', rootFile)
+    await views.refresh(true)
+    const ids = (list: { thread: string }[]) => new Set(list.map(v => v.thread))
+    assert.deepEqual(ids([...views.known.values()]), new Set(['root', 'child', 'foreign']))
+    assert.deepEqual(ids(views.family()), new Set(['root', 'child']))
+    assert.deepEqual(ids(views.descendants('root')), new Set(['child']))
+    assert.deepEqual(ids(views.restoreCandidates(['root', 'child', 'g-root', 'g-child'])), new Set(['root', 'child']))
+    assert.equal(views.selected(screen('g-root · model')), undefined)
+    assert.equal(views.guardians.get('g-root')?.path, undefined)
+    assert.deepEqual(ids(views.guardiansFor('root')), new Set(['g-root', 'g-child', 'g-nested']))
+    assert.deepEqual(ids(views.guardiansFor('child')), new Set(['g-child']))
+
+    // Same-stem .jsonl -> .jsonl.zst transition on guardian is accepted seamlessly.
+    await writeFile(gRootZst, zlib.zstdCompressSync(Buffer.from(
+      metaLine('g-root', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'root' }),
+    )))
+    await rm(gRootPlain)
+    await views.refresh(true)
+    assert.equal(views.guardians.get('g-root')?.file, gRootZst)
+
+    // Distinct stem on g-root marks it ambiguous and drops both g-root and its child g-nested from guardiansFor('root').
+    await writeFile(join(sessions, 'rollout-other-g-root.jsonl'),
+      metaLine('g-root', { source: { subagent: { other: 'guardian' } }, parent_thread_id: 'root' }))
+    await views.refresh(true)
+    assert.equal(views.guardians.has('g-root'), false)
+    assert.deepEqual(ids(views.guardiansFor('root')), new Set(['g-child']))
+
+    // Role conflict (guardian vs thread_spawn with the same thread ID) marks it ambiguous and removes it from both maps.
+    await writeFile(join(sessions, 'rollout-conflict-g-child.jsonl'),
+      metaLine('g-child', { source: { subagent: { thread_spawn: { parent_thread_id: 'root', agent_path: '/root/conflict' } } } }))
+    await views.refresh(true)
+    assert.equal(views.known.has('g-child'), false)
+    assert.equal(views.guardians.has('g-child'), false)
+    assert.deepEqual(views.guardiansFor('root'), [])
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('Views tracks live rollout stem rotations, diamond branches, order independence and ambiguity bounds', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'vargus-views-rotation-'))
+  const sessions = join(home, 'sessions')
+  await mkdir(sessions)
+  const root = '019a0000-0000-7000-8000-000000000001'
+  const u1 = '019a0000-0001-7000-8000-000000000002'
+  const u2 = '019a0000-0002-7000-8000-000000000003'
+  const metaLine = (
+    id: string,
+    ts: string,
+    extra: Record<string, unknown> = {},
+  ) => JSON.stringify({
+    type: 'session_meta',
+    timestamp: ts,
+    payload: { id, cwd: '/project', timestamp: ts, source: 'cli', ...extra },
+  }) + '\n'
+  const origZstd = zlib.createZstdDecompress
+  let decompressCalls = 0
+  const spy = t.mock.method(zlib, 'createZstdDecompress', (...args: Parameters<typeof origZstd>) => {
+    decompressCalls++
+    return Reflect.apply(origZstd, zlib, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    // 1. Live root rotation F0 -> F1 -> F2 and compression of F2 under refresh(false).
+    const f0 = join(sessions, `rollout-2026-12-04T01-00-00-${root}.jsonl`)
+    const f1 = join(sessions, `rollout-2026-12-04T02-00-00-${root}_${u1}.jsonl`)
+    const f2 = join(sessions, `rollout-2026-12-04T03-00-00-${root}_${u2}.jsonl`)
+    const f2Zst = `${f2}.zst`
+    const f1Zst = `${f1}.zst`
+    await writeFile(f0, metaLine(root, '2026-12-04T01:00:00Z'))
+    const views = new Views(home, root, f0)
+    await views.refresh(false)
+    assert.equal(views.known.get(root)?.file, f0)
+    assert.equal(views.known.get(root)?.prefixes, undefined)
+
+    await writeFile(f1, metaLine(root, '2026-12-04T02:00:00Z', {
+      history_base: { thread_id: root, end_ordinal_exclusive: 10 },
+    }))
+    await views.refresh(false)
+    assert.equal(views.known.get(root)?.file, f1)
+    assert.deepEqual(views.known.get(root)?.prefixes, [{ file: f0, endOrdinalExclusive: 10 }])
+
+    await writeFile(f2, metaLine(root, '2026-12-04T03:00:00Z', {
+      history_base: { thread_id: u1, end_ordinal_exclusive: 20 },
+    }))
+    await views.refresh(false)
+    assert.equal(views.known.get(root)?.file, f2)
+    assert.deepEqual(views.known.get(root)?.prefixes, [
+      { file: f0, endOrdinalExclusive: 10 },
+      { file: f1, endOrdinalExclusive: 20 },
+    ])
+
+    // Compressing active rotated root F2 + an unrelated file while refresh(false) runs: adopts F2.zst with 1 decompress only.
+    await writeFile(f2Zst, zlib.zstdCompressSync(Buffer.from(
+      metaLine(root, '2026-12-04T03:00:00Z', { history_base: { thread_id: u1, end_ordinal_exclusive: 20 } }),
+    )))
+    await writeFile(f1Zst, zlib.zstdCompressSync(Buffer.from(
+      metaLine(root, '2026-12-04T02:00:00Z', { history_base: { thread_id: root, end_ordinal_exclusive: 10 } }),
+    )))
+    await rm(f2)
+    await views.refresh(false)
+    assert.equal(views.known.get(root)?.file, f2Zst)
+    assert.equal(decompressCalls, 1)
+
+    // 2. Diamond branch (F0 -> A at 02:00, F0 -> B at 04:00) and order-independence when B sorts before A/F0.
+    const rDiamond = '019a0000-0000-7000-8000-000000000010'
+    const uEarly = '019a0000-0003-7000-8000-000000000011'
+    const uLate = '019a0000-0004-7000-8000-000000000012'
+    const d0 = join(sessions, `rollout-z-${rDiamond}.jsonl`)
+    const dEarly = join(sessions, `rollout-m-${rDiamond}_${uEarly}.jsonl`)
+    const dLate = join(sessions, `rollout-a-${rDiamond}_${uLate}.jsonl`)
+    await writeFile(d0, metaLine(rDiamond, '2026-12-04T01:00:00Z'))
+    await writeFile(dEarly, metaLine(rDiamond, '2026-12-04T02:00:00Z', {
+      history_base: { thread_id: rDiamond, end_ordinal_exclusive: 5 },
+    }))
+    await writeFile(dLate, metaLine(rDiamond, '2026-12-04T04:00:00Z', {
+      history_base: { thread_id: rDiamond, end_ordinal_exclusive: 5 },
+    }))
+    const diamondViews = new Views(home, rDiamond, d0)
+    await diamondViews.refresh(false)
+    assert.equal(diamondViews.known.get(rDiamond)?.file, dLate)
+    assert.deepEqual(diamondViews.known.get(rDiamond)?.prefixes, [{ file: d0, endOrdinalExclusive: 5 }])
+
+    // 3. Revert before Turn 1 (no history_base, newer timestamp): updates file with prefixes === undefined.
+    const rTurn0 = '019a0000-0000-7000-8000-000000000020'
+    const uRev0 = '019a0000-0005-7000-8000-000000000021'
+    const t0a = join(sessions, `rollout-2026-12-04T01-00-00-${rTurn0}.jsonl`)
+    const t0b = join(sessions, `rollout-2026-12-04T02-00-00-${rTurn0}_${uRev0}.jsonl`)
+    await writeFile(t0a, metaLine(rTurn0, '2026-12-04T01:00:00Z'))
+    const turn0Views = new Views(home, rTurn0, t0a)
+    await turn0Views.refresh(false)
+    await writeFile(t0b, metaLine(rTurn0, '2026-12-04T02:00:00Z'))
+    await turn0Views.refresh(false)
+    assert.equal(turn0Views.known.get(rTurn0)?.file, t0b)
+    assert.equal(turn0Views.known.get(rTurn0)?.prefixes, undefined)
+
+    // 4. Child and guardian live rotation + vanished prefix pruning + ambiguity on unorderable/non-standard stems.
+    const childId = '019a0000-0000-7000-8000-000000000030'
+    const cU = '019a0000-0006-7000-8000-000000000031'
+    const c0 = join(sessions, `rollout-2026-12-04T01-00-00-${childId}.jsonl`)
+    const c1 = join(sessions, `rollout-2026-12-04T02-00-00-${childId}_${cU}.jsonl`)
+    const gId = '019a0000-0000-7000-8000-000000000040'
+    const gU = '019a0000-0007-7000-8000-000000000041'
+    const g0 = join(sessions, `rollout-2026-12-04T01-00-00-${gId}.jsonl`)
+    const g1 = join(sessions, `rollout-2026-12-04T02-00-00-${gId}_${gU}.jsonl`)
+    const cAmb = '019a0000-0000-7000-8000-000000000050'
+    await writeFile(c0, metaLine(childId, '2026-12-04T01:00:00Z', {
+      source: { subagent: { thread_spawn: { parent_thread_id: root, agent_path: '/root/c' } } },
+    }))
+    await writeFile(g0, metaLine(gId, '2026-12-04T01:00:00Z', {
+      source: { subagent: { other: 'guardian' } }, parent_thread_id: root,
+    }))
+    await writeFile(join(sessions, `rollout-a-${cAmb}_11111111-1111-1111-1111-111111111111.jsonl`), JSON.stringify({
+      type: 'session_meta', payload: { id: cAmb, cwd: '/project', source: { subagent: { thread_spawn: { parent_thread_id: root, agent_path: '/root/amb' } } } },
+    }) + '\n')
+    await writeFile(join(sessions, `rollout-b-${cAmb}_22222222-2222-2222-2222-222222222222.jsonl`), JSON.stringify({
+      type: 'session_meta', payload: { id: cAmb, cwd: '/project', source: { subagent: { thread_spawn: { parent_thread_id: root, agent_path: '/root/amb' } } } },
+    }) + '\n')
+    await views.refresh(false)
+    assert.equal(views.known.get(childId)?.file, c0)
+    assert.equal(views.guardians.get(gId)?.file, g0)
+    assert.equal(views.known.has(cAmb), false, 'unorderable non-v7 continuations without timestamps or history_base are ambiguous')
+
+    await writeFile(c1, metaLine(childId, '2026-12-04T02:00:00Z', {
+      source: { subagent: { thread_spawn: { parent_thread_id: root, agent_path: '/root/c' } } },
+      history_base: { thread_id: childId, end_ordinal_exclusive: 5 },
+    }))
+    await writeFile(g1, metaLine(gId, '2026-12-04T02:00:00Z', {
+      source: { subagent: { other: 'guardian' } }, parent_thread_id: root,
+      history_base: { thread_id: gId, end_ordinal_exclusive: 8 },
+    }))
+    await views.refresh(false)
+    assert.equal(views.known.get(childId)?.file, c1)
+    assert.deepEqual(views.known.get(childId)?.prefixes, [{ file: c0, endOrdinalExclusive: 5 }])
+    assert.equal(views.guardians.get(gId)?.file, g1)
+    assert.deepEqual(views.guardians.get(gId)?.prefixes, [{ file: g0, endOrdinalExclusive: 8 }])
+
+    // Removing prefix C0 updates child prefixes cleanly without marking ambiguous.
+    await rm(c0)
+    await views.refresh(false)
+    assert.equal(views.known.get(childId)?.file, c1)
+    assert.equal(views.known.get(childId)?.prefixes, undefined)
+
+    // 5. Multi-day cutoff: attaching directly on a continuation >= 2 UTC days newer still recovers older-date history_base prefixes
+    //    without decompressing unrelated older-date rollouts.
+    const multiHome = join(home, 'multi-day')
+    const oldDay = join(multiHome, 'sessions', '2026', '12', '01')
+    const newDay = join(multiHome, 'sessions', '2026', '12', '04')
+    await mkdir(oldDay, { recursive: true })
+    await mkdir(newDay, { recursive: true })
+    const mRoot = '019a0000-0000-7000-8000-000000000060'
+    const mU1 = '019a0000-0001-7000-8000-000000000061'
+    const m0 = join(oldDay, `rollout-2026-12-01T01-00-00-${mRoot}.jsonl`)
+    const m0Zst = `${m0}.zst`
+    const m1 = join(newDay, `rollout-2026-12-04T01-00-00-${mRoot}_${mU1}.jsonl`)
+    const mUnrelated = join(oldDay, 'rollout-2026-12-01T00-00-00-unrelated.jsonl.zst')
+    await writeFile(m0, metaLine(mRoot, '2026-12-01T01:00:00Z'))
+    await writeFile(m1, metaLine(mRoot, '2026-12-04T01:00:00Z', {
+      history_base: { thread_id: mRoot, end_ordinal_exclusive: 12 },
+    }))
+    await writeFile(mUnrelated, zlib.zstdCompressSync(Buffer.from(metaLine('unrelated', '2026-12-01T00:00:00Z'))))
+    const callsBeforeMulti = decompressCalls
+    const multiPlainViews = new Views(multiHome, mRoot, m1)
+    await multiPlainViews.refresh(true)
+    assert.equal(multiPlainViews.known.get(mRoot)?.file, m1)
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 12 }])
+    assert.equal(decompressCalls, callsBeforeMulti, 'unrelated older .jsonl.zst must stay skipped')
+
+    // Compressed older prefix recovers across refresh(false) -> refresh(true) and follows .jsonl <-> .jsonl.zst transitions across steady-state ticks.
+    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(metaLine(mRoot, '2026-12-01T01:00:00Z'))))
+    await rm(m0)
+    await multiPlainViews.refresh(true)
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+    await multiPlainViews.refresh(true)
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }],
+      'steady-state refresh after .jsonl -> .jsonl.zst compression must retain older prefix')
+    await writeFile(m0, metaLine(mRoot, '2026-12-01T01:00:00Z'))
+    await rm(m0Zst)
+    await multiPlainViews.refresh(false)
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 12 }],
+      'reverse .jsonl.zst -> .jsonl transition restores plain older prefix')
+    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(metaLine(mRoot, '2026-12-01T01:00:00Z'))))
+    await rm(m0)
+    const multiZstViews = new Views(multiHome, mRoot, m1)
+    await multiZstViews.refresh(false)
+    assert.equal(multiZstViews.known.get(mRoot)?.prefixes, undefined)
+    await multiZstViews.refresh(true)
+    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+    await multiZstViews.refresh(true)
+    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+  } finally {
+    spy.mock.restore()
+    syncBuiltinESMExports()
+    await rm(home, { recursive: true, force: true })
+  }
+})

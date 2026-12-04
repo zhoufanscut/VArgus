@@ -1,11 +1,24 @@
 import { codexComposer } from './footer.ts'
-import { isCompressedRollout, isRolloutFile, readFirstRolloutLine, rolloutStem } from './rollout.ts'
+import {
+  buildRolloutPrefixes,
+  compareRolloutSegments,
+  isCompressedRollout,
+  isRolloutFile,
+  parseRolloutHistoryBase,
+  parseRolloutSegment,
+  parseRolloutTimestampMs,
+  readFirstRolloutLine,
+  rolloutStem,
+  selectActiveSegment,
+  type RolloutPrefix,
+  type RolloutSegmentMeta,
+} from './rollout.ts'
 // Codex 0.167.0's contextual footer exposes the selected agent path even when
 // configurable items are cleared. This is a versioned UI observation, not an API.
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 
-export type View = { thread: string; file: string; parent?: string; path?: string; cwd: string }
+export type View = { thread: string; file: string; parent?: string; path?: string; cwd: string; prefixes?: readonly RolloutPrefix[] }
 export type ViewScreen = { lines: string[]; x: number; y: number; visible: boolean; command: string }
 export const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, '')
 
@@ -58,16 +71,32 @@ async function collectSessionFiles(
   return out
 }
 
+type Segment = RolloutSegmentMeta & {
+  thread: string
+  rel: string
+  stem: string
+  realStem?: string
+  cwd: string
+  parent?: string
+  path?: string
+  isGuardian: boolean
+  older?: boolean
+}
+
 export class Views {
   readonly known = new Map<string, View>()
+  readonly guardians = new Map<string, View>()
   private seen = new Set<string>()
   private failedCompressed = new Map<string, { ino: number; size: number; mtimeMs: number }>()
   private ambiguous = new Set<string>()
+  private segments = new Map<string, Map<string, Segment>>()
+  private checkedOlderChains = new Set<string>()
   private home: string
   readonly root: string
   private rootFile: string | undefined
   private realDir: string | undefined
   private rootRealStemCache: { stem: string; resolved: boolean } | undefined
+  private activeRootRealStem: string | undefined
   constructor(home: string, root: string, rootFile?: string) {
     this.home = home; this.root = root; this.rootFile = rootFile
   }
@@ -86,72 +115,250 @@ export class Views {
     const cutoff = includeOlder ? undefined : parseDateCutoff(realDir, rootRealStem)
     const entries = cutoff ? await collectSessionFiles(directory, cutoff) : await readdir(directory, { recursive: true })
     const present = new Set(entries)
+    const olderEntries: string[] = []
+    if (cutoff) {
+      for (const segMap of this.segments.values()) {
+        for (const seg of segMap.values()) {
+          if (!seg.older || present.has(seg.rel)) continue
+          const plainRel = rolloutStem(seg.rel), plainFile = rolloutStem(seg.file)
+          const zstRel = plainRel + '.zst', zstFile = plainFile + '.zst'
+          if (!present.has(plainRel) && await stat(plainFile).then(() => true, () => false)) {
+            olderEntries.push(plainRel)
+            present.add(plainRel)
+          }
+          if (!present.has(zstRel) && await stat(zstFile).then(() => true, () => false)) {
+            olderEntries.push(zstRel)
+            present.add(zstRel)
+          }
+        }
+      }
+    }
     for (const name of this.seen) if (!present.has(name)) this.seen.delete(name)
     for (const name of this.failedCompressed.keys()) if (!present.has(name)) this.failedCompressed.delete(name)
-    const rootBase = rootRealStem ? basename(rootRealStem) : undefined
-    for (const name of entries) {
-      if (!isRolloutFile(name) || this.seen.has(name)) continue
-      const compressed = isCompressedRollout(name)
-      const file = join(directory, name)
-      if (compressed) {
-        if (!includeCompressed) {
-          const isRoot = rootRealStem !== undefined && (
-            rolloutStem(join(realDir, name)) === rootRealStem
-            || (basename(rolloutStem(name)) === rootBase && rolloutStem(await realpath(file).catch(() => resolve(file))) === rootRealStem)
-          )
-          if (!isRoot) continue
+    const dirtyThreads = new Set<string>()
+    for (const [threadId, segMap] of this.segments) {
+      for (const [key, seg] of segMap) {
+        if (!present.has(seg.rel)) {
+          segMap.delete(key)
+          dirtyThreads.add(threadId)
         }
-        // Prefer the plain file while both `<stem>.jsonl` and `<stem>.jsonl.zst` coexist;
-        // leave the compressed sibling unseen so it is picked up once the plain file disappears.
-        if (present.has(rolloutStem(name))) continue
       }
-      let compressedStat: { ino: number; size: number; mtimeMs: number } | undefined
-      if (compressed) {
-        try {
-          const info = await stat(file)
-          compressedStat = { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs }
-        } catch {
-          continue
-        }
-        const failed = this.failedCompressed.get(name)
-        if (failed && failed.ino === compressedStat.ino && failed.size === compressedStat.size && failed.mtimeMs === compressedStat.mtimeMs) continue
-      }
-      try {
-        const line = await readFirstRolloutLine(file)
-        if (!line) {
-          if (compressed && compressedStat) this.failedCompressed.set(name, compressedStat)
-          continue
-        }
-        const meta = JSON.parse(line)
-        if (meta && typeof meta === 'object' && meta.type === 'session_meta'
-          && meta.payload && typeof meta.payload === 'object' && typeof meta.payload.id === 'string') {
-          const p = meta.payload, spawn = p.source?.subagent?.thread_spawn
-          if (p.id === this.root && rootRealStem !== undefined && rolloutStem(await realpath(file)) !== rootRealStem) {
-            this.seen.add(name); continue
-          }
-          const prior = this.known.get(p.id)
-          if (this.ambiguous.has(p.id) || (prior && rolloutStem(prior.file) !== rolloutStem(file) && p.id !== this.root)) {
-            this.ambiguous.add(p.id); this.known.delete(p.id); this.seen.add(name); continue
-          }
-          this.known.set(p.id, { thread: p.id, file, cwd: p.cwd,
-            parent: spawn?.parent_thread_id, path: spawn?.agent_path })
-          this.seen.add(name)
-          // Clear any previously seen compressed sibling so a later removal of the plain file re-adopts `.jsonl.zst`.
-          if (!compressed) this.seen.delete(name + '.zst')
-          this.failedCompressed.delete(name)
-        } else {
-          this.seen.add(name)
-          this.failedCompressed.delete(name)
-        }
-      } catch (error) {
+      if (segMap.size === 0) this.segments.delete(threadId)
+    }
+    const effectiveRootStem = this.activeRootRealStem ?? rootRealStem
+    const effectiveRootBase = effectiveRootStem ? basename(effectiveRootStem) : undefined
+    const inspectEntries = async (candidates: readonly string[], older: boolean) => {
+      for (const name of candidates) {
+        if (!isRolloutFile(name) || this.seen.has(name)) continue
+        const compressed = isCompressedRollout(name)
+        const file = join(directory, name)
         if (compressed) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && compressedStat) {
-            this.failedCompressed.set(name, compressedStat)
+          if (!includeCompressed) {
+            const isRoot = effectiveRootStem !== undefined && (
+              rolloutStem(join(realDir, name)) === effectiveRootStem
+              || (basename(rolloutStem(name)) === effectiveRootBase && rolloutStem(await realpath(file).catch(() => resolve(file))) === effectiveRootStem)
+            )
+            if (!isRoot) continue
           }
-          continue
+          // Prefer the plain file while both `<stem>.jsonl` and `<stem>.jsonl.zst` coexist;
+          // leave the compressed sibling unseen so it is picked up once the plain file disappears.
+          if (present.has(rolloutStem(name))) continue
         }
-        // A new log can be observed before its first JSON record is complete.
-        if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        let compressedStat: { ino: number; size: number; mtimeMs: number } | undefined
+        if (compressed) {
+          try {
+            const info = await stat(file)
+            compressedStat = { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs }
+          } catch {
+            continue
+          }
+          const failed = this.failedCompressed.get(name)
+          if (failed && failed.ino === compressedStat.ino && failed.size === compressedStat.size && failed.mtimeMs === compressedStat.mtimeMs) continue
+        }
+        try {
+          const line = await readFirstRolloutLine(file)
+          if (!line) {
+            if (compressed && compressedStat) this.failedCompressed.set(name, compressedStat)
+            continue
+          }
+          const meta = JSON.parse(line)
+          if (meta && typeof meta === 'object' && meta.type === 'session_meta'
+            && meta.payload && typeof meta.payload === 'object' && typeof meta.payload.id === 'string') {
+            const p = meta.payload, spawn = p.source?.subagent?.thread_spawn
+            this.seen.add(name)
+            // Clear any previously seen compressed sibling so a later removal of the plain file re-adopts `.jsonl.zst`.
+            if (!compressed) this.seen.delete(name + '.zst')
+            this.failedCompressed.delete(name)
+            if (this.ambiguous.has(p.id)) continue
+            const segInfo = parseRolloutSegment(file, p.id)
+            const stem = rolloutStem(file)
+            const realStem = p.id === this.root ? rolloutStem(await realpath(file).catch(() => resolve(file))) : undefined
+            const isGuardian = p.id !== this.root && p.source?.subagent?.other === 'guardian'
+            const parent = isGuardian
+              ? (typeof p.parent_thread_id === 'string' && p.parent_thread_id ? p.parent_thread_id : undefined)
+              : spawn?.parent_thread_id
+            const path = isGuardian ? undefined : spawn?.agent_path
+            const seg: Segment = {
+              thread: p.id,
+              file,
+              rel: name,
+              stem,
+              realStem,
+              cwd: p.cwd,
+              parent,
+              path,
+              isGuardian,
+              ...(older ? { older: true } : {}),
+              kind: segInfo.kind,
+              key: segInfo.key,
+              tsMs: parseRolloutTimestampMs(meta),
+              historyBase: parseRolloutHistoryBase(p),
+            }
+            let segMap = this.segments.get(p.id)
+            if (!segMap) { segMap = new Map(); this.segments.set(p.id, segMap) }
+            if (p.id === this.root) {
+              if (rootRealStem !== undefined) {
+                if (realStem === rootRealStem) {
+                  segMap.set(seg.key, seg)
+                  dirtyThreads.add(p.id)
+                } else if (seg.kind === 'base' || seg.kind === 'continuation') {
+                  const existing = segMap.get(seg.key)
+                  if (!(existing && existing.realStem === rootRealStem && seg.realStem !== rootRealStem)
+                    && (!existing || existing.stem === seg.stem)) {
+                    segMap.set(seg.key, seg)
+                    dirtyThreads.add(p.id)
+                  }
+                }
+              } else {
+                const existing = segMap.get(seg.key)
+                if (!existing || existing.stem === seg.stem) {
+                  segMap.set(seg.key, seg)
+                  dirtyThreads.add(p.id)
+                }
+              }
+            } else {
+              const existing = segMap.get(seg.key)
+              let collision = false
+              for (const item of segMap.values()) {
+                if (item.isGuardian !== seg.isGuardian) { collision = true; break }
+                if ((seg.kind === 'other' || item.kind === 'other') && item.stem !== seg.stem) { collision = true; break }
+              }
+              if (!collision && existing && existing.stem !== seg.stem) collision = true
+              if (collision) {
+                this.ambiguous.add(p.id)
+                this.known.delete(p.id)
+                this.guardians.delete(p.id)
+                this.segments.delete(p.id)
+                dirtyThreads.delete(p.id)
+                continue
+              }
+              segMap.set(seg.key, seg)
+              dirtyThreads.add(p.id)
+            }
+          } else {
+            this.seen.add(name)
+            this.failedCompressed.delete(name)
+          }
+        } catch (error) {
+          if (compressed) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && compressedStat) {
+              this.failedCompressed.set(name, compressedStat)
+            }
+            continue
+          }
+          // A new log can be observed before its first JSON record is complete.
+          if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+    }
+    await inspectEntries(entries, false)
+    if (olderEntries.length > 0) await inspectEntries(olderEntries, true)
+    if (cutoff) {
+      const unresolvedThreads = new Set<string>()
+      const pendingKeys: string[] = []
+      for (const [threadId, segMap] of this.segments) {
+        for (const seg of segMap.values()) {
+          if (!seg.historyBase || segMap.has(seg.historyBase.threadId)) continue
+          const checkKey = `${threadId}:${seg.historyBase.threadId}:${includeCompressed}`
+          if (!this.checkedOlderChains.has(checkKey)) {
+            unresolvedThreads.add(threadId)
+            pendingKeys.push(checkKey)
+          }
+        }
+      }
+      if (unresolvedThreads.size > 0) {
+        const allEntries = await readdir(directory, { recursive: true })
+        const olderCandidates: string[] = []
+        for (const name of allEntries) {
+          if (!isRolloutFile(name) || present.has(name)) continue
+          for (const threadId of unresolvedThreads) {
+            if (parseRolloutSegment(name, threadId).kind !== 'other') {
+              present.add(name)
+              olderCandidates.push(name)
+              break
+            }
+          }
+        }
+        await inspectEntries(olderCandidates, true)
+        for (const checkKey of pendingKeys) this.checkedOlderChains.add(checkKey)
+      }
+    }
+    for (const threadId of dirtyThreads) {
+      const segMap = this.segments.get(threadId)
+      if (!segMap || segMap.size === 0) continue
+      if (threadId === this.root) {
+        let active: Segment | undefined
+        if (rootRealStem !== undefined) {
+          const anchor = [...segMap.values()].find(s => s.realStem === (this.activeRootRealStem ?? rootRealStem))
+            ?? [...segMap.values()].find(s => s.realStem === rootRealStem)
+          if (!anchor) continue
+          const candidates = new Map<string, Segment>([[anchor.key, anchor]])
+          for (const s of segMap.values()) {
+            if (s.kind === 'continuation' && compareRolloutSegments(s, anchor, segMap) > 0) {
+              candidates.set(s.key, s)
+            }
+          }
+          active = selectActiveSegment(candidates) ?? anchor
+        } else {
+          active = selectActiveSegment(segMap) ?? (this.known.has(this.root) ? undefined : [...segMap.values()][0])
+        }
+        if (active) {
+          this.activeRootRealStem = active.realStem
+          const prefixes = buildRolloutPrefixes(active, segMap)
+          this.known.set(this.root, {
+            thread: active.thread,
+            file: active.file,
+            cwd: active.cwd,
+            parent: active.parent,
+            path: active.path,
+            ...(prefixes ? { prefixes } : {}),
+          })
+        }
+      } else {
+        const active = selectActiveSegment(segMap)
+        if (!active) {
+          this.ambiguous.add(threadId)
+          this.known.delete(threadId)
+          this.guardians.delete(threadId)
+          this.segments.delete(threadId)
+        } else {
+          const prefixes = buildRolloutPrefixes(active, segMap)
+          const view: View = {
+            thread: active.thread,
+            file: active.file,
+            cwd: active.cwd,
+            parent: active.parent,
+            path: active.path,
+            ...(prefixes ? { prefixes } : {}),
+          }
+          if (active.isGuardian) {
+            this.known.delete(threadId)
+            this.guardians.set(threadId, view)
+          } else {
+            this.guardians.delete(threadId)
+            this.known.set(threadId, view)
+          }
+        }
       }
     }
   }
@@ -168,6 +375,20 @@ export class Views {
     const visited = this.reachable(threadId)
     visited.delete(threadId)
     return [...this.known.values()].filter(v => visited.has(v.thread))
+  }
+  guardiansFor(threadId: string): View[] {
+    const visited = this.reachable(threadId)
+    const out = new Set<string>()
+    for (;;) {
+      const size = out.size
+      for (const v of this.guardians.values()) {
+        if (v.thread !== threadId && v.parent && (visited.has(v.parent) || out.has(v.parent))) {
+          out.add(v.thread)
+        }
+      }
+      if (size === out.size) break
+    }
+    return [...this.guardians.values()].filter(v => out.has(v.thread))
   }
   family(): View[] {
     const visited = this.reachable(this.root)
