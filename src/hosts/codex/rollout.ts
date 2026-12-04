@@ -235,62 +235,125 @@ async function* readHandleSpan(
   }
 }
 
+async function streamZstdFrame(
+  handle: Awaited<ReturnType<typeof open>>,
+  start: number,
+  end: number,
+  onChunk: (buf: Buffer) => boolean | void,
+): Promise<boolean> {
+  const source = Readable.from(readHandleSpan(handle, start, end))
+  const zstd = createZstdDecompress()
+  source.on('error', error => zstd.destroy(error))
+  source.pipe(zstd)
+  try {
+    for await (const chunk of zstd) {
+      if (onChunk(chunk as Buffer)) return true
+    }
+    return false
+  } finally {
+    source.on('error', () => {})
+    zstd.on('error', () => {})
+    source.unpipe(zstd)
+    source.destroy()
+    zstd.destroy()
+  }
+}
+
+async function readPlainChunks(
+  handle: Awaited<ReturnType<typeof open>>,
+  startOffset: number,
+  onChunk: (chunk: Buffer, nextOffset: number) => boolean | void,
+  chunkSize = 64 * 1024,
+): Promise<void> {
+  const buffer = Buffer.allocUnsafe(chunkSize)
+  let offset = startOffset
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
+    if (!bytesRead) break
+    offset += bytesRead
+    if (onChunk(buffer.subarray(0, bytesRead), offset)) break
+  }
+}
+
+class LineDecoder {
+  pending = ''
+  private decoder = new TextDecoder()
+
+  push(chunk: Buffer): boolean {
+    this.pending += this.decoder.decode(chunk, { stream: true })
+    return chunk.includes(0x0a)
+  }
+
+  flush(): void {
+    this.pending += this.decoder.decode()
+  }
+
+  reset(): void {
+    this.pending = ''
+    this.decoder = new TextDecoder()
+  }
+
+  drain(onLine: (line: string) => boolean | void, flushTrailing = false): boolean {
+    for (;;) {
+      const end = this.pending.indexOf('\n')
+      let rawLine: string
+      if (end >= 0) {
+        rawLine = this.pending.slice(0, end)
+        this.pending = this.pending.slice(end + 1)
+      } else if (flushTrailing) {
+        rawLine = this.pending
+        this.pending = ''
+      } else {
+        break
+      }
+      const line = rawLine.trim()
+      if (!line) {
+        if (flushTrailing && end < 0) break
+        continue
+      }
+      if (onLine(line)) {
+        this.pending = ''
+        return true
+      }
+      if (flushTrailing && end < 0) break
+    }
+    return false
+  }
+}
+
 export async function readFirstRolloutLine(path: string): Promise<string | undefined> {
   const handle = await open(path, 'r')
   try {
-    if (!isCompressedRollout(path)) {
-      const decoder = new TextDecoder()
-      let text = '', offset = 0
-      const buffer = Buffer.allocUnsafe(4096)
-      for (;;) {
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
-        if (!bytesRead) break
-        offset += bytesRead
-        const chunk = buffer.subarray(0, bytesRead)
-        const nl = chunk.indexOf(0x0a)
-        if (nl >= 0) {
-          text += decoder.decode(chunk.subarray(0, nl))
-          return text.replace(/\r$/, '')
-        }
-        text += decoder.decode(chunk, { stream: true })
-      }
-      text += decoder.decode()
-      const trimmed = text.replace(/\r$/, '')
-      return trimmed || undefined
-    }
-    const { size } = await handle.stat()
-    if (size === 0) return undefined
     const decoder = new TextDecoder()
-    let text = '', pos = 0, sawDataFrame = false
-    while (pos < size) {
-      const frame = await readZstdFrameSpan(handle, pos, size)
-      if (!frame) throw new Error('The compressed Codex transcript could not be decompressed.')
-      pos = frame.end
-      if (frame.kind === 'skip') continue
-      sawDataFrame = true
-      const source = Readable.from(readHandleSpan(handle, frame.start, frame.end))
-      const zstd = createZstdDecompress()
-      source.on('error', error => zstd.destroy(error))
-      source.pipe(zstd)
-      try {
-        for await (const chunk of zstd) {
-          const buf = chunk as Buffer
-          const nl = buf.indexOf(0x0a)
-          if (nl >= 0) {
-            text += decoder.decode(buf.subarray(0, nl))
-            return text.replace(/\r$/, '')
-          }
-          text += decoder.decode(buf, { stream: true })
-        }
-      } finally {
-        source.on('error', () => {})
-        zstd.on('error', () => {})
-        source.unpipe(zstd)
-        source.destroy()
-        zstd.destroy()
+    let text = '', firstLine: string | undefined, foundNewline = false
+    const onChunk = (chunk: Buffer): boolean => {
+      const nl = chunk.indexOf(0x0a)
+      if (nl >= 0) {
+        text += decoder.decode(chunk.subarray(0, nl))
+        firstLine = text.replace(/\r$/, '')
+        foundNewline = true
+        return true
       }
+      text += decoder.decode(chunk, { stream: true })
+      return false
     }
-    if (!sawDataFrame) throw new Error('The compressed Codex transcript could not be decompressed.')
+    if (!isCompressedRollout(path)) {
+      await readPlainChunks(handle, 0, onChunk, 4096)
+      if (foundNewline) return firstLine
+    } else {
+      const { size } = await handle.stat()
+      if (size === 0) return undefined
+      let pos = 0, sawDataFrame = false
+      while (pos < size) {
+        const frame = await readZstdFrameSpan(handle, pos, size)
+        if (!frame) throw new Error('The compressed Codex transcript could not be decompressed.')
+        pos = frame.end
+        if (frame.kind === 'skip') continue
+        sawDataFrame = true
+        if (await streamZstdFrame(handle, frame.start, frame.end, onChunk) && foundNewline) return firstLine
+      }
+      if (!sawDataFrame) throw new Error('The compressed Codex transcript could not be decompressed.')
+    }
     text += decoder.decode()
     const trimmed = text.replace(/\r$/, '')
     return trimmed || undefined
@@ -386,14 +449,13 @@ export async function findRollout(home: string, thread: string, reported?: strin
 export class RolloutReader {
   readonly collector: CodexCollector
   private offset = 0
-  private pending = ''
+  private lines = new LineDecoder()
   private selected = false
   private modelOutputPending = false
   private sawUsageRecordForStep = false
   private genStartMs: number | undefined
   private genEndMs: number | undefined
   private pendingFallbackDurationMs: number | undefined
-  private decoder = new TextDecoder()
   private skills = new SkillLoads()
   private countersAttributed = true
   private historyStart: number | undefined
@@ -429,24 +491,28 @@ export class RolloutReader {
 
   private failHistory(message: string): never {
     this.historyError = message
-    this.pending = ''
+    this.lines.pending = ''
     throw new Error(message)
   }
 
-  private drainPending(): void {
-    let end: number
-    while ((end = this.pending.indexOf('\n')) >= 0) {
-      const line = this.pending.slice(0, end).trim()
-      this.pending = this.pending.slice(end + 1)
-      if (!line) continue
-      let record: unknown
-      try {
-        record = JSON.parse(line)
-      } catch {
-        this.failHistory('The Codex transcript contains invalid JSON.')
-      }
-      this.observe(record as RecordLine)
+  private parseRecordLine(line: string): RecordLine {
+    let record: unknown
+    try {
+      record = JSON.parse(line)
+    } catch {
+      this.failHistory('The Codex transcript contains invalid JSON.')
     }
+    if (!record || typeof record !== 'object' || Array.isArray(record)
+      || typeof (record as RecordLine).type !== 'string' || (record as RecordLine).type === '') {
+      this.failHistory('The Codex transcript contains an invalid record.')
+    }
+    return record as RecordLine
+  }
+
+  private drainPending(): void {
+    this.lines.drain(line => {
+      this.observe(this.parseRecordLine(line))
+    })
   }
 
   private resetGenWindow(): void {
@@ -651,6 +717,35 @@ export class RolloutReader {
     }
   }
 
+  private async streamCompressed(
+    handle: Awaited<ReturnType<typeof open>>,
+    fileSize: number,
+    onChunk: (buf: Buffer) => boolean | void,
+  ): Promise<number> {
+    const frames = await validateZstdFrames(handle, fileSize)
+    if (!frames) {
+      this.failHistory('The compressed Codex transcript could not be decompressed.')
+    }
+    let decompressedBytes = 0
+    try {
+      for (const frame of frames) {
+        const frameStopped = await streamZstdFrame(handle, frame.start, frame.end, buf => {
+          decompressedBytes += buf.length
+          return onChunk(buf)
+        })
+        if (frameStopped) break
+      }
+    } catch (error) {
+      if (this.historyError !== undefined) throw error
+      const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? '')
+      if (code.startsWith('ZSTD_') || decompressedBytes > 0) {
+        this.failHistory('The compressed Codex transcript could not be decompressed.')
+      }
+      throw error
+    }
+    return decompressedBytes
+  }
+
   private async pollCompressed(): Promise<void> {
     const file = await open(this.file, 'r')
     try {
@@ -663,20 +758,13 @@ export class RolloutReader {
         this.failHistory('The Codex transcript was replaced; turn VArgus off and on again.')
       }
       if (info.size === 0) return
-      const frames = await validateZstdFrames(file, info.size)
-      if (!frames) {
-        this.failHistory('The compressed Codex transcript could not be decompressed.')
-      }
-      let decompressedBytes = 0
       let foreignError: Error | undefined
       const tryDrain = (flushTrailing = false): void => {
         if (foreignError) return
         try {
-          this.drainPending()
-          if (flushTrailing && this.pending.trim()) {
-            this.pending += '\n'
-            this.drainPending()
-          }
+          this.lines.drain(line => {
+            this.observe(this.parseRecordLine(line))
+          }, flushTrailing)
         } catch (error) {
           if (error instanceof Error && error.message === FOREIGN_THREAD_ERROR) {
             foreignError = error
@@ -685,44 +773,22 @@ export class RolloutReader {
           throw error
         }
       }
+      let decompressedBytes = 0
       try {
-        for (const frame of frames) {
-          const source = Readable.from(readHandleSpan(file, frame.start, frame.end))
-          const zstd = createZstdDecompress()
-          source.on('error', error => zstd.destroy(error))
-          source.pipe(zstd)
-          try {
-            for await (const chunk of zstd) {
-              const buf = chunk as Buffer
-              decompressedBytes += buf.length
-              this.pending += this.decoder.decode(buf, { stream: true })
-              if (buf.includes(0x0a)) tryDrain()
-            }
-          } finally {
-            source.on('error', () => {})
-            zstd.on('error', () => {})
-            source.unpipe(zstd)
-            source.destroy()
-            zstd.destroy()
-          }
-        }
-        this.pending += this.decoder.decode()
+        decompressedBytes = await this.streamCompressed(file, info.size, buf => {
+          if (this.lines.push(buf)) tryDrain()
+        })
+        this.lines.flush()
         tryDrain(true)
-        if (foreignError && this.pending.trim() && !this.pending.endsWith('\n')) {
-          this.pending += '\n'
+        if (foreignError && this.lines.pending.trim() && !this.lines.pending.endsWith('\n')) {
+          this.lines.pending += '\n'
         }
         if (decompressedBytes === 0) {
           this.failHistory('The compressed Codex transcript could not be decompressed.')
         }
         this.zstReplay = { ino: info.ino, mtimeMs: info.mtimeMs, size: info.size }
       } catch (error) {
-        if (this.historyError !== undefined) throw error
-        const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? '')
-        if (code.startsWith('ZSTD_') || decompressedBytes > 0) {
-          this.failHistory('The compressed Codex transcript could not be decompressed.')
-        }
-        this.pending = ''
-        this.decoder = new TextDecoder()
+        if (this.historyError === undefined) this.lines.reset()
         throw error
       }
       if (foreignError) throw foreignError
@@ -738,15 +804,10 @@ export class RolloutReader {
       }
       this.drainPending()
       if (size > this.offset) {
-        const buffer = Buffer.allocUnsafe(64 * 1024)
-        for (;;) {
-          const { bytesRead } = await file.read(buffer, 0, buffer.length, this.offset)
-          if (!bytesRead) break
-          this.offset += bytesRead
-          const chunk = buffer.subarray(0, bytesRead)
-          this.pending += this.decoder.decode(chunk, { stream: true })
-          if (chunk.includes(0x0a)) this.drainPending()
-        }
+        await readPlainChunks(file, this.offset, (chunk, nextOffset) => {
+          this.offset = nextOffset
+          if (this.lines.push(chunk)) this.drainPending()
+        })
       }
     } finally { await file.close() }
   }
@@ -754,117 +815,48 @@ export class RolloutReader {
   private async replayPrefix(prefix: RolloutPrefix): Promise<void> {
     if (prefix.endOrdinalExclusive <= 0) return
     const handle = await open(prefix.file, 'r')
-    let pending = ''
-    const decoder = new TextDecoder()
+    const lines = new LineDecoder()
     let stop = false
-    const drain = (flushTrailing = false): void => {
-      for (;;) {
-        const end = pending.indexOf('\n')
-        let rawLine: string | undefined
-        if (end >= 0) {
-          rawLine = pending.slice(0, end)
-          pending = pending.slice(end + 1)
-        } else if (flushTrailing) {
-          rawLine = pending
-          pending = ''
-        } else {
-          break
-        }
-        const line = rawLine.trim()
-        if (!line) {
-          if (flushTrailing && end < 0) break
-          continue
-        }
-        let record: unknown
-        try {
-          record = JSON.parse(line)
-        } catch {
-          this.failHistory('The Codex transcript contains invalid JSON.')
-        }
-        if (!record || typeof record !== 'object' || Array.isArray(record)
-          || typeof (record as RecordLine).type !== 'string' || (record as RecordLine).type === '') {
-          this.failHistory('The Codex transcript contains an invalid record.')
-        }
-        const rec = record as RecordLine
-        if (!Number.isSafeInteger(rec.ordinal) || rec.ordinal! < 0) {
-          this.failHistory('The paginated Codex transcript is missing a valid ordinal; turn VArgus off and on again.')
-        }
-        if (rec.ordinal! >= prefix.endOrdinalExclusive) {
-          stop = true
-          pending = ''
-          return
-        }
-        try {
-          this.observe(rec)
-        } catch (error) {
-          if (error instanceof Error && error.message === FOREIGN_THREAD_ERROR) {
-            this.failHistory(FOREIGN_THREAD_ERROR)
-          }
-          throw error
-        }
-        if (flushTrailing && end < 0) break
+    const onLine = (line: string): boolean => {
+      const rec = this.parseRecordLine(line)
+      if (!Number.isSafeInteger(rec.ordinal) || rec.ordinal! < 0) {
+        this.failHistory('The paginated Codex transcript is missing a valid ordinal; turn VArgus off and on again.')
       }
+      if (rec.ordinal! >= prefix.endOrdinalExclusive) {
+        stop = true
+        return true
+      }
+      try {
+        this.observe(rec)
+      } catch (error) {
+        if (error instanceof Error && error.message === FOREIGN_THREAD_ERROR) {
+          this.failHistory(FOREIGN_THREAD_ERROR)
+        }
+        throw error
+      }
+      return false
     }
     try {
       if (isCompressedRollout(prefix.file)) {
         const info = await handle.stat()
         if (info.size === 0) this.failHistory('The compressed Codex transcript could not be decompressed.')
-        const frames = await validateZstdFrames(handle, info.size)
-        if (!frames) this.failHistory('The compressed Codex transcript could not be decompressed.')
-        let decompressedBytes = 0
-        try {
-          for (const frame of frames) {
-            if (stop) break
-            const source = Readable.from(readHandleSpan(handle, frame.start, frame.end))
-            const zstd = createZstdDecompress()
-            source.on('error', error => zstd.destroy(error))
-            source.pipe(zstd)
-            try {
-              for await (const chunk of zstd) {
-                const buf = chunk as Buffer
-                decompressedBytes += buf.length
-                pending += decoder.decode(buf, { stream: true })
-                if (buf.includes(0x0a)) drain()
-                if (stop) break
-              }
-            } finally {
-              source.on('error', () => {})
-              zstd.on('error', () => {})
-              source.unpipe(zstd)
-              source.destroy()
-              zstd.destroy()
-            }
-          }
-          if (!stop) {
-            pending += decoder.decode()
-            drain(true)
-            if (decompressedBytes === 0) {
-              this.failHistory('The compressed Codex transcript could not be decompressed.')
-            }
-          }
-        } catch (error) {
-          if (this.historyError !== undefined) throw error
-          const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? '')
-          if (code.startsWith('ZSTD_') || decompressedBytes > 0) {
+        const decompressedBytes = await this.streamCompressed(handle, info.size, buf => {
+          if (lines.push(buf) && lines.drain(onLine)) return true
+        })
+        if (!stop) {
+          lines.flush()
+          lines.drain(onLine, true)
+          if (decompressedBytes === 0) {
             this.failHistory('The compressed Codex transcript could not be decompressed.')
           }
-          throw error
         }
       } else {
-        const buffer = Buffer.allocUnsafe(64 * 1024)
-        let offset = 0
-        for (;;) {
-          const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
-          if (!bytesRead) break
-          offset += bytesRead
-          const chunk = buffer.subarray(0, bytesRead)
-          pending += decoder.decode(chunk, { stream: true })
-          if (chunk.includes(0x0a)) drain()
-          if (stop) break
-        }
+        await readPlainChunks(handle, 0, chunk => {
+          if (lines.push(chunk) && lines.drain(onLine)) return true
+        })
         if (!stop) {
-          pending += decoder.decode()
-          drain(true)
+          lines.flush()
+          lines.drain(onLine, true)
         }
       }
       this.modelOutputPending = false

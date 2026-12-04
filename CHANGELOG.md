@@ -42,7 +42,12 @@ Notable changes to this project. The format follows
   counts across live rollout stem rotations (`-<threadId>_<uuid>.jsonl`, such as
   after reverting a turn) by tracking continuation chains and replaying `history_base`
   prefix segments in `Views`, `RolloutReader`, `RolloutReaderCache`, and
-  `findRollout`.
+  `findRollout`; follow-up fixes also preserve the displayed root or selected
+  child's compressed `.jsonl.zst` `history_base` chain when `includeSubagents` is
+  `false` (keeping unrelated compressed children unopened) and expand `Views.refresh`
+  date discovery to one day before the earliest retained root segment so
+  reopening a rotated continuation on a later UTC day recovers earlier-day
+  children and `guardian` reviews while keeping older unrelated archives pruned.
 - Recovered missing Codex CLI context-compaction tokens by reading cumulative
   `token_usage_record.payload.thread_token_usage` alongside
   `token_count.info.total_token_usage` when `token_count` omits compaction

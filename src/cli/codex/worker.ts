@@ -204,7 +204,7 @@ export async function rowWorker(spec: Spec): Promise<number> {
     }
     let refreshedThisStep = false
     const refreshViews = async () => {
-      await views.refresh(mode === 'on' && foldSubagents, mode === 'restore')
+      await views.refresh(mode === 'on' && foldSubagents, mode === 'restore', selected)
       if (mode === 'on') await footerSettings.preload(views.family().map(view => view.cwd))
       lastViewsRefreshAt = Date.now()
       refreshAt = lastViewsRefreshAt + VIEWS_REFRESH_MS
@@ -234,6 +234,12 @@ export async function rowWorker(spec: Spec): Promise<number> {
     }
     const changed = selected !== view?.thread
     selected = view?.thread
+    if (changed && view && mode === 'on' && !foldSubagents && views.hasUnresolvedHistory(view.thread)) {
+      await refreshViews()
+      updateCandidates()
+      view = select(screen)
+      selected = view?.thread
+    }
     if (changed) readingError = undefined
     error = undefined
     if (view && !stopRequested() && (mode === 'restore' || !suppressed.has(view.thread))) {

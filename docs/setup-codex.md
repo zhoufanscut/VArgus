@@ -227,9 +227,13 @@ that saved layout; it does not remove your `thread-id` preference.
 ## Readings and view changes
 
 The helper follows the displayed parent or subagent through Alt+Left/Right and
-`/subagents`, including live rollout rotations after reverting a turn. By default
+`/subagents`, including live rollout rotations after reverting a turn and the
+displayed thread's compressed history chain even with `includeSubagents: false`
+(keeping unrelated compressed children unopened). By default
 (`includeSubagents: true`), each view folds saved, attributable descendant
-threads' tokens, tools, agents and skills into the displayed view (Main shows
+threads' tokens, tools, agents and skills into the displayed view, including
+earlier-day children and `guardian` reviews when reopening a rotated
+continuation on a later UTC day (Main shows
 the whole saved family; a subagent view shows its own subtree; internal
 `guardian` review subagents fold their tokens when `tokens` is enabled without
 adding view entries or tool/agent/skill counts; ephemeral, ambiguous,

@@ -5,7 +5,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
-import { Views, selectedView, footerThread, footerCandidates, readingHold, type ViewScreen } from '../../src/hosts/codex/views.ts'
+import { Views, selectedView, footerThread, footerCandidates, readingHold, type View, type ViewScreen } from '../../src/hosts/codex/views.ts'
+import { foldDescendantCounts, RolloutReaderCache } from '../../src/cli/codex/worker.ts'
 import { codexComposer } from '../../src/hosts/codex/footer.ts'
 
 const screen = (footer: string, composer = 'Viewing sub-agent — direct input is disabled'): ViewScreen => ({
@@ -732,53 +733,161 @@ test('Views tracks live rollout stem rotations, diamond branches, order independ
     assert.equal(views.known.get(childId)?.file, c1)
     assert.equal(views.known.get(childId)?.prefixes, undefined)
 
-    // 5. Multi-day cutoff: attaching directly on a continuation >= 2 UTC days newer still recovers older-date history_base prefixes
-    //    without decompressing unrelated older-date rollouts.
+    // 5. Multi-day cutoff: attaching directly on a continuation >= 2 UTC days newer recovers older-date
+    //    history_base prefixes AND older children/guardians without decompressing older pruned archives,
+    //    and preserves a compressed root base under refresh(false).
     const multiHome = join(home, 'multi-day')
+    const prunedDay = join(multiHome, 'sessions', '2026', '11', '29')
     const oldDay = join(multiHome, 'sessions', '2026', '12', '01')
     const newDay = join(multiHome, 'sessions', '2026', '12', '04')
+    await mkdir(prunedDay, { recursive: true })
     await mkdir(oldDay, { recursive: true })
     await mkdir(newDay, { recursive: true })
     const mRoot = '019a0000-0000-7000-8000-000000000060'
     const mU1 = '019a0000-0001-7000-8000-000000000061'
+    const mChild = '019a0000-0000-7000-8000-000000000062'
+    const mGuard = '019a0000-0000-7000-8000-000000000063'
     const m0 = join(oldDay, `rollout-2026-12-01T01-00-00-${mRoot}.jsonl`)
     const m0Zst = `${m0}.zst`
     const m1 = join(newDay, `rollout-2026-12-04T01-00-00-${mRoot}_${mU1}.jsonl`)
+    const mChildFile = join(oldDay, `rollout-2026-12-01T01-05-00-${mChild}.jsonl`)
+    const mGuardFile = join(oldDay, `rollout-2026-12-01T01-06-00-${mGuard}.jsonl`)
     const mUnrelated = join(oldDay, 'rollout-2026-12-01T00-00-00-unrelated.jsonl.zst')
-    await writeFile(m0, metaLine(mRoot, '2026-12-01T01:00:00Z'))
-    await writeFile(m1, metaLine(mRoot, '2026-12-04T01:00:00Z', {
-      history_base: { thread_id: mRoot, end_ordinal_exclusive: 12 },
-    }))
+    const mPruned = join(prunedDay, 'rollout-2026-11-29T00-00-00-pruned.jsonl.zst')
+    const jsonl = (rows: unknown[]) => rows.map(r => JSON.stringify(r) + '\n').join('')
+    const tc = (n: number) => ({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: n, cached_input_tokens: 0, output_tokens: 0, total_tokens: n },
+          last_token_usage: { input_tokens: n, cached_input_tokens: 0, output_tokens: 0, total_tokens: n },
+          model_context_window: 200000,
+        },
+      },
+    })
+    const m0Bytes = jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-01T01:00:00Z', payload: { id: mRoot, cwd: '/project', timestamp: '2026-12-01T01:00:00Z', source: 'cli' } },
+      { ordinal: 1, ...tc(1000) },
+      { ordinal: 2, type: 'event_msg', payload: { type: 'item_completed', thread_id: mRoot, item: { type: 'SubAgentActivity', id: 'm-sa-1', kind: 'started' } } },
+    ])
+    await writeFile(m0, m0Bytes)
+    await writeFile(m1, jsonl([
+      { ordinal: 3, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: mRoot, cwd: '/project', timestamp: '2026-12-04T01:00:00Z', source: 'cli', history_base: { thread_id: mRoot, end_ordinal_exclusive: 3 } } },
+    ]))
+    await writeFile(mChildFile, jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-01T01:05:00Z', payload: { id: mChild, cwd: '/project', timestamp: '2026-12-01T01:05:00Z', source: { subagent: { thread_spawn: { parent_thread_id: mRoot, agent_path: '/root/worker' } } } } },
+      { ordinal: 1, ...tc(600) },
+    ]))
+    await writeFile(mGuardFile, jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-01T01:06:00Z', payload: { id: mGuard, cwd: '/project', timestamp: '2026-12-01T01:06:00Z', source: { subagent: { other: 'guardian' } }, parent_thread_id: mRoot } },
+      { ordinal: 1, ...tc(100) },
+      { ordinal: 2, type: 'event_msg', payload: { type: 'item_completed', thread_id: mGuard, item: { type: 'CommandExecution', id: 'g-cmd-1', status: 'completed', exit_code: 0 } } },
+    ]))
     await writeFile(mUnrelated, zlib.zstdCompressSync(Buffer.from(metaLine('unrelated', '2026-12-01T00:00:00Z'))))
+    await writeFile(mPruned, zlib.zstdCompressSync(Buffer.from(metaLine('pruned', '2026-11-29T00:00:00Z'))))
+
+    // Compare fresh (Views, RolloutReaderCache) pairs attached to the Dec 1 original vs Dec 4 continuation.
+    for (const attach of [m0, m1]) {
+      const callsBefore: number = decompressCalls
+      const viewsPair = new Views(multiHome, mRoot, attach)
+      const readersPair = new RolloutReaderCache(multiHome)
+      const getPairReader = (v: View) => readersPair.get(v)
+      await viewsPair.refresh(true)
+      assert.equal(viewsPair.known.get(mRoot)?.file, m1)
+      assert.deepEqual(viewsPair.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 3 }])
+      assert.deepEqual(viewsPair.descendants(mRoot).map(v => v.thread), [mChild])
+      assert.deepEqual(viewsPair.guardiansFor(mRoot).map(v => v.thread), [mGuard])
+      assert.deepEqual(new Set(viewsPair.family().map(v => v.thread)), new Set([mRoot, mChild]))
+      assert.equal(viewsPair.known.has('pruned'), false)
+      assert.equal(decompressCalls, callsBefore + 1, 'expanded window inspects Dec 1 unrelated header once and prunes Nov 29')
+
+      const rootReader = getPairReader(viewsPair.known.get(mRoot)!)
+      await rootReader.poll(false)
+      const extra = await foldDescendantCounts(viewsPair.descendants(mRoot), getPairReader, viewsPair.guardiansFor(mRoot))
+      const baseCounts = rootReader.collector.snapshot()!.session.counts
+      assert.equal(baseCounts.tokens + (extra?.tokens ?? 0), 1700)
+      assert.equal(baseCounts.tools + (extra?.tools ?? 0), 0, 'guardian tool calls must not fold')
+      assert.equal(baseCounts.agents + (extra?.agents ?? 0), 1)
+
+      // Repeat refresh reuses Dec 1 headers without re-decompressing and preserves 1,700 tokens.
+      const callsAfterFirst: number = decompressCalls
+      await viewsPair.refresh(true)
+      assert.equal(decompressCalls, callsAfterFirst, 'repeat refresh must reuse Dec 1 headers')
+      const extra2 = await foldDescendantCounts(viewsPair.descendants(mRoot), getPairReader, viewsPair.guardiansFor(mRoot))
+      assert.equal(rootReader.collector.snapshot()!.session.counts.tokens + (extra2?.tokens ?? 0), 1700)
+    }
+
     const callsBeforeMulti = decompressCalls
     const multiPlainViews = new Views(multiHome, mRoot, m1)
     await multiPlainViews.refresh(true)
     assert.equal(multiPlainViews.known.get(mRoot)?.file, m1)
-    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 12 }])
-    assert.equal(decompressCalls, callsBeforeMulti, 'unrelated older .jsonl.zst must stay skipped')
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 3 }])
+    assert.equal(decompressCalls, callsBeforeMulti + 1, 'Dec 1 unrelated .jsonl.zst is inside expanded window while Nov 29 stays pruned')
+    assert.equal(multiPlainViews.known.has('pruned'), false)
 
     // Compressed older prefix recovers across refresh(false) -> refresh(true) and follows .jsonl <-> .jsonl.zst transitions across steady-state ticks.
-    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(metaLine(mRoot, '2026-12-01T01:00:00Z'))))
+    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(m0Bytes)))
     await rm(m0)
     await multiPlainViews.refresh(true)
-    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 3 }])
     await multiPlainViews.refresh(true)
-    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }],
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 3 }],
       'steady-state refresh after .jsonl -> .jsonl.zst compression must retain older prefix')
-    await writeFile(m0, metaLine(mRoot, '2026-12-01T01:00:00Z'))
+    await writeFile(m0, m0Bytes)
     await rm(m0Zst)
     await multiPlainViews.refresh(false)
-    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 12 }],
+    assert.deepEqual(multiPlainViews.known.get(mRoot)?.prefixes, [{ file: m0, endOrdinalExclusive: 3 }],
       'reverse .jsonl.zst -> .jsonl transition restores plain older prefix')
-    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(metaLine(mRoot, '2026-12-01T01:00:00Z'))))
+    await writeFile(m0Zst, zlib.zstdCompressSync(Buffer.from(m0Bytes)))
     await rm(m0)
+    const callsBeforeZstOff = decompressCalls
     const multiZstViews = new Views(multiHome, mRoot, m1)
     await multiZstViews.refresh(false)
-    assert.equal(multiZstViews.known.get(mRoot)?.prefixes, undefined)
+    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 3 }],
+      'fresh refresh(false) must resolve older compressed root base')
+    assert.equal(decompressCalls, callsBeforeZstOff + 1, 'refresh(false) decompresses only the root compressed base, not unrelated Dec 1 or Nov 29 archives')
     await multiZstViews.refresh(true)
-    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 3 }])
+    assert.equal(decompressCalls, callsBeforeZstOff + 2, 'refresh(true) inspects Dec 1 unrelated header once and skips Nov 29')
+    assert.equal(multiZstViews.known.has('pruned'), false)
     await multiZstViews.refresh(true)
-    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 12 }])
+    assert.deepEqual(multiZstViews.known.get(mRoot)?.prefixes, [{ file: m0Zst, endOrdinalExclusive: 3 }])
+    assert.equal(decompressCalls, callsBeforeZstOff + 2)
+
+    // Dated YYYY/MM/DD child compressed base: stays unresolved under refresh(false) while viewing root
+    // (recording allowCompressed=false in checkedOlderChains) and resolves once that child is displayed.
+    const datedChildHome = join(home, 'dated-child')
+    const datedOldDay = join(datedChildHome, 'sessions', '2026', '12', '01')
+    const datedNewDay = join(datedChildHome, 'sessions', '2026', '12', '04')
+    await mkdir(datedOldDay, { recursive: true })
+    await mkdir(datedNewDay, { recursive: true })
+    const dRoot = '019a0000-0000-7000-8000-000000000070'
+    const dChild = '019a0000-0000-7000-8000-000000000071'
+    const dChildU = '019a0000-0001-7000-8000-000000000072'
+    const dRootFile = join(datedNewDay, `rollout-2026-12-04T01-00-00-${dRoot}.jsonl`)
+    const dChild0Zst = join(datedOldDay, `rollout-2026-12-01T01-00-00-${dChild}.jsonl.zst`)
+    const dChild1 = join(datedNewDay, `rollout-2026-12-04T02-00-00-${dChild}_${dChildU}.jsonl`)
+    const dUnrelatedZst = join(datedOldDay, 'rollout-2026-12-01T00-00-00-unrelated.jsonl.zst')
+    await writeFile(dRootFile, metaLine(dRoot, '2026-12-04T01:00:00Z'))
+    await writeFile(dChild0Zst, zlib.zstdCompressSync(Buffer.from(metaLine(dChild, '2026-12-01T01:00:00Z', {
+      source: { subagent: { thread_spawn: { parent_thread_id: dRoot, agent_path: '/root/dated-child' } } },
+    }))))
+    await writeFile(dChild1, metaLine(dChild, '2026-12-04T02:00:00Z', {
+      source: { subagent: { thread_spawn: { parent_thread_id: dRoot, agent_path: '/root/dated-child' } } },
+      history_base: { thread_id: dChild, end_ordinal_exclusive: 2 },
+    }))
+    await writeFile(dUnrelatedZst, zlib.zstdCompressSync(Buffer.from(metaLine('dated-unrelated', '2026-12-01T00:00:00Z'))))
+    const callsBeforeDatedChild = decompressCalls
+    const datedChildViews = new Views(datedChildHome, dRoot, dRootFile)
+    await datedChildViews.refresh(false)
+    assert.equal(datedChildViews.hasUnresolvedHistory(dChild), true)
+    assert.equal(datedChildViews.known.get(dChild)?.prefixes, undefined)
+    assert.equal(decompressCalls, callsBeforeDatedChild, 'refresh(false) on root must not open older compressed child base')
+    await datedChildViews.refresh(false, false, dChild)
+    assert.equal(datedChildViews.hasUnresolvedHistory(dChild), false)
+    assert.deepEqual(datedChildViews.known.get(dChild)?.prefixes, [{ file: dChild0Zst, endOrdinalExclusive: 2 }])
+    assert.equal(decompressCalls, callsBeforeDatedChild + 1, 'selecting child must resolve its older compressed base via per-thread checkedOlderChains key')
   } finally {
     spy.mock.restore()
     syncBuiltinESMExports()

@@ -600,14 +600,21 @@ test('live rollout rotation via Views and RolloutReaderCache preserves counts, u
     assert.equal(rotatedRoot.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
     assert.deepEqual(rotatedRoot.collector.snapshot()!.session.counts, { tokens: 4_200, tools: 1, agents: 0, skills: 1 })
 
-    // Starting on F1 with refresh(false) when compressed prefix F0.zst was skipped, then enabling refresh(true):
-    // must reload the reader once F0.zst is discovered in prefixes.
+    // Starting on F1 with refresh(false) when compressed prefix F0.zst exists:
+    // preserves the displayed root's compressed base (without opening unrelated compressed children),
+    // reuses the replayed prefix when folding is enabled later, and resolves a selected child's
+    // compressed base only once that child is displayed.
     const lateDir = join(dir, 'late')
     const lateSessions = join(lateDir, 'sessions')
     await mkdir(lateSessions, { recursive: true })
     const l0 = join(lateSessions, `rollout-2026-12-04T01-00-00-${parentId}.jsonl`)
     const l0Zst = `${l0}.zst`
     const l1 = join(lateSessions, `rollout-2026-12-04T02-00-00-${parentId}_${pU}.jsonl`)
+    const lChildId = '019a0000-0000-7000-8000-000000000030'
+    const lChildU = '019a0000-0006-7000-8000-000000000031'
+    const lC0Zst = join(lateSessions, `rollout-2026-12-04T01-10-00-${lChildId}.jsonl.zst`)
+    const lC1 = join(lateSessions, `rollout-2026-12-04T02-10-00-${lChildId}_${lChildU}.jsonl`)
+    const lOtherChildZst = join(lateSessions, `rollout-2026-12-04T01-20-00-019a0000-0000-7000-8000-000000000040.jsonl.zst`)
     await writeFile(l0Zst, zlib.zstdCompressSync(Buffer.from(jsonl([
       { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z', model_provider: 'openai', source: 'cli' } },
       { ordinal: 1, ...toolItem(parentId, 'l-t1') },
@@ -616,22 +623,53 @@ test('live rollout rotation via Views and RolloutReaderCache preserves counts, u
     await writeFile(l1, jsonl([
       { ordinal: 3, type: 'session_meta', timestamp: '2026-12-04T02:00:00Z', payload: { id: parentId, cwd: '/repo', timestamp: '2026-12-04T02:00:00Z', model_provider: 'openai', source: 'cli', history_base: { thread_id: parentId, end_ordinal_exclusive: 3 } } },
     ]))
+    await writeFile(lC0Zst, zlib.zstdCompressSync(Buffer.from(jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:10:00Z', payload: { id: lChildId, cwd: '/repo', timestamp: '2026-12-04T01:10:00Z', model_provider: 'openai', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: '/root/late-child' } } } } },
+      { ordinal: 1, ...toolItem(lChildId, 'lc-t1') },
+      { ordinal: 2, ...tokenCount(1_200, 0, 0) },
+    ]))))
+    await writeFile(lC1, jsonl([
+      { ordinal: 3, type: 'session_meta', timestamp: '2026-12-04T02:10:00Z', payload: { id: lChildId, cwd: '/repo', timestamp: '2026-12-04T02:10:00Z', model_provider: 'openai', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: '/root/late-child' } } }, history_base: { thread_id: lChildId, end_ordinal_exclusive: 3 } } },
+    ]))
+    await writeFile(lOtherChildZst, zlib.zstdCompressSync(Buffer.from(jsonl([
+      { ordinal: 0, type: 'session_meta', timestamp: '2026-12-04T01:20:00Z', payload: { id: '019a0000-0000-7000-8000-000000000040', cwd: '/repo', timestamp: '2026-12-04T01:20:00Z', model_provider: 'openai', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: '/root/late-other' } } } } },
+      { ordinal: 1, ...tokenCount(900, 0, 0) },
+    ]))))
     const lateReplaced: string[] = []
     const lateViews = new Views(lateDir, parentId, l1)
     const lateReaders = new RolloutReaderCache(lateDir, undefined, id => lateReplaced.push(id))
+    const callsBeforeLate = decompressCalls
     await lateViews.refresh(false)
-    assert.equal(lateViews.known.get(parentId)?.prefixes, undefined)
+    assert.deepEqual(lateViews.known.get(parentId)?.prefixes, [{ file: l0Zst, endOrdinalExclusive: 3 }])
+    assert.equal(decompressCalls, callsBeforeLate + 1, 'refresh(false) must decompress only the displayed root compressed base')
     const lateInitial = lateReaders.get(lateViews.known.get(parentId)!)
     await lateInitial.poll(false)
-    assert.equal(lateInitial.collector.snapshot()!.session.counts.tokens, 0)
+    assert.equal(decompressCalls, callsBeforeLate + 2)
+    assert.equal(lateInitial.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
+    assert.deepEqual(lateInitial.collector.snapshot()!.session.counts, { tokens: 2_500, tools: 1, agents: 0, skills: 0 })
+
+    // Non-displayed child keeps unresolved history_base until selected, and unrelated compressed child stays unopened.
+    assert.equal(lateViews.hasUnresolvedHistory(lChildId), true)
+    const lateChildInitial = lateReaders.get(lateViews.known.get(lChildId)!)
+    await lateChildInitial.poll(false)
+    assert.equal(lateChildInitial.collector.snapshot()!.session.counts.tokens, 0)
+    await lateViews.refresh(false, false, lChildId)
+    assert.equal(lateViews.hasUnresolvedHistory(lChildId), false)
+    assert.deepEqual(lateViews.known.get(lChildId)?.prefixes, [{ file: lC0Zst, endOrdinalExclusive: 3 }])
+    assert.equal(decompressCalls, callsBeforeLate + 3, 'selecting child decompresses only that child compressed base header')
+    const lateChildReloaded = lateReaders.get(lateViews.known.get(lChildId)!)
+    assert.notEqual(lateChildReloaded, lateChildInitial)
+    assert.deepEqual(lateReplaced, [lChildId])
+    await lateChildReloaded.poll(false)
+    assert.equal(lateChildReloaded.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:10:00Z'))
+    assert.deepEqual(lateChildReloaded.collector.snapshot()!.session.counts, { tokens: 1_200, tools: 1, agents: 0, skills: 0 })
+
+    // Enabling folding afterward reuses the already-replayed root and selected-child readers without re-decompressing their bases.
     await lateViews.refresh(true)
-    assert.equal(lateViews.known.get(parentId)?.prefixes?.length, 1)
-    const lateReloaded = lateReaders.get(lateViews.known.get(parentId)!)
-    assert.notEqual(lateReloaded, lateInitial)
-    assert.deepEqual(lateReplaced, [parentId])
-    await lateReloaded.poll(false)
-    assert.equal(lateReloaded.collector.snapshot()!.session.startedAt, Date.parse('2026-12-04T01:00:00Z'))
-    assert.deepEqual(lateReloaded.collector.snapshot()!.session.counts, { tokens: 2_500, tools: 1, agents: 0, skills: 0 })
+    assert.equal(lateReaders.get(lateViews.known.get(parentId)!), lateInitial)
+    assert.equal(lateReaders.get(lateViews.known.get(lChildId)!), lateChildReloaded)
+    assert.deepEqual(lateReplaced, [lChildId])
+    assert.equal(lateViews.known.has('019a0000-0000-7000-8000-000000000040'), true)
 
     // Compressing an UNPOLLED plain prefix (!prefixesReady) before first poll must reload the reader onto .jsonl.zst.
     const unreadyDir = join(dir, 'unready')

@@ -500,7 +500,11 @@ engine saved.
 
 With `includeSubagents: false`, or when both `tokens` and `callCounts`
 are `false`, the worker polls only the displayed thread and skips `.jsonl.zst`
-discovery so background compressed children are not decompressed. With
+discovery for unrelated background children so they are not decompressed, while
+still resolving the displayed thread's own compressed segments and
+`history_base` chain (passing the active `selected` thread to `Views.refresh`
+and refreshing immediately when switching to a child with an unresolved
+`history_base`). With
 `includeSubagents: true` (default) and `tokens` or `callCounts` enabled, the worker also
 discovers and polls saved descendant threads of the viewed thread
 (`Views.descendants`), plus subtree `guardian` review rollouts (`Views.guardiansFor`
@@ -539,14 +543,22 @@ order-independently and updates active root (`activeRootRealStem`, preserving
 initial pinned-root matching and `refresh(false)` `.jsonl.zst` tracking) as well
 as child and guardian views along unambiguous `history_base`/timestamp/UUIDv7
 chains; `RolloutReader` replays `history_base` prefixes (`ordinal < endOrdinalExclusive`)
-across plain and `.jsonl.zst` segments before tailing the active file. During normal `on`-mode refreshes, when the reported root
-rollout sits under a `YYYY/MM/DD/` session subfolder, `Views.refresh` skips
-older date directories more than one day before the root's folder date (except
-for filename-matched `-<threadId>` / `-<threadId>_<uuid>` segments needed to
-resolve an open `history_base` chain, avoiding decompression of unrelated older
-rollouts), while the worker polls `Views.refresh` every 3 s in steady state and
-immediately on an unidentified view after 1 s, and `restore` mode scans all dates
-so older backed-up roots stay restorable. `RolloutReader` validates RFC 8878 frame, block and checksum spans on the
+across plain and `.jsonl.zst` segments (sharing chunked plain/zstd streaming and
+UTF-8/JSONL line parsing via `LineDecoder`, `readPlainChunks`, and
+`streamZstdFrame`) before tailing the active file. During normal `on`-mode
+refreshes, when the reported root rollout sits under a `YYYY/MM/DD/` session
+subfolder, `Views.refresh` starts from one day before the root's folder date,
+resolves filename-matched `-<threadId>` / `-<threadId>_<uuid>` segments for
+open `history_base` chains (admitting compressed segments only for the root or
+currently displayed thread when `includeCompressed` is `false`, keyed per
+thread/compression allowance in `checkedOlderChains`), and then expands its
+monotonic `familyCutoff` to one day before the earliest retained root segment's
+folder date so older children and `guardian` reviews are discovered on
+continuation attach while reusing the date-bounded scan and header cache on
+subsequent refreshes and keeping older unrelated archives pruned. `restore` mode
+still scans all dates so older backed-up roots stay restorable. `RolloutReader`
+(with worker `Views.refresh` pacing every 3 s in steady state and immediately on
+an unidentified view after 1 s) validates RFC 8878 frame, block and checksum spans on the
 open descriptor and streams each validated data frame through
 `zlib.createZstdDecompress` into the existing JSONL and paginated ordinal parser
 (covering multi-frame and skippable-frame files and catching premature EOF and
@@ -1366,7 +1378,13 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   replaced-file and corrupt/malformed JSONL error latching, malformed skill URLs
   without loss of attribution, Windows UNC reads, unchanged-size
   buffered draining, `Views.descendants` subtree closure, `.jsonl.zst`
-  compressed rollout discovery/replay/stat-caching/transition handling and
+  compressed rollout discovery/replay/stat-caching/transition handling,
+  fresh-attach portable fixtures (compressed root and selected-child
+  `history_base` chains with folding off and unrelated compressed children kept
+  unopened in [subagents.test.mts](tests/codex/subagents.test.mts), and multi-day
+  Dec 1/4 continuation attach recovering older children and guardians via
+  `foldDescendantCounts` with Nov 29 pruning and header-cache reuse in
+  [views.test.mts](tests/codex/views.test.mts)), and
   multi-level descendant folding. Display fixtures cover legacy
   counter settings, the shared `callCounts` switch, folded paths on a working
   directory change, folded descendant counts and counts held while typing.

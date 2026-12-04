@@ -24,17 +24,28 @@ export const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, '')
 
 type DateCutoff = { minY: number; minM: number; minD: number }
 
-function parseDateCutoff(realDir: string, rootRealStem: string | undefined): DateCutoff | undefined {
-  if (!rootRealStem) return undefined
-  const rel = relative(realDir, rootRealStem)
+function parseDateCutoffFromRel(rel: string): DateCutoff | undefined {
   const match = /^(\d{4})[\\/](\d{2})[\\/](\d{2})[\\/]/.exec(rel)
   if (!match) return undefined
   const y = Number(match[1]), m = Number(match[2]), d = Number(match[3])
   const base = new Date(Date.UTC(y, m - 1, d))
   if (base.getUTCFullYear() !== y || base.getUTCMonth() !== m - 1 || base.getUTCDate() !== d) return undefined
-  // Allow one day before the root's UTC folder date so midnight-straddling spawns stay visible.
+  // Allow one day before the UTC folder date so midnight-straddling spawns stay visible.
   const cutoff = new Date(Date.UTC(y, m - 1, d - 1))
   return { minY: cutoff.getUTCFullYear(), minM: cutoff.getUTCMonth() + 1, minD: cutoff.getUTCDate() }
+}
+
+function parseDateCutoff(realDir: string, rootRealStem: string | undefined): DateCutoff | undefined {
+  if (!rootRealStem) return undefined
+  return parseDateCutoffFromRel(relative(realDir, rootRealStem))
+}
+
+const cutoffKey = (c: DateCutoff): number => c.minY * 10000 + c.minM * 100 + c.minD
+
+function minDateCutoff(a: DateCutoff | undefined, b: DateCutoff | undefined): DateCutoff | undefined {
+  if (!a) return b
+  if (!b) return a
+  return cutoffKey(a) <= cutoffKey(b) ? a : b
 }
 
 async function collectSessionFiles(
@@ -97,10 +108,34 @@ export class Views {
   private realDir: string | undefined
   private rootRealStemCache: { stem: string; resolved: boolean } | undefined
   private activeRootRealStem: string | undefined
+  private familyCutoff: DateCutoff | undefined
   constructor(home: string, root: string, rootFile?: string) {
     this.home = home; this.root = root; this.rootFile = rootFile
   }
-  async refresh(includeCompressed = true, includeOlder = false): Promise<void> {
+  hasUnresolvedHistory(threadId: string): boolean {
+    const segMap = this.segments.get(threadId)
+    if (!segMap) return false
+    for (const seg of segMap.values()) {
+      if (seg.historyBase && !segMap.has(seg.historyBase.threadId)) return true
+    }
+    return false
+  }
+  private resolveRootActive(segMap: Map<string, Segment>, rootRealStem: string | undefined): Segment | undefined {
+    if (rootRealStem !== undefined) {
+      const anchor = [...segMap.values()].find(s => s.realStem === (this.activeRootRealStem ?? rootRealStem))
+        ?? [...segMap.values()].find(s => s.realStem === rootRealStem)
+      if (!anchor) return undefined
+      const candidates = new Map<string, Segment>([[anchor.key, anchor]])
+      for (const s of segMap.values()) {
+        if (s.kind === 'continuation' && compareRolloutSegments(s, anchor, segMap) > 0) {
+          candidates.set(s.key, s)
+        }
+      }
+      return selectActiveSegment(candidates) ?? anchor
+    }
+    return selectActiveSegment(segMap) ?? (this.known.has(this.root) ? undefined : [...segMap.values()][0])
+  }
+  async refresh(includeCompressed = true, includeOlder = false, displayedThread?: string): Promise<void> {
     const directory = join(this.home, 'sessions')
     if (this.rootFile && !this.rootRealStemCache?.resolved) {
       const altRoot = isCompressedRollout(this.rootFile) ? rolloutStem(this.rootFile) : this.rootFile + '.zst'
@@ -112,7 +147,8 @@ export class Views {
     }
     const rootRealStem = this.rootRealStemCache?.stem
     const realDir = this.realDir ?? await realpath(directory).then(resolved => (this.realDir = resolved), () => resolve(directory))
-    const cutoff = includeOlder ? undefined : parseDateCutoff(realDir, rootRealStem)
+    const rootCutoff = includeOlder ? undefined : parseDateCutoff(realDir, rootRealStem)
+    let cutoff = rootCutoff ? minDateCutoff(rootCutoff, this.familyCutoff) : undefined
     const entries = cutoff ? await collectSessionFiles(directory, cutoff) : await readdir(directory, { recursive: true })
     const present = new Set(entries)
     const olderEntries: string[] = []
@@ -147,6 +183,11 @@ export class Views {
     }
     const effectiveRootStem = this.activeRootRealStem ?? rootRealStem
     const effectiveRootBase = effectiveRootStem ? basename(effectiveRootStem) : undefined
+    const targetThreads = new Set<string>([this.root])
+    if (displayedThread) targetThreads.add(displayedThread)
+    const displayedFile = displayedThread && displayedThread !== this.root ? this.known.get(displayedThread)?.file : undefined
+    const displayedActiveStem = displayedFile ? rolloutStem(displayedFile) : undefined
+    const allowCompressedFor = (threadId: string) => includeCompressed || targetThreads.has(threadId)
     const inspectEntries = async (candidates: readonly string[], older: boolean) => {
       for (const name of candidates) {
         if (!isRolloutFile(name) || this.seen.has(name)) continue
@@ -158,7 +199,10 @@ export class Views {
               rolloutStem(join(realDir, name)) === effectiveRootStem
               || (basename(rolloutStem(name)) === effectiveRootBase && rolloutStem(await realpath(file).catch(() => resolve(file))) === effectiveRootStem)
             )
-            if (!isRoot) continue
+            const isTarget = isRoot
+              || (displayedActiveStem !== undefined && rolloutStem(file) === displayedActiveStem)
+              || [...targetThreads].some(tid => parseRolloutSegment(name, tid).kind !== 'other')
+            if (!isTarget) continue
           }
           // Prefer the plain file while both `<stem>.jsonl` and `<stem>.jsonl.zst` coexist;
           // leave the compressed sibling unseen so it is picked up once the plain file disappears.
@@ -273,25 +317,30 @@ export class Views {
     }
     await inspectEntries(entries, false)
     if (olderEntries.length > 0) await inspectEntries(olderEntries, true)
-    if (cutoff) {
-      const unresolvedThreads = new Set<string>()
+    let allEntries: string[] | undefined
+    const resolveOlderChains = async () => {
+      if (!cutoff) return
+      const unresolved = new Map<string, boolean>()
       const pendingKeys: string[] = []
       for (const [threadId, segMap] of this.segments) {
+        const allowCompressed = allowCompressedFor(threadId)
         for (const seg of segMap.values()) {
           if (!seg.historyBase || segMap.has(seg.historyBase.threadId)) continue
-          const checkKey = `${threadId}:${seg.historyBase.threadId}:${includeCompressed}`
+          const checkKey = `${threadId}:${seg.historyBase.threadId}:${allowCompressed}`
           if (!this.checkedOlderChains.has(checkKey)) {
-            unresolvedThreads.add(threadId)
+            unresolved.set(threadId, allowCompressed)
             pendingKeys.push(checkKey)
           }
         }
       }
-      if (unresolvedThreads.size > 0) {
-        const allEntries = await readdir(directory, { recursive: true })
+      if (unresolved.size > 0) {
+        allEntries ??= await readdir(directory, { recursive: true })
         const olderCandidates: string[] = []
         for (const name of allEntries) {
           if (!isRolloutFile(name) || present.has(name)) continue
-          for (const threadId of unresolvedThreads) {
+          const compressed = isCompressedRollout(name)
+          for (const [threadId, allowCompressed] of unresolved) {
+            if (compressed && !allowCompressed) continue
             if (parseRolloutSegment(name, threadId).kind !== 'other') {
               present.add(name)
               olderCandidates.push(name)
@@ -303,25 +352,56 @@ export class Views {
         for (const checkKey of pendingKeys) this.checkedOlderChains.add(checkKey)
       }
     }
+    await resolveOlderChains()
+    if (cutoff) {
+      const rootSegMap = this.segments.get(this.root)
+      const rootActive = rootSegMap?.size ? this.resolveRootActive(rootSegMap, rootRealStem) : undefined
+      if (rootActive && rootSegMap) {
+        const retained: Segment[] = [rootActive]
+        const seenSegs = new Set<string>([rootActive.key])
+        let cur: Segment | undefined = rootActive
+        while (cur?.historyBase) {
+          const parentKey = cur.historyBase.threadId
+          if (seenSegs.has(parentKey)) break
+          const prev = rootSegMap.get(parentKey)
+          if (!prev) break
+          seenSegs.add(parentKey)
+          retained.push(prev)
+          cur = prev
+        }
+        let nextCutoff: DateCutoff | undefined = cutoff
+        for (const seg of retained) {
+          nextCutoff = minDateCutoff(nextCutoff, parseDateCutoffFromRel(seg.rel))
+        }
+        if (nextCutoff && cutoffKey(nextCutoff) < cutoffKey(cutoff)) {
+          this.familyCutoff = minDateCutoff(this.familyCutoff, nextCutoff)
+          cutoff = nextCutoff
+          const expandedEntries = await collectSessionFiles(directory, cutoff)
+          const expandedSet = new Set(expandedEntries)
+          for (const segMap of this.segments.values()) {
+            for (const seg of segMap.values()) {
+              if (seg.older && expandedSet.has(seg.rel)) seg.older = false
+            }
+          }
+          const extraEntries: string[] = []
+          for (const name of expandedEntries) {
+            if (!present.has(name)) {
+              present.add(name)
+              extraEntries.push(name)
+            }
+          }
+          if (extraEntries.length > 0) {
+            await inspectEntries(extraEntries, false)
+            await resolveOlderChains()
+          }
+        }
+      }
+    }
     for (const threadId of dirtyThreads) {
       const segMap = this.segments.get(threadId)
       if (!segMap || segMap.size === 0) continue
       if (threadId === this.root) {
-        let active: Segment | undefined
-        if (rootRealStem !== undefined) {
-          const anchor = [...segMap.values()].find(s => s.realStem === (this.activeRootRealStem ?? rootRealStem))
-            ?? [...segMap.values()].find(s => s.realStem === rootRealStem)
-          if (!anchor) continue
-          const candidates = new Map<string, Segment>([[anchor.key, anchor]])
-          for (const s of segMap.values()) {
-            if (s.kind === 'continuation' && compareRolloutSegments(s, anchor, segMap) > 0) {
-              candidates.set(s.key, s)
-            }
-          }
-          active = selectActiveSegment(candidates) ?? anchor
-        } else {
-          active = selectActiveSegment(segMap) ?? (this.known.has(this.root) ? undefined : [...segMap.values()][0])
-        }
+        const active = this.resolveRootActive(segMap, rootRealStem)
         if (active) {
           this.activeRootRealStem = active.realStem
           const prefixes = buildRolloutPrefixes(active, segMap)
