@@ -48,6 +48,14 @@ function minDateCutoff(a: DateCutoff | undefined, b: DateCutoff | undefined): Da
   return cutoffKey(a) <= cutoffKey(b) ? a : b
 }
 
+function isWithinCutoff(rel: string, cutoff: DateCutoff | undefined): boolean {
+  if (!cutoff) return true
+  const match = /^(\d{4})[\\/](\d{2})[\\/](\d{2})[\\/]/.exec(rel)
+  if (!match) return true
+  const y = Number(match[1]), m = Number(match[2]), d = Number(match[3])
+  return y * 10000 + m * 100 + d >= cutoffKey(cutoff)
+}
+
 async function collectSessionFiles(
   baseDir: string,
   cutoff: DateCutoff,
@@ -109,6 +117,7 @@ export class Views {
   private rootRealStemCache: { stem: string; resolved: boolean } | undefined
   private activeRootRealStem: string | undefined
   private familyCutoff: DateCutoff | undefined
+  private retainedMissing = new Set<string>()
   constructor(home: string, root: string, rootFile?: string) {
     this.home = home; this.root = root; this.rootFile = rootFile
   }
@@ -171,7 +180,7 @@ export class Views {
     }
     for (const name of this.seen) if (!present.has(name)) this.seen.delete(name)
     for (const name of this.failedCompressed.keys()) if (!present.has(name)) this.failedCompressed.delete(name)
-    const dirtyThreads = new Set<string>()
+    const dirtyThreads = new Set<string>(this.retainedMissing)
     for (const [threadId, segMap] of this.segments) {
       for (const [key, seg] of segMap) {
         if (!present.has(seg.rel)) {
@@ -290,6 +299,7 @@ export class Views {
               if (!collision && existing && existing.stem !== seg.stem) collision = true
               if (collision) {
                 this.ambiguous.add(p.id)
+                this.retainedMissing.delete(p.id)
                 this.known.delete(p.id)
                 this.guardians.delete(p.id)
                 this.segments.delete(p.id)
@@ -399,7 +409,23 @@ export class Views {
     }
     for (const threadId of dirtyThreads) {
       const segMap = this.segments.get(threadId)
-      if (!segMap || segMap.size === 0) continue
+      if (!segMap || segMap.size === 0) {
+        if (threadId !== this.root) {
+          const existing = this.known.get(threadId)
+          const keepDisplayed = threadId === displayedThread
+            && existing !== undefined
+            && isWithinCutoff(relative(directory, existing.file), cutoff)
+          if (keepDisplayed) {
+            this.retainedMissing.add(threadId)
+          } else {
+            this.retainedMissing.delete(threadId)
+            this.known.delete(threadId)
+            this.guardians.delete(threadId)
+          }
+        }
+        continue
+      }
+      this.retainedMissing.delete(threadId)
       if (threadId === this.root) {
         const active = this.resolveRootActive(segMap, rootRealStem)
         if (active) {

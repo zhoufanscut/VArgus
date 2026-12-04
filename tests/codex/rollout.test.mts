@@ -1701,6 +1701,68 @@ test('RolloutReader replays history_base prefixes across plain and zstd segments
     await rDelayed.poll(false)
     assert.equal(rDelayed.prefixesReady, true)
     assert.equal(rDelayed.collector.snapshot()!.session.counts.tokens, 2_100)
+
+    // 5. Plain and compressed prefixes handle missing trailing newline, 0-byte zstd frame, and split UTF-8 after early stop.
+    const noNlPrefixPlain = join(dir, 'no-nl-prefix.jsonl')
+    const noNlPrefixZst = join(dir, 'no-nl-prefix.jsonl.zst')
+    const noNlPayload = jsonl([
+      { ordinal: 0, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z' } },
+    ]) + JSON.stringify({ ordinal: 1, ...tc(2_500, 0, 0) })
+    await writeFile(noNlPrefixPlain, noNlPayload, 'utf8')
+    await writeFile(noNlPrefixZst, zlib.zstdCompressSync(Buffer.from(noNlPayload, 'utf8')))
+    for (const file of [noNlPrefixPlain, noNlPrefixZst]) {
+      const rNoNlPrefix = new RolloutReader(f1Clean, thread, '/repo', dir, undefined, [{ file, endOrdinalExclusive: 5 }])
+      await rNoNlPrefix.poll(false)
+      assert.equal(rNoNlPrefix.attributable, true, file)
+      assert.equal(rNoNlPrefix.prefixesReady, true, file)
+      assert.equal(rNoNlPrefix.collector.snapshot()!.session.counts.tokens, 2_500, file)
+    }
+
+    const emptyZstPrefix = join(dir, 'empty-payload-prefix.jsonl.zst')
+    await writeFile(emptyZstPrefix, zlib.zstdCompressSync(Buffer.alloc(0)))
+    const rEmptyZstPrefix = new RolloutReader(f1Clean, thread, '/repo', dir, undefined, [{ file: emptyZstPrefix, endOrdinalExclusive: 2 }])
+    await assert.rejects(rEmptyZstPrefix.poll(false), /decompressed/)
+    assert.equal(rEmptyZstPrefix.attributable, false)
+    await assert.rejects(rEmptyZstPrefix.poll(false), /decompressed/)
+
+    const splitUtf8StopPlain = join(dir, 'split-utf8-stop-prefix.jsonl')
+    const splitUtf8StopPrefix = join(dir, 'split-utf8-stop-prefix.jsonl.zst')
+    const stopBytes = Buffer.concat([
+      Buffer.from(jsonl([
+        { ordinal: 0, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z' } },
+        { ordinal: 1, ...tc(1_200, 0, 0) },
+        { ordinal: 2, ...tc(99_000, 0, 0) },
+      ]), 'utf8'),
+      Buffer.from([0xe4]),
+    ])
+    await writeFile(splitUtf8StopPlain, stopBytes)
+    await writeFile(splitUtf8StopPrefix, zlib.zstdCompressSync(stopBytes))
+    for (const file of [splitUtf8StopPlain, splitUtf8StopPrefix]) {
+      const rStopPrefix = new RolloutReader(f1Clean, thread, '/repo', dir, undefined, [{ file, endOrdinalExclusive: 2 }])
+      await rStopPrefix.poll(false)
+      assert.equal(rStopPrefix.attributable, true, file)
+      assert.equal(rStopPrefix.prefixesReady, true, file)
+      assert.equal(rStopPrefix.collector.snapshot()!.session.counts.tokens, 1_200, file)
+    }
+
+    // Trailing truncated UTF-8 lead byte at EOF when stop === false must be flushed and rejected (not silently ignored).
+    const eofTruncatedPlain = join(dir, 'eof-truncated-utf8.jsonl')
+    const eofTruncatedZst = join(dir, 'eof-truncated-utf8.jsonl.zst')
+    const eofTruncatedBytes = Buffer.concat([
+      Buffer.from(jsonl([
+        { ordinal: 0, type: 'session_meta', payload: { id: thread, cwd: '/repo', timestamp: '2026-12-04T01:00:00Z' } },
+        { ordinal: 1, ...tc(2_500, 0, 0) },
+      ]), 'utf8'),
+      Buffer.from([0xe4]),
+    ])
+    await writeFile(eofTruncatedPlain, eofTruncatedBytes)
+    await writeFile(eofTruncatedZst, zlib.zstdCompressSync(eofTruncatedBytes))
+    for (const file of [eofTruncatedPlain, eofTruncatedZst]) {
+      const rTrunc = new RolloutReader(f1Clean, thread, '/repo', dir, undefined, [{ file, endOrdinalExclusive: 5 }])
+      await assert.rejects(rTrunc.poll(false), /invalid JSON/, file)
+      assert.equal(rTrunc.attributable, false, file)
+      await assert.rejects(rTrunc.poll(false), /invalid JSON/, file)
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

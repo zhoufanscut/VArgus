@@ -556,7 +556,12 @@ monotonic `familyCutoff` to one day before the earliest retained root segment's
 folder date so older children and `guardian` reviews are discovered on
 continuation attach while reusing the date-bounded scan and header cache on
 subsequent refreshes and keeping older unrelated archives pruned. `restore` mode
-still scans all dates so older backed-up roots stay restorable. `RolloutReader`
+still scans all dates so older backed-up roots stay restorable, and returning from
+`restore` (`includeOlder: true`) to date-bounded `on` mode—or removing a non-root
+log—evicts out-of-window/vanished non-root entries from `known` and `guardians`
+while keeping `this.root` and an in-window `displayedThread` cached for
+stale-reading retention until the view switches away (or falls out of window).
+`RolloutReader`
 (with worker `Views.refresh` pacing every 3 s in steady state and immediately on
 an unidentified view after 1 s) validates RFC 8878 frame, block and checksum spans on the
 open descriptor and streams each validated data frame through

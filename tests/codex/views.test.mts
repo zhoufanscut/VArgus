@@ -477,19 +477,81 @@ test('Views.refresh skips older date folders by default while scanning yesterday
   syncBuiltinESMExports()
   try {
     const rootFile = join(todayDir, 'rollout-root.jsonl')
+    const yesterdayFile = join(yesterdayDir, 'rollout-yesterday.jsonl')
     await writeFile(rootFile, metaLine('root'))
-    await writeFile(join(yesterdayDir, 'rollout-yesterday.jsonl'), metaLine('yesterday', 'root', '/root/yesterday'))
+    await writeFile(yesterdayFile, metaLine('yesterday', 'root', '/root/yesterday'))
     await writeFile(join(oldDir, 'rollout-old.jsonl.zst'), zlib.zstdCompressSync(Buffer.from(metaLine('old-restore'))))
+    await writeFile(join(oldDir, 'rollout-old-guardian.jsonl.zst'), zlib.zstdCompressSync(Buffer.from(JSON.stringify({
+      type: 'session_meta',
+      payload: { id: 'old-guardian', cwd: '/project', source: { subagent: { other: 'guardian' } }, parent_thread_id: 'root' },
+    }) + '\n')))
 
     const views = new Views(home, 'root', rootFile)
     await views.refresh(true)
     assert.equal(decompressCalls, 0, 'older date directory must be skipped in default on mode')
     assert.deepEqual(new Set(views.family().map(v => v.thread)), new Set(['root', 'yesterday']))
     assert.equal(views.known.has('old-restore'), false)
+    assert.equal(views.guardians.has('old-guardian'), false)
 
     await views.refresh(true, true)
-    assert.equal(decompressCalls, 1, 'includeOlder=true must discover older compressed rollouts for restore')
+    assert.equal(decompressCalls, 2, 'includeOlder=true must discover older compressed rollouts for restore')
     assert.equal(views.known.has('old-restore'), true)
+    assert.equal(views.guardians.has('old-guardian'), true)
+    assert.deepEqual(views.guardiansFor('root').map(v => v.thread), ['old-guardian'])
+    assert.deepEqual(new Set(views.restoreCandidates(['root', 'old-restore', 'yesterday']).map(v => v.thread)),
+      new Set(['root', 'old-restore', 'yesterday']))
+
+    // Returning from restore (includeOlder=true) to on mode (includeOlder=false) evicts out-of-window
+    // non-root views from known/guardians (even if currently displayed) while keeping root cached, and allows clean rediscovery.
+    await views.refresh(true, false, 'old-restore')
+    assert.equal(views.known.has('old-restore'), false)
+    assert.equal(views.guardians.has('old-guardian'), false)
+    assert.deepEqual(views.guardiansFor('root'), [])
+    assert.deepEqual(new Set(views.restoreCandidates(['root', 'old-restore', 'yesterday']).map(v => v.thread)),
+      new Set(['root', 'yesterday']))
+    assert.deepEqual(new Set(views.family().map(v => v.thread)), new Set(['root', 'yesterday']))
+    await views.refresh(true, true)
+    assert.equal(decompressCalls, 4, 'out-of-window headers evicted from seen are rediscovered cleanly')
+    assert.equal(views.known.has('old-restore'), true)
+    assert.equal(views.guardians.has('old-guardian'), true)
+    assert.deepEqual(views.guardiansFor('root').map(v => v.thread), ['old-guardian'])
+    assert.deepEqual(new Set(views.restoreCandidates(['root', 'old-restore', 'yesterday']).map(v => v.thread)),
+      new Set(['root', 'old-restore', 'yesterday']))
+
+    // Deleting an in-window displayed child's file retains it in known for stale-row grace until switching away.
+    await rm(yesterdayFile)
+    await views.refresh(true, false, 'yesterday')
+    assert.equal(views.known.has('yesterday'), true)
+    assert.deepEqual(new Set(views.family().map(v => v.thread)), new Set(['root', 'yesterday']))
+    await views.refresh(true, false, 'root')
+    assert.equal(views.known.has('yesterday'), false)
+    await writeFile(yesterdayFile, metaLine('yesterday', 'root', '/root/yesterday'))
+    await views.refresh(true, false, 'root')
+    assert.equal(views.known.has('yesterday'), true)
+
+    if (process.platform !== 'win32') {
+      const linkHome = join(home, 'link-home')
+      await symlink(home, linkHome)
+      const linkViews = new Views(linkHome, 'root', await realpath(rootFile))
+      await linkViews.refresh(true, true)
+      assert.equal(linkViews.known.has('old-restore'), true)
+      await linkViews.refresh(true, false, 'old-restore')
+      assert.equal(linkViews.known.has('old-restore'), false)
+      await rm(yesterdayFile)
+      await linkViews.refresh(true, false, 'yesterday')
+      assert.equal(linkViews.known.has('yesterday'), true)
+      await linkViews.refresh(true, false, 'root')
+      assert.equal(linkViews.known.has('yesterday'), false)
+      await writeFile(yesterdayFile, metaLine('yesterday', 'root', '/root/yesterday'))
+    }
+
+    await rm(yesterdayFile)
+    await views.refresh(true, false, 'root')
+    assert.equal(views.known.has('yesterday'), false)
+    assert.equal(views.known.has('root'), true)
+    await rm(rootFile)
+    await views.refresh(true, false)
+    assert.equal(views.known.has('root'), true)
   } finally {
     spy.mock.restore()
     syncBuiltinESMExports()
