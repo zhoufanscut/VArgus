@@ -1149,7 +1149,7 @@ The [manifest](.claude-plugin/plugin.json) names the
 pass on the original input with `next(e)`. `turn.step` is a streaming hook.
 Keep shared event wiring in that entry point.
 
-The bundled Claude Code 2.1.323 declarations mark the API “EARLY ACCESS.”
+The bundled Claude Code 2.1.323 declarations (rechecked against generated 2.1.332 declarations on 2026-12-04) mark the API “EARLY ACCESS.”
 They describe `$.state` as data that “survives a hot reload of the plugin's
 code” and `$.process.run` as taking an “argument vector (no shell).”
 On reload, module state is recreated and the mod restores its counts from
@@ -1189,11 +1189,13 @@ state shapes. [Mod reference](https://code.claude.com/docs/en/plugins/mods/refer
   latest rate persists in `$.state` across hot reloads and clears on model
   switch, compaction, `/clear`, resume and usage-less responses.
   Claude Code 2.1.323 describes `AgentLoop.agentId` as “absent on the main loop.”
+  Generated Claude Code 2.1.332 declarations (checked 2026-12-04 against 2.1.319) keep `ModelUsage`'s four token fields, `AgentLoop`, `TurnStepResult` (with `TurnUsage` adding optional `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` sub-parts within `cache_creation_input_tokens`), `SessionCompactInput`, and `SessionCompacted` unchanged, update `TurnStepInput.agentId` so “Every hook sees its steps, the spawner's too” (except “the hook whose `$` call ran a skill or command as this fork”), and extend `AgentSpawnInput` for forks with an empty `tool_use_id` (“Empty for a fork no tool call starts (`/subtask`, say)”).
 - `session.measure` supplies live context and engine limits. The collector
   reads `$.session.usage()` after main-loop steps for context. Main-thread
   compaction clears the old context until the next step. Clear and in-session
   resume reset counts and session readings, and a generation check discards
   earlier asynchronous session-read results.
+  In 2.1.332 declarations, `SessionCompacted.usage` carries optional `ModelUsage` for core summarizer requests and `SessionUsage.cost` notes that `/cost` totals include mod `$.model` calls as an estimate; a 2026-12-04 Linux 2.1.332 localhost-mock `/compact` probe confirmed compaction emitted zero `turn.step` events (preventing subagent-count leakage or double-counting) and populated only `output_tokens` (88, with 0 input/cache counts) on `session.compact` under a standard mock SSE stream (real-API compaction usage remains unverified, and `compacted` resets context/rate readings without adding `SessionCompacted.usage` to `token:`).
 - Displayed model and working directory are read from the session.
   [Claude display](src/hosts/claude/display.ts) strips any trailing `[1m]`
   context suffix (case-insensitive), extracts trailing speed suffixes
@@ -1210,11 +1212,12 @@ state shapes. [Mod reference](https://code.claude.com/docs/en/plugins/mods/refer
   Effective effort and its model-specific baseline come from the main step.
   The 2.1.323 `TurnStepInput.model` declaration describes the model “as the
   engine resolved it for this step,” which can differ from the display model.
+  That wording is unchanged in 2.1.332, which expands `TurnStepInput.effort` precedence to include loop, `CLAUDE_CODE_EFFORT_LEVEL`, turn, session, and model defaults.
 - [Claude quota assembly](src/hosts/claude/quota.ts) combines engine windows
   with direct provider results. The engine's five-hour and seven-day
   windows take precedence; gateway `spend_limit` windows are omitted. Claude
   Code 2.1.323 describes `SessionRateLimit.kind` as “`five_hour`, `seven_day`,
-  or a Claude gateway's `spend_limit`.” Direct Kimi usage supplies five-hour
+  or a Claude gateway's `spend_limit`.” (2.1.332 clarifies that `spend_limit` comes from the gateway's own estimate from token counts, not a billed amount.) Direct Kimi usage supplies five-hour
   and monthly (`1mo`) windows. Shared formatting consumes those readings while
   the persisted cache keeps its host-specific shape.
 
@@ -1480,7 +1483,7 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 
 | Surface | Recorded evidence | Coverage boundary |
 |---|---|---|
-| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17; Windows 10.0.26300 `npm run test:claude` (validation, 160 engine tests, Git Bash reader, manifests) on Claude Code 2.1.333, 2026-12-02. | Engine fixtures cover later logic separately from those host probes. |
+| Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17; Windows 10.0.26300 `npm run test:claude` (validation, 160 engine tests, Git Bash reader, manifests) on Claude Code 2.1.333, 2026-12-02. Linux 2.1.332 on 2026-12-04 verified generated types against 2.1.319, passed `tsc -p .` and `npm run test:claude` (validation, 162 engine tests, reader, 2 manifest tests) plus `npm run test:claude:node` (10 tests), and ran localhost-mock hook probes confirming default and `run_in_background: true` `Agent` subagents (`fork: false`) fire `turn.step` with `e.agentId` and all four `ModelUsage` fields while `/compact` emits zero `turn.step` events and reports `output_tokens` only (0 input/cache) on `session.compact`. | Engine fixtures cover later logic separately from those host probes; live `fork: true` subagents and real-API `session.compact` usage remain unverified. |
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
 | Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
 | OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
