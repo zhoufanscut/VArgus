@@ -2,9 +2,13 @@ import { cacheHitPercent, initialSession, outputTokensPerSecond } from '../../co
 import type { QuotaWindow } from '../../core/limits.ts'
 import { initialVcs } from '../../core/vcs.ts'
 import type { Values } from '../../core/types.ts'
-import type { Item, Limits, TokenUsage } from './protocol.ts'
+import type { Item, Limits, TokenUsage, Usage } from './protocol.ts'
 
 const TOOL_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageGeneration', 'imageView'])
+
+function uncachedPlusOutput(usage: Pick<Usage, 'inputTokens' | 'cachedInputTokens' | 'outputTokens'>): number {
+  return Math.max(0, usage.inputTokens - usage.cachedInputTokens) + usage.outputTokens
+}
 
 // Tracks cumulative readings, rather than adding cumulative totals repeatedly.
 // The saved-log reader supplies completed items; skill loads are counted there.
@@ -13,7 +17,8 @@ export class CodexCollector {
   private selected = false
   private seen = new Set<string>()
   private agentItems = new Set<string>()
-  private usage = 0
+  private tokenCountUsage = 0
+  private recordUsage?: number
   private lastCumulativeInput?: number
   private lastCumulativeOutput?: number
   private limits = new Map<string, Limits>()
@@ -37,7 +42,7 @@ export class CodexCollector {
   }
 
   updateUsage(usage: TokenUsage, fallbackDurationMs?: number): { freshOutput: boolean } {
-    this.usage = Math.max(0, usage.total.inputTokens - usage.total.cachedInputTokens) + usage.total.outputTokens
+    this.tokenCountUsage = uncachedPlusOutput(usage.total)
     const v = this.values.session
     const percent = cacheHitPercent(usage.last.cachedInputTokens, usage.last.inputTokens)
     // A repeated snapshot can carry the previous request's counters. Only new
@@ -59,6 +64,13 @@ export class CodexCollector {
       v.contextPercent = 100 - remaining
     } else v.contextPercent = undefined
     return { freshOutput }
+  }
+
+  updateThreadUsage(usage: Usage): void {
+    if (!Number.isFinite(usage.inputTokens) || usage.inputTokens < 0
+      || !Number.isFinite(usage.cachedInputTokens) || usage.cachedInputTokens < 0
+      || !Number.isFinite(usage.outputTokens) || usage.outputTokens < 0) return
+    this.recordUsage = uncachedPlusOutput(usage)
   }
 
   completeItem(item: Item): void {
@@ -90,7 +102,9 @@ export class CodexCollector {
   snapshot(): Values | undefined {
     if (!this.selected) return undefined
     const v = this.values
-    v.session.counts.tokens = this.usage
+    v.session.counts.tokens = this.recordUsage === undefined
+      ? this.tokenCountUsage
+      : Math.max(this.tokenCountUsage, this.recordUsage)
     const limit = [...this.limits.values()].find(l => v.session.model !== undefined && l.normalModelSlug === v.session.model)
       ?? this.limits.get('codex')
     v.limits = limit ? [this.window(limit.primary, '1st'), this.window(limit.secondary, '2nd')]

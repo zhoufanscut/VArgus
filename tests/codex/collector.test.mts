@@ -125,3 +125,59 @@ test('item identities prevent duplicate tool counts; messages and subagent tools
   ]) c.completeItem(item)
   assert.deepEqual(c.snapshot()!.session.counts, { tokens: 0, tools: 1, agents: 1, skills: 0 })
 })
+
+test('updateThreadUsage preserves compaction tokens across lagging token_count and ignores invalid values', () => {
+  const c = new CodexCollector('/repo', undefined)
+  start(c)
+  c.updateUsage(usage(20000, 16000, 400), 1000)
+  const s = c.snapshot()!.session
+  assert.equal(s.counts.tokens, 4400)
+  assert.equal(s.tokensPerSecond, 1000)
+  const hit = s.cacheHitPercent
+  assert.equal(s.contextPercent, 15)
+
+  // Compaction record advances total without touching cacheHitPercent, contextPercent, or t/s tracking.
+  c.updateThreadUsage({ inputTokens: 30000, cachedInputTokens: 17000, outputTokens: 900, totalTokens: 30900 })
+  c.snapshot()
+  assert.equal(s.counts.tokens, 13900)
+  assert.equal(s.cacheHitPercent, hit)
+  assert.equal(s.tokensPerSecond, 1000)
+  assert.equal(s.contextPercent, 15)
+
+  // compact() clears context/cache/rate while preserving token total, and a lagging updateUsage cannot pull it down.
+  c.compact()
+  c.updateUsage(usage(20000, 16000, 400))
+  c.snapshot()
+  assert.equal(s.counts.tokens, 13900)
+  assert.equal(s.cacheHitPercent, undefined)
+  assert.equal(s.tokensPerSecond, undefined)
+  assert.equal(s.contextPercent, 15)
+
+  // Fresh prompt input matching updateThreadUsage's 30,000 inputTokens still recovers
+  // cacheHitPercent (proving updateThreadUsage did not overwrite lastCumulativeInput),
+  // and higher token_count advances counts.tokens.
+  c.updateUsage(usage(30000, 15000, 1000), 1000)
+  c.snapshot()
+  assert.equal(s.counts.tokens, 16000)
+  assert.equal(s.cacheHitPercent, hit)
+  c.updateUsage(usage(35000, 16000, 1000), 1000)
+  c.snapshot()
+  assert.equal(s.counts.tokens, 20000)
+  assert.equal(s.cacheHitPercent, hit)
+
+  // Invalid / negative updateThreadUsage values are ignored; cached > input clamps uncached input to 0.
+  for (const bad of [
+    { inputTokens: Number.NaN, cachedInputTokens: 0, outputTokens: 50000, totalTokens: 50000 },
+    { inputTokens: Number.POSITIVE_INFINITY, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    { inputTokens: 40000, cachedInputTokens: -1, outputTokens: 100, totalTokens: 40100 },
+    { inputTokens: 40000, cachedInputTokens: 0, outputTokens: -5, totalTokens: 40000 },
+  ]) {
+    c.updateThreadUsage(bad)
+    c.snapshot()
+    assert.equal(s.counts.tokens, 20000)
+  }
+
+  c.updateThreadUsage({ inputTokens: 10000, cachedInputTokens: 12000, outputTokens: 25000, totalTokens: 35000 })
+  c.snapshot()
+  assert.equal(s.counts.tokens, 25000)
+})

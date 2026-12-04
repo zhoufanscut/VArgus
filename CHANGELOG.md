@@ -15,6 +15,13 @@ Notable changes to this project. The format follows
   default, and from `1.00M` to `2.00M` (`1,995,000` tokens) with
   `includeSubagents: false`.
 
+### Fixed
+
+- Recovered missing Codex CLI context-compaction tokens by reading cumulative
+  `token_usage_record.payload.thread_token_usage` alongside
+  `token_count.info.total_token_usage` when `token_count` omits compaction
+  tokens.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

@@ -181,6 +181,17 @@ const CLIENT_TOOL_CALLS = new Set(['function_call', 'custom_tool_call', 'local_s
 const CLIENT_TOOL_OUTPUTS = new Set(['function_call_output', 'custom_tool_call_output', 'local_shell_call_output'])
 const usage = (u: any): Usage => ({ inputTokens: u.input_tokens, cachedInputTokens: u.cached_input_tokens,
   outputTokens: u.output_tokens, totalTokens: u.total_tokens })
+const finiteNonnegative = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+const cumulativeUsage = (u: any): Usage | undefined => {
+  if (!u || typeof u !== 'object') return undefined
+  if (!finiteNonnegative(u.input_tokens) || !finiteNonnegative(u.output_tokens)) return undefined
+  const cachedInputTokens = u.cached_input_tokens == null ? 0
+    : finiteNonnegative(u.cached_input_tokens) ? u.cached_input_tokens : undefined
+  if (cachedInputTokens === undefined) return undefined
+  const totalTokens = finiteNonnegative(u.total_tokens) ? u.total_tokens : u.input_tokens + u.output_tokens
+  return { inputTokens: u.input_tokens, cachedInputTokens, outputTokens: u.output_tokens, totalTokens }
+}
 const window = (w: any) => w == null ? null : ({ usedPercent: w.used_percent,
   windowDurationMins: w.window_minutes, resetsAt: w.resets_at })
 
@@ -378,6 +389,8 @@ export class RolloutReader {
     }
     if (record.type === 'token_usage_record') {
       if (p.thread_id && p.thread_id !== this.thread) return
+      const threadUsage = cumulativeUsage(p.thread_token_usage)
+      if (threadUsage) this.collector.updateThreadUsage(threadUsage)
       const out = p.usage?.output_tokens
       if (typeof out === 'number' && Number.isFinite(out) && out > 0) {
         this.sawUsageRecordForStep = true

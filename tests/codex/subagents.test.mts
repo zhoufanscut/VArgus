@@ -341,3 +341,71 @@ test('Codex descendant folding survives .jsonl.zst compression on fresh discover
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Codex descendant folding recovers compacted child tokens from thread_token_usage across plain and zstd paginated forks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-codex-compact-subagents-'))
+  const sessions = join(dir, 'sessions')
+  await mkdir(sessions)
+  try {
+    const parentFile = join(sessions, 'rollout-parent.jsonl')
+    await writeFile(parentFile, jsonl([
+      sessionMeta('parent', '/repo'),
+      settings('parent', 'gpt-6.1-sol', 'high', '/repo'),
+      tokenCount(10_000, 8_000, 500), // 2,500 tokens, 80% cache hit, context 0%
+    ]))
+
+    const paginatedCompacted = (id: string, path: string, compInput: number, compOut: number, lagInput: number, lagOut: number) => [
+      { ...sessionMeta(id, '/repo', 'parent', path, { history_mode: 'paginated', subagent_history_start_ordinal: 2 }), ordinal: 0 },
+      { type: 'token_usage_record', ordinal: 1, payload: {
+        thread_id: id,
+        thread_token_usage: { input_tokens: 99_000, cached_input_tokens: 0, output_tokens: 1_000 },
+      } },
+      { type: 'token_usage_record', ordinal: 2, payload: {
+        thread_id: id,
+        usage: { input_tokens: 4_000, cached_input_tokens: 0, output_tokens: 200 },
+        thread_token_usage: { input_tokens: compInput, cached_input_tokens: 1_000, output_tokens: compOut },
+      } },
+      { type: 'compacted', ordinal: 3, payload: {} },
+      { ...tokenCount(lagInput, 1_000, lagOut, 200_000), ordinal: 4 },
+    ]
+
+    // Plain paginated child: thread_token_usage = (7,000 - 1,000) + 500 = 6,500 vs lagging token_count = 2,100.
+    await writeFile(
+      join(sessions, 'rollout-child-plain.jsonl'),
+      jsonl(paginatedCompacted('child-plain', '/root/plain', 7_000, 500, 3_000, 100)),
+    )
+    // Compressed paginated child: thread_token_usage = (5,000 - 1,000) + 300 = 4,300 vs lagging token_count = 1,600.
+    await writeFile(
+      join(sessions, 'rollout-child-zst.jsonl.zst'),
+      zlib.zstdCompressSync(Buffer.from(jsonl(paginatedCompacted('child-zst', '/root/zst', 5_000, 300, 2_500, 100)))),
+    )
+    // Pre-historyStart guard child: skipped ordinal 1 token_usage_record (99k) + post-historyStart token_count only (2,000).
+    await writeFile(
+      join(sessions, 'rollout-child-preguard.jsonl'),
+      jsonl([
+        { ...sessionMeta('child-preguard', '/repo', 'parent', '/root/preguard', { history_mode: 'paginated', subagent_history_start_ordinal: 2 }), ordinal: 0 },
+        { type: 'token_usage_record', ordinal: 1, payload: {
+          thread_id: 'child-preguard',
+          thread_token_usage: { input_tokens: 99_000, cached_input_tokens: 0, output_tokens: 1_000 },
+        } },
+        { ...tokenCount(2_000, 500, 500, 200_000), ordinal: 2 },
+      ]),
+    )
+
+    const views = new Views(dir, 'parent', parentFile)
+    const readers = new RolloutReaderCache(dir)
+    await views.refresh(true)
+    const rootReader = readers.get(views.known.get('parent')!)
+    await rootReader.poll(true)
+
+    const extra = await foldDescendantCounts(views.descendants('parent'), v => readers.get(v))
+    assert.deepEqual(extra, { tokens: 12_800, tools: 0, agents: 0, skills: 0 })
+
+    const opts = resolveCodexOptions({ session: false, repo: false, branch: false, status: false, includeSubagents: true })
+    const rendered = await codexLine(rootReader.collector, opts, theme)(500, extra)
+    assert.match(rendered, /token:15\.3k\(80%\)/)
+    assert.match(rendered, /ctx:0%/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

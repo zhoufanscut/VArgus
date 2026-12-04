@@ -1347,3 +1347,150 @@ test('readFirstRolloutLine decodes multi-chunk split UTF-8, CRLF, and newline-fr
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Codex rollout recovers compaction tokens omitted by token_count via thread_token_usage', () => {
+  const r = new RolloutReader('/unused', 'thread-a', '/repo', '/home/user')
+  r.observe(meta)
+  r.observe(settings)
+
+  const preTotal = { input_tokens: 11_716_385, cached_input_tokens: 11_431_424, output_tokens: 48_317, total_tokens: 11_764_702 }
+  const preLast = { input_tokens: 281_570, cached_input_tokens: 280_192, output_tokens: 332, total_tokens: 281_902 }
+  r.observe({ type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread-a',
+    item: { type: 'AgentMessage', id: 'm1' }, started_at_ms: 1000, completed_at_ms: 2000 } })
+  r.observe({ type: 'response_item', payload: { type: 'message', role: 'assistant', id: 'm1' } })
+  r.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    usage: preLast,
+    thread_token_usage: preTotal,
+  } })
+  r.observe({ type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: preTotal, last_token_usage: preLast, model_context_window: 258_400,
+  } } })
+  const s = r.collector.snapshot()!.session
+  assert.equal(s.counts.tokens, 333_278)
+  assert.equal(s.tokensPerSecond, 332)
+  assert.ok(s.cacheHitPercent !== undefined && s.contextPercent !== undefined)
+
+  // Compaction (01a20796 sequence): +276,939 uncached+output logged in thread_token_usage,
+  // while post-compaction token_count stays at preTotal and reports empty last_token_usage.
+  const compactedTotal = { input_tokens: 11_998_307, cached_input_tokens: 11_438_592, output_tokens: 50_502, total_tokens: 12_048_809 }
+  r.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    usage: { input_tokens: 281_922, cached_input_tokens: 7_168, output_tokens: 2_185, total_tokens: 284_107 },
+    thread_token_usage: compactedTotal,
+  } })
+  r.observe({ type: 'compacted', payload: {} })
+  r.observe({ type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: preTotal,
+    last_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 31_065 },
+    model_context_window: 258_400,
+  } } })
+  r.observe({ type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread-a',
+    item: { type: 'ContextCompaction', id: 'cmp-1' } } })
+  assert.equal(r.collector.snapshot()!.session.counts.tokens, 610_217)
+  assert.equal(s.cacheHitPercent, undefined)
+  assert.equal(s.contextPercent, undefined)
+  assert.equal(s.tokensPerSecond, undefined)
+
+  // Later turns keep the 276,939-token delta while recovering cacheHitPercent, contextPercent, and t/s.
+  const nextTurnUsage = { input_tokens: 500_000, cached_input_tokens: 10_000, output_tokens: 7_360, total_tokens: 507_360 }
+  r.observe({ type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread-a',
+    item: { type: 'AgentMessage', id: 'm2' }, started_at_ms: 4000, completed_at_ms: 5000 } })
+  r.observe({ type: 'response_item', payload: { type: 'message', role: 'assistant', id: 'm2' } })
+  r.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    usage: nextTurnUsage,
+    thread_token_usage: { input_tokens: 12_498_307, cached_input_tokens: 11_448_592, output_tokens: 57_862, total_tokens: 12_556_169 },
+  } })
+  r.observe({ type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: { input_tokens: 12_216_385, cached_input_tokens: 11_441_424, output_tokens: 55_677, total_tokens: 12_272_062 },
+    last_token_usage: nextTurnUsage,
+    model_context_window: 258_400,
+  } } })
+  assert.equal(r.collector.snapshot()!.session.counts.tokens, 1_107_577)
+  assert.equal(s.cacheHitPercent, 2)
+  assert.equal(s.contextPercent, 100)
+  assert.equal(s.tokensPerSecond, 7360)
+})
+
+test('token_usage_record covers rotated continuations, guards foreign/malformed/paginated records, and keeps legacy logs intact', () => {
+  // 1. Rotated continuation file without compacted marker still recovers the compaction delta.
+  const rotated = new RolloutReader('/unused', 'thread-a', '/repo', '/home/user')
+  rotated.observe(meta)
+  rotated.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 100 },
+    thread_token_usage: { input_tokens: 58_853_347, cached_input_tokens: 57_488_256, output_tokens: 136_174, total_tokens: 58_989_521 },
+  } })
+  rotated.observe({ type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: { input_tokens: 58_571_425, cached_input_tokens: 57_481_088, output_tokens: 133_989, total_tokens: 58_705_414 },
+    last_token_usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 100, total_tokens: 600 },
+    model_context_window: 258_400,
+  } } })
+  assert.equal(rotated.collector.snapshot()!.session.counts.tokens, 1_501_265)
+
+  // 2. Foreign thread_id and malformed/nullish thread_token_usage stay safe without latching errors.
+  for (const badPayload of [
+    { thread_id: 'other-thread', usage: { output_tokens: 10 }, thread_token_usage: { input_tokens: 99_999_999, cached_input_tokens: 0, output_tokens: 0 } },
+    { thread_id: 'thread-a', usage: { output_tokens: 10 } },
+    { thread_id: 'thread-a', thread_token_usage: null },
+    { thread_id: 'thread-a', thread_token_usage: { input_tokens: Number.NaN, cached_input_tokens: 0, output_tokens: 0 } },
+    { thread_id: 'thread-a', thread_token_usage: { input_tokens: 1, cached_input_tokens: Number.POSITIVE_INFINITY, output_tokens: 0 } },
+    { thread_id: 'thread-a', thread_token_usage: { input_tokens: -1, cached_input_tokens: 0, output_tokens: 0 } },
+    { thread_id: 'thread-a', thread_token_usage: { input_tokens: '100', cached_input_tokens: 0, output_tokens: 0 } },
+  ]) {
+    rotated.observe({ type: 'token_usage_record', payload: badPayload })
+  }
+  assert.equal(rotated.attributable, true)
+  assert.equal(rotated.collector.snapshot()!.session.counts.tokens, 1_501_265)
+
+  // Omitted and null cached_input_tokens in thread_token_usage default to 0.
+  rotated.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    thread_token_usage: { input_tokens: 1_600_000, output_tokens: 2000 },
+  } })
+  assert.equal(rotated.collector.snapshot()!.session.counts.tokens, 1_602_000)
+  rotated.observe({ type: 'token_usage_record', payload: {
+    thread_id: 'thread-a',
+    thread_token_usage: { input_tokens: 1_600_000, cached_input_tokens: null, output_tokens: 2500 },
+  } })
+  assert.equal(rotated.collector.snapshot()!.session.counts.tokens, 1_602_500)
+
+  // 3. Paginated child skips pre-historyStart token_usage_record and keeps post-historyStart compaction totals.
+  const child = new RolloutReader('/unused', 'thread-child', '/repo', '/home/user')
+  child.observe({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: { id: 'thread-child', cwd: '/repo', timestamp: '2026-11-23T04:00:00Z', history_mode: 'paginated', subagent_history_start_ordinal: 2 },
+  })
+  child.observe({
+    type: 'token_usage_record',
+    ordinal: 1,
+    payload: { thread_id: 'thread-child', thread_token_usage: { input_tokens: 9_000_000, cached_input_tokens: 0, output_tokens: 50_000 } },
+  })
+  assert.equal(child.collector.snapshot()!.session.counts.tokens, 0)
+  child.observe({
+    type: 'token_usage_record',
+    ordinal: 2,
+    payload: { thread_id: 'thread-child', thread_token_usage: { input_tokens: 6_000, cached_input_tokens: 1_000, output_tokens: 400 } },
+  })
+  child.observe({
+    type: 'event_msg',
+    ordinal: 3,
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: { input_tokens: 3_000, cached_input_tokens: 1_000, output_tokens: 200, total_tokens: 3_200 },
+        last_token_usage: { input_tokens: 3_000, cached_input_tokens: 1_000, output_tokens: 200, total_tokens: 3_200 },
+        model_context_window: 200_000,
+      },
+    },
+  })
+  assert.equal(child.collector.snapshot()!.session.counts.tokens, 5_400)
+
+  // 4. Legacy token_count-only rollout works without token_usage_record.
+  const legacy = new RolloutReader('/unused', 'thread-a', '/repo', '/home/user')
+  legacy.observe(meta)
+  legacy.observe(count)
+  assert.equal(legacy.collector.snapshot()!.session.counts.tokens, 3201)
+})

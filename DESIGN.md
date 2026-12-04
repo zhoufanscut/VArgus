@@ -530,8 +530,30 @@ is never double-counted. Context, cache hit %, output speed (`t/s`), model,
 effort, Fast mode, session age, rate limits and VCS remain on the viewed thread.
 
 [The collector](src/hosts/codex/collect.ts) takes cumulative uncached input
-plus output from token counts. For the cache percentage it divides
-`last_token_usage.cached_input_tokens` by `last_token_usage.input_tokens`
+plus output as the maximum of `event_msg: token_count.info.total_token_usage`
+and `token_usage_record.payload.thread_token_usage` (respecting the owning
+`thread_id` and paginated `ordinal >= subagent_history_start_ordinal` guards
+while keeping legacy `token_count`-only rollouts intact). A 2026-12-04 audit of
+all 413 local Codex rollouts measured that on `0.171.0` compacted rollout
+`01a20796` (and its rotated continuation), compaction wrote `276,939`
+uncached+output tokens (`281,922` input, `7,168` cached, `2,185` output) into
+`token_usage_record.payload.thread_token_usage` that
+`token_count.info.total_token_usage` permanently omitted (`1,107,577` vs
+`830,638` at end of `01a20796` and `1,501,265` vs `1,224,326` after rotation),
+while across the 396 rollouts with `token_usage_record` (`0` missing or
+non-monotonic `thread_token_usage`), `thread_token_usage` matched
+`total_token_usage` with `0` mismatches outside `01a20796` and its rotated
+continuation. Across 107 audited paginated rollouts (`0.142.3`–`0.172.0`: 102
+with post-`historyStart` `token_usage_record`, 1 `0.156.1` with pre-`historyStart`
+records only, 3 `0.142.3`–`0.144.1` `token_count`-only, and 1 with zero usage
+records), `thread_token_usage` matched `total_token_usage` on all 102
+post-`historyStart` `token_usage_record` rollouts with `0` mismatches (`0`
+pre-`historyStart` usage records across all 63 `0.169.0`–`0.172.0` rollouts,
+and `0` mismatches against summed post-`historyStart` step `usage` outside 5
+`0.167.0` rollouts whose inherited pre-`historyStart` `token_count` is skipped by
+`ordinal < historyStart`). `cacheHitPercent`, `contextPercent`,
+`last_token_usage`, and fallback rate detection remain driven by `token_count`:
+it divides `last_token_usage.cached_input_tokens` by `last_token_usage.input_tokens`
 in the selected log. A Codex 0.170.0 localhost probe recorded zero for
 missing cache details and repeated the preceding counters when a response
 omitted usage entirely. After new model output, a repeated cumulative input
@@ -1265,7 +1287,8 @@ commands and [process cleanup](docs/maintenance.md#test-process-cleanup).
   counter settings, the shared `callCounts` switch, folded paths on a working
   directory change, folded descendant counts and counts held while typing.
   The collector fixture distinguishes per-request cache reads from cumulative
-  usage, an explicit miss and a context-only estimate.
+  usage, an explicit miss, a context-only estimate and compaction-inclusive
+  `thread_token_usage` totals above a lagging `token_count`.
   A separate Codex row test checks
   out a tag in a real linked worktree and renders it with defaults and with
   the former `detachedHead: false` setting. A POSIX Antigravity fixture awaits
