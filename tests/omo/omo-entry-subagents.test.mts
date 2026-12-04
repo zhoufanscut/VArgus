@@ -93,7 +93,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
     } },
   ]
   const memo = new Map<object, { state: unknown; through: number }>()
-  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
   let command: Parameters<OmoApi['registerCommand']>[1] | undefined
   let row: { render(width: number): string[]; invalidate(): void } | undefined
@@ -106,9 +106,10 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
     getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }),
     sessionManager: {
       getSessionId: () => { getSessionIdCalls++; return 'sess-main' },
-      getEntry: id => entries.find(entry => entry.id === id),
+      getEntry: async id => entries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -164,7 +165,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
   let perf = 1000
   t.mock.method(performance, 'now', () => perf)
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     // Default on: folds child (500 tok, 2 tools) + grandchild (300 tok, 1 tool) => 1.0k, 4 tools, 2 agents.
     // Cache hit (88.9%), decode t/s, and ctx (25%) stay strictly main-only; skills remain omitted (no resolved task skills in this fixture).
@@ -175,7 +176,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
     assert.ok(renderCount > 0)
     assert.ok(getSessionIdCalls > 0)
     // Memoized history.agents must NEVER have been mutated by render-time union.
-    assert.deepEqual([...collectOmoAgents(ctx)], ['st_00000001'])
+    assert.deepEqual([...await collectOmoAgents(ctx)], ['st_00000001'])
 
     // Append to terminal child JSONL and verify forced cadence inside the 5s idle window:
     // non-forced update at +1500ms stays throttled, while message_end and tool_execution_end force a rescan (1s floor).
@@ -185,7 +186,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
       message: { role: 'assistant', content: [], usage: { input: 200, output: 0, cacheRead: 0, cacheWrite: 0 } },
     }) + '\n')
     now += 1500
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     await new Promise(resolveTick => setTimeout(resolveTick, 30))
     assert.match(lineText(), /token:1\.0k\(88\.9%\)/)
 
@@ -202,7 +203,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
     perf += 1000
     handlers.get('message_update')?.({ message: { role: 'assistant' }, assistantMessageEvent: { type: 'text_end' } }, ctx)
     entries.push({ id: 'm2', type: 'message', timestamp: '', message: streamedMsg })
-    handlers.get('message_end')?.({ message: streamedMsg }, ctx)
+    await handlers.get('message_end')?.({ message: streamedMsg }, ctx)
     const rateLine = await waitForLine(/token:1\.4k\(88\.9%, 100t\/s\)/)
     assert.match(rateLine, /🔧4 🤖2|T:4 A:2/)
 
@@ -212,13 +213,13 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
       message: { role: 'assistant', content: [], usage: { input: 200, output: 0, cacheRead: 0, cacheWrite: 0 } },
     }) + '\n')
     now += 1500
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     await waitForLine(/token:1\.6k\(88\.9%, 100t\/s\)/)
 
     // A throwing getSessionId() during update() must preserve the previous values including t/s cleanly.
     const savedGetSessionId = ctx.sessionManager.getSessionId
     ctx.sessionManager.getSessionId = () => { throw new Error('session id unavailable') }
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /token:1\.6k\(88\.9%, 100t\/s\)/)
     ctx.sessionManager.getSessionId = savedGetSessionId
 
@@ -228,7 +229,7 @@ test('OmO includeSubagents defaults on, folds and deduplicates, keeps main metri
     assert.match(reverted, /token:400\(88\.9%\)/)
     assert.match(reverted, /🔧1 🤖1|T:1 A:1/)
     const callsOff = getSessionIdCalls
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.equal(getSessionIdCalls, callsOff)
 
     // When both tokens and callCounts are false, includeSubagents: true performs no subagent scans.
@@ -318,7 +319,7 @@ test('OmO excludes pre-launch refused tasks across main-only and includeSubagent
     } },
   ]
   const memo = new Map<object, { state: unknown; through: number }>()
-  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
   let command: Parameters<OmoApi['registerCommand']>[1] | undefined
   let row: { render(width: number): string[]; invalidate(): void } | undefined
@@ -329,9 +330,10 @@ test('OmO excludes pre-launch refused tasks across main-only and includeSubagent
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => 'sess-root',
-      getEntry: id => entries.find(entry => entry.id === id),
+      getEntry: async id => entries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -377,7 +379,7 @@ test('OmO excludes pre-launch refused tasks across main-only and includeSubagent
   let now = 200_000
   t.mock.method(Date, 'now', () => now)
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     // Default on: union of main and store reports 1 agent, plus st_00000002's 400 tokens & 1 tool.
     const onLine = await waitForLine(/token:550\(0%\)/)
@@ -419,7 +421,7 @@ test('OmO excludes pre-launch refused tasks across main-only and includeSubagent
       message: { role: 'toolResult', toolCallId: 'mt3', toolName: 'task', details: { mode: 'spawn', task_id: 'st_00000003', status: 'error' } },
     })
     now += 2000
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     const withRuntimeError = await waitForLine(/token:800\(0%\)/)
     assert.match(withRuntimeError, /🔧4 🤖2|T:4 A:2/)
   } finally {
@@ -486,7 +488,7 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
     } },
   ]
   const memo = new Map<object, { state: unknown; through: number }>()
-  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
   let command: Parameters<OmoApi['registerCommand']>[1] | undefined
   let row: { render(width: number): string[]; invalidate(): void } | undefined
@@ -498,9 +500,10 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => { getSessionIdCalls++; return 'sess-root' },
-      getEntry: id => entries.find(entry => entry.id === id),
+      getEntry: async id => entries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -546,7 +549,7 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
   let now = 300_000
   t.mock.method(Date, 'now', () => now)
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     // 1. Default on even before any task store exists on disk: immediately renders 1 skill (`audit`).
     const onImmediate = lineText()
@@ -591,12 +594,12 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
       ].join('\n') + '\n',
     )
     now += 6000
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     const foldedLine = await waitForLine(/🔧3 🤖2 ⚡3|T:3 A:2 S:3/)
     assert.match(foldedLine, /token:400\(0%\)/)
     // Memoized main subagentSkills map (and its inner Set) must never be mutated by render-time union.
-    assert.deepEqual([...collectOmoSubagentSkills(ctx).keys()], ['st_00000001'])
-    assert.deepEqual([...collectOmoSubagentSkills(ctx).get('st_00000001')!], ['audit'])
+    assert.deepEqual([...(await collectOmoSubagentSkills(ctx)).keys()], ['st_00000001'])
+    assert.deepEqual([...(await collectOmoSubagentSkills(ctx)).get('st_00000001')!], ['audit'])
 
     // 4. Failed updates after appending new spawns — both a new task_id and a new skill on an already-seen
     //    task_id (guarding inner-Set deep cloning) — must preserve committed tokens, tools, agents and skills
@@ -624,14 +627,14 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
     )
     const savedGetContextUsage = ctx.getContextUsage
     ctx.getContextUsage = () => { throw new Error('context unavailable') }
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /token:400\(0%\)/)
     assert.match(lineText(), /🔧3 🤖2 ⚡3|T:3 A:2 S:3/)
     ctx.getContextUsage = savedGetContextUsage
 
     const savedGetSessionId = ctx.sessionManager.getSessionId
     ctx.sessionManager.getSessionId = () => { throw new Error('session id unavailable') }
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /token:400\(0%\)/)
     assert.match(lineText(), /🔧3 🤖2 ⚡3|T:3 A:2 S:3/)
     now += 6000
@@ -639,7 +642,7 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
     ctx.sessionManager.getSessionId = savedGetSessionId
 
     // Recovery commits tokens, tools, agents and skills atomically together (+600 tok, +1 tool, +1 agent, +2 skills).
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /token:1\.0k\(0%\)/)
     assert.match(lineText(), /🔧4 🤖3 ⚡5|T:4 A:3 S:5/)
 
@@ -658,7 +661,7 @@ test('OmO attributes explicitly resolved child task skills only under includeSub
     assert.match(backOff, /🔧3 🤖2|T:3 A:2/)
     assert.doesNotMatch(backOff, /⚡|S:/)
     const callsOff = getSessionIdCalls
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.equal(getSessionIdCalls, callsOff)
 
     // 7. Both tokens and callCounts false skips disk scans cleanly.
@@ -771,7 +774,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     } },
   ]
   const memo = new Map<object, { state: unknown; through: number }>()
-  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
   let command: Parameters<OmoApi['registerCommand']>[1] | undefined
   let row: { render(width: number): string[]; invalidate(): void } | undefined
@@ -783,9 +786,10 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => { getSessionIdCalls++; return 'sess-queue' },
-      getEntry: id => entries.find(entry => entry.id === id),
+      getEntry: async id => entries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -831,7 +835,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
   let now = 400_000
   t.mock.method(Date, 'now', () => now)
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     // Default on: store scan confirms st_00000002's run-0 refusal and reconciles it and `audit` away -> 🤖1, no skill.
     const reconciledLine = await waitForLine(/(?:🤖1|A:1)(?!.*(?:⚡|S:))/)
@@ -844,7 +848,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     assert.match(offLine, /🤖2|A:2/)
     assert.doesNotMatch(offLine, /⚡|S:/)
     const callsOff = getSessionIdCalls
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.equal(getSessionIdCalls, callsOff)
 
     // Re-enable includeSubagents: re-scans and reconciles st_00000002 before expiry.
@@ -855,7 +859,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     await rm(join(stateDir, 'tasks', 'st_00000002.json'))
     now += 24 * 60 * 60 * 1000
     const refresh = t.mock.method(OmoSubagents.prototype, 'refresh')
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     await refresh.mock.calls[0]!.result
     refresh.mock.restore()
     const afterExpiry = lineText()
@@ -922,7 +926,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
       },
     )
     now += 2000
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     await waitForLine(/(?:🤖1|A:1)(?!.*(?:⚡|S:))/)
 
     // 3. Control: mid-turn chain exhaustion (child started, child_session_id stored, failure_kind:'model_chain_exhausted',
@@ -948,7 +952,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
       },
     })
     now += 2000
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     await waitForLine(/🤖2 ⚡1|A:2 S:1/)
 
     // 4. Reused task_id: previously launched run 0 (completed or run_epoch 0) MUST stay counted even when
@@ -984,7 +988,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
       },
     )
     now += 2000
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     await waitForLine(/🤖3 ⚡2|A:3 S:2/)
 
     // 5. Failed update after appending a new provisional skill onto existing st_00000006 must keep committed snapshot atomic.
@@ -999,10 +1003,10 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     })
     const savedGetSessionId = ctx.sessionManager.getSessionId
     ctx.sessionManager.getSessionId = () => { throw new Error('session id unavailable') }
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /🤖3 ⚡2|A:3 S:2/)
     ctx.sessionManager.getSessionId = savedGetSessionId
-    handlers.get('thinking_level_select')?.({}, ctx)
+    await handlers.get('thinking_level_select')?.({}, ctx)
     assert.match(lineText(), /🤖3 ⚡3|A:3 S:3/)
   } finally {
     handlers.get('session_shutdown')?.({}, ctx)
@@ -1035,7 +1039,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
       },
     } },
   ]
-  const soleHandlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const soleHandlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   let soleRow: { render(width: number): string[]; invalidate(): void } | undefined
   let soleOnRender: (() => void) | undefined
   const soleCtx: Context = {
@@ -1044,9 +1048,9 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => 'sess-sole',
-      getEntry: id => soleEntries.find(entry => entry.id === id),
+      getEntry: async id => soleEntries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory: reducer => soleEntries.reduce((state, entry) => reducer.add(state, entry), reducer.initial()),
+      reduceHistory: async reducer => soleEntries.reduce((state, entry) => reducer.add(state, entry), reducer.initial()),
     },
     ui: {
       setFooter() {},
@@ -1062,7 +1066,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
     registerCommand() {},
   }
   vargus(soleApi, {})
-  soleHandlers.get('session_start')?.({}, soleCtx)
+  await soleHandlers.get('session_start')?.({}, soleCtx)
   try {
     await new Promise<void>((resolveWait, rejectWait) => {
       const check = () => {
@@ -1102,8 +1106,7 @@ test('OmO token alert threshold switches from 8M (default) to 2M when toggling i
       message: { role: 'assistant', usage: { input: 2_500_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
     h.load()
-    h.event('session_start')
-
+    await h.event('session_start')
     const colored = makeTheme('omo-violet', false)
     const tokenText = (tone: 'calm' | 'alert', value: string) =>
       colored.paint('label', 'token:') + colored.paint(tone, value)
@@ -1120,7 +1123,7 @@ test('OmO token alert threshold switches from 8M (default) to 2M when toggling i
       id: 'm2', type: 'message', timestamp: '2026-11-24T00:00:02Z',
       message: { role: 'assistant', usage: { input: 5_494_999, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
-    h.event('message_end', { message: { role: 'assistant' } })
+    await h.event('message_end', { message: { role: 'assistant' } })
     assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '7.99M')))
 
     await h.command('config {"includeSubagents":false}')
@@ -1133,7 +1136,7 @@ test('OmO token alert threshold switches from 8M (default) to 2M when toggling i
       id: 'm3', type: 'message', timestamp: '2026-11-24T00:00:03Z',
       message: { role: 'assistant', usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
-    h.event('message_end', { message: { role: 'assistant' } })
+    await h.event('message_end', { message: { role: 'assistant' } })
     assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '8.00M')))
   } finally {
     h.event('session_shutdown')
@@ -1175,7 +1178,7 @@ test('OmO idle 1s timer triggers one requestRender per tick without redundant as
   process.env.NO_COLOR = '1'
 
   let renderCount = 0
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => void | Promise<void>>()
   const entries: SessionEntry[] = [
     { id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
       data: { enabled: true, options: { repo: false, branch: false, status: false, rateLimits: false } } },
@@ -1187,9 +1190,10 @@ test('OmO idle 1s timer triggers one requestRender per tick without redundant as
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => 'sess-idle',
-      getEntry: (id: string) => entries.find(e => e.id === id),
+      getEntry: async (id: string) => entries.find(e => e.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) state = reducer.add(state, entries[i]!)
@@ -1215,7 +1219,7 @@ test('OmO idle 1s timer triggers one requestRender per tick without redundant as
 
   t.mock.timers.enable({ apis: ['setInterval'] })
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     await new Promise(resolveTick => setTimeout(resolveTick, 30))
     const afterStart = renderCount
@@ -1255,7 +1259,7 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
   process.env.NO_COLOR = '1'
 
   let widget: { render(width: number): string[] } | undefined
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => void | Promise<void>>()
   const entries: SessionEntry[] = [
     { id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
       data: { enabled: true, options: { repo: false, branch: false, status: false, rateLimits: false } } },
@@ -1267,9 +1271,10 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
     getContextUsage: () => ({ tokens: 100, contextWindow: 1000, percent: 10 }),
     sessionManager: {
       getSessionId: () => 'sess-bad-epoch',
-      getEntry: (id: string) => entries.find(e => e.id === id),
+      getEntry: async (id: string) => entries.find(e => e.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) state = reducer.add(state, entries[i]!)
@@ -1294,7 +1299,7 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
   }
 
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     entries.push({
       id: 'bad-epoch-spawn', type: 'message', timestamp: '', message: {
@@ -1305,7 +1310,7 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
         },
       },
     })
-    handlers.get('tool_execution_end')?.({}, ctx)
+    await handlers.get('tool_execution_end')?.({}, ctx)
     const rendered = widget?.render(200).join('\n') ?? ''
     assert.match(rendered, /🤖1 ⚡1|A:1 S:1/)
   } finally {
@@ -1313,7 +1318,7 @@ test('OmO updates mainSpawns when a post-start task spawn arrives with malformed
   }
 })
 
-test('OmO tool_execution_end defers read and grep VCS refreshes to the regular poll while forcing other tools and subagents', t => {
+test('OmO tool_execution_end defers read and grep VCS refreshes to the regular poll while forcing other tools and subagents', async t => {
   const vcsForces: boolean[] = []
   const subForces: boolean[] = []
   t.mock.method(OmoVcs.prototype, 'refresh', async function (this: OmoVcs, _cwd: string, _now?: number, force = false) {
@@ -1329,16 +1334,16 @@ test('OmO tool_execution_end defers read and grep VCS refreshes to the regular p
     options: { repo: true, branch: true, status: true, includeSubagents: true },
   })
   h.load()
-  h.event('session_start')
+  await h.event('session_start')
   try {
     vcsForces.length = 0
     subForces.length = 0
-    h.event('tool_execution_end', { toolName: 'read' })
-    h.event('tool_execution_end', { toolName: 'grep' })
-    h.event('tool_execution_end', { toolName: 'edit' })
-    h.event('tool_execution_end', { toolName: 'custom_unknown_tool' })
-    h.event('tool_execution_end', {})
-    h.event('tool_execution_end', undefined)
+    await h.event('tool_execution_end', { toolName: 'read' })
+    await h.event('tool_execution_end', { toolName: 'grep' })
+    await h.event('tool_execution_end', { toolName: 'edit' })
+    await h.event('tool_execution_end', { toolName: 'custom_unknown_tool' })
+    await h.event('tool_execution_end', {})
+    await h.event('tool_execution_end', undefined)
     assert.deepEqual(vcsForces, [false, false, true, true, true, true])
     assert.deepEqual(subForces, [true, true, true, true, true, true])
   } finally {
@@ -1416,28 +1421,28 @@ test('OmO real Git integration skips forced VCS scans on read/grep, refreshes on
   })
 
   h.load()
-  h.event('session_start')
+  await h.event('session_start')
   try {
     await waitForLine(/repo:demo.*branch:main/)
     await writeFile(join(repoDir, 'tracked.txt'), 'two\n')
 
     now += 450
-    h.event('tool_execution_end', { toolName: 'read' })
+    await h.event('tool_execution_end', { toolName: 'read' })
     await new Promise(resolveTick => setTimeout(resolveTick, 40))
     assert.doesNotMatch(lineText(), /!1/)
 
     now += 450
-    h.event('tool_execution_end', { toolName: 'grep' })
+    await h.event('tool_execution_end', { toolName: 'grep' })
     await new Promise(resolveTick => setTimeout(resolveTick, 40))
     assert.doesNotMatch(lineText(), /!1/)
 
     now += 450
-    h.event('tool_execution_end', { toolName: 'edit' })
+    await h.event('tool_execution_end', { toolName: 'edit' })
     await waitForLine(/!1/)
 
     await writeFile(join(repoDir, 'external.txt'), 'new\n')
     now += 5000
-    h.event('thinking_level_select')
+    await h.event('thinking_level_select')
     await waitForLine(/!1 \?1/)
   } finally {
     h.event('session_shutdown')
@@ -1507,7 +1512,7 @@ test('OmO includes cacheWrite across main session and subagent JSONLs while keep
     } },
   ]
   const memo = new Map<object, { state: unknown; through: number }>()
-  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
   type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
   let command: Parameters<OmoApi['registerCommand']>[1] | undefined
   let row: { render(width: number): string[]; invalidate(): void } | undefined
@@ -1518,9 +1523,10 @@ test('OmO includes cacheWrite across main session and subagent JSONLs while keep
     getContextUsage: () => ({ tokens: 32_099, contextWindow: 200_000, percent: 16 }),
     sessionManager: {
       getSessionId: () => 'sess-cw',
-      getEntry: id => entries.find(entry => entry.id === id),
+      getEntry: async id => entries.find(entry => entry.id === id),
       getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -1565,7 +1571,7 @@ test('OmO includes cacheWrite across main session and subagent JSONLs while keep
   })
 
   vargus(api, {})
-  handlers.get('session_start')?.({}, ctx)
+  await handlers.get('session_start')?.({}, ctx)
   try {
     // Main (4 + 31,995 + 137 = 32,136) + child (42 + 54,136 + 8,086 = 62,264) = 94,400 -> 94.4k(0.3%).
     await waitForLine(/token:94\.4k\(0\.3%\)/)

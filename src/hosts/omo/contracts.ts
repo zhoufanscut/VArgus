@@ -27,7 +27,7 @@ export type NativeContext = {
   readonly sessionManager: {
     getSessionId(): string
     getHeader(): { readonly timestamp: string } | null
-    reduceHistory<S>(reducer: HistoryReducer<S>): S
+    reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> | S
   }
   getContextUsage(): {
     tokens: number | null

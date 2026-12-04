@@ -860,6 +860,26 @@ entire native footer, including extension statuses. Disabling or disposing
 the extension restores the built-in footer and stops its timers and
 subscriptions. Other native widgets and dialogs still belong to OmO.
 
+In OmO 5.1.92 (Senpi `2026.11.29-2+`, and guarded against synchronous access
+by `SessionReadNotAwaitedError` in Senpi `2026.12.1-2+`), `SessionManager` body
+reads (`reduceHistory`, `getEntry`) return Promises, while `getHeader` and
+`getSessionId` stay synchronous; Senpi also guards retired `ctx` getters and
+`pi` actions with `StaleExtensionContextError`. [Contracts](src/hosts/omo/contracts.ts),
+[collect.ts](src/hosts/omo/collect.ts) (`collectOmo`, `collectOmoHistory`,
+`collectOmoAgents`, `collectOmoSubagentSkills`, `collectOmoSpawns`), and
+[register.ts](src/hosts/omo/register.ts) plain-`await` `reduceHistory` and
+`getEntry` so both Promise-returning and legacy synchronous hosts/mocks work
+without version detection. `session_shutdown` stays synchronous to satisfy
+Senpi's retirement sequence, incrementing lifecycle and session generation
+counters before teardown so suspended `start()`, `session_tree`, and `/vargus`
+continuations discard stale completions. `instance.update()` serializes
+overlapping refreshes and OR-coalesces `forceVcs`/`forceSubagents` flags into a
+single follow-up pass; structural `SessionDisposedError` and
+`StaleExtensionContextError` checks (`error.name`, preserving the dependency-free
+source-only loader) retire the mounted instance cleanly without unhandled
+rejections, while async `OmoKimi`, `OmoSubagents`, and `OmoVcs` chains attach
+`.catch(() => {})` and recheck collector identity plus cached `currentProvider`.
+
 [History reducers](src/hosts/omo/collect.ts) fold persisted main-session
 assistant entries across branches and compaction history. Tokens sum
 uncached input, cache writes (`cacheWrite`) and output across both main sessions
@@ -988,7 +1008,9 @@ extension resolves saved session overrides over explicit `--config` file values,
 checkout `vargus.jsonc` defaults, and built-in defaults. On each 1-second tick it
 polls `vargus.jsonc` and reconfigures theme, VCS polling, rate limits, and
 subagent collection in place without tearing down the mounted widget or clearing
-live `t/s` state. It persists enabled state and explicit overrides, so changes
+live `t/s` state (leaving `mainSpawns` unset until the following async
+`update()` hydrates it so enabling `includeSubagents` in place never flickers
+agent counts to zero). It persists enabled state and explicit overrides, so changes
 to other file keys still apply live and after reload. Legacy full snapshots
 retain their saved values.
 
@@ -1548,7 +1570,7 @@ override, and reread a hand edit on `/reload`. The older loader supplied
 | Claude | Linux installer and rendered row with a mock reply on 2.1.323, 2026-11-18; Linux 2.1.332 `install`/`remove` and plugin-test checks on 2026-11-28. Windows reader and writer checks on Windows 11 with Claude Code 2.1.300 and Git 2.56.0, 2026-10-17; Windows 10.0.26300 `npm run test:claude` (validation, 160 engine tests, Git Bash reader, manifests) on Claude Code 2.1.333, 2026-12-02. Linux 2.1.332 on 2026-12-04 verified generated types against 2.1.319, passed `tsc -p .` and `npm run test:claude` (validation, 162 engine tests, reader, 2 manifest tests) plus `npm run test:claude:node` (10 tests), ran localhost-mock hook probes confirming default, `run_in_background: true`, and `fork: true` subagents (`Agent` `subagent_type: "fork"` and `$.agent.spawn({ subagentType: "fork" })`) fire `turn.step` with `e.agentId` and all four `ModelUsage` fields while `/compact` emits zero `turn.step` events and reads `session.compact` `r.usage` from `message_delta.usage` (verified via SSE A/B), and ran a live `kimi-for-coding[1m]` `/compact` probe confirming zero `turn.step` events with populated `r.usage` (`input_tokens: 1413`, `output_tokens: 1085`, `cache_read_input_tokens: 25537`, `cache_creation_input_tokens: 0`). | Engine fixtures cover later logic separately from those host probes; live-API `fork: true` subagents (only localhost-mock probed), interactive `/subtask` forks (no-op in `-p` mode), and live first-party Anthropic-model `session.compact` usage (with non-zero `cache_creation_input_tokens`) remain unverified. |
 | Codex on tmux | Linux 0.167.0 engine and TUI probes with a localhost mock covered hook trust, footer restore and recorded usage. Linux 0.169.1 with tmux 3.5a covered side chats, aligned footer labels and abandoned row recovery on 2026-11-18; Linux 0.171.0–0.172.0 with tmux 3.5a (2026-11-22–2026-11-28) covered `t/s`, `includeSubagents`, `.jsonl.zst`, WSL markers and hook removal. | Host layout and transcript formats are version-sensitive. No billed turns or macOS TUI checks in these probes. |
 | Codex on psmux | Native Windows Codex 0.167.0 with psmux 3.4.0 and Node 24.21.0 checked row and footer lifecycle with `--no-daemon` on 2026-11-10; attached-client checks exercised window switching and a new window on 2026-11-13. Native Windows Codex 0.172.0 with psmux 3.4.0 and Node 24.21.0 (`--no-daemon`) on 2026-12-02 passed the full psmux and Windows Codex suites (CIM-verified cleanup) and live probes for `includeSubagents`, `Alt+Right` navigation, drafts, Shell mode (`!`) with subagents, `/btw` side chats, graceful `.stop` reloads, multi-session isolation, and `tmux-reset`. | Windows shared-daemon mode still needs a non-elevated live check. |
-| OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting. A localhost provider supplied usage for the counting probe. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction and account failover remain fixture or source-level coverage. |
+| OmO | OmO 5.1.61 on Linux on 2026-11-14 covered widget lifecycle, model and quota selection, and assistant-edit accounting (with a localhost provider supplying usage); on 2026-12-04, an isolated-`HOME`/`OMO_CODING_AGENT_DIR` Linux tmux probe on OmO 5.1.92 (`engine: senpi 2026.12.1-6`) verified `vargus install omo --dir`, startup widget activation, `/vargus status`, `/vargus off` native-footer restoration, `/vargus on` widget recreation, `/reload` preserving both off and on states, and zero `SessionReadNotAwaitedError`/`SessionDisposedError`/`StaleExtensionContextError`/unhandled rejections across scrollback and 6 agent log files. | File-option reload was checked with the Senpi 2026.10.25-2 TUI. Live history compaction, account failover, and macOS/Windows OmO 5.1.92 TUI checks remain fixture, source-level, or unverified here. |
 | Antigravity | Linux `agy` 1.5.8 on 2026-11-14 checked native rendering and transcript and quota readings. macOS `agy` 1.5.9 on 2026-11-16 checked the sandbox's setup and launcher access. Linux `agy` 1.5.14 on 2026-11-22 probed `statusLine` refresh cadence and ran `./bin/vargus statusline` live for two turns to verify `t/s` rendering and burst preservation; `agy` 1.5.14–1.5.15 on 2026-11-23 checked subagent and worktree receipt formats. Windows `agy` 1.5.21 on 2026-12-02 verified live in-session `vargus statusline` rendering and `cmd.exe` `--config` path forwarding with spaces. Linux `agy` 1.5.23 on 2026-12-03 verified monotonic `vargus statusline` output across a live turn and isolated `agy`'s width-2 character full-row `\x1b[K` redraw behavior across altscreen, inline, and `tmux 3.5a` replay; on 2026-12-04, a 283-transcript audit covered errored `PLANNER_RESPONSE`/`ERROR_MESSAGE` steps, a 290-transcript scan confirmed zero `swarm` `action: "add"` hits alongside 1 `action: "models"` hit, a two-turn `claude-sonnet-5-5-low` probe confirmed no separate `cache_creation_tokens` field, live background and synchronous `WaitMsBeforeAsync: 10000` `run_workflow` probes captured child log formatting, and live single-worker (`inherit`) plus multi-worker (`tasks` + `share`) `/swarm` `action: "add"` probes verified worker receipt formats and folded counts across `./bin/vargus statusline`. | Live macOS rendering needs its own check; `run_workflow` child transcripts remain excluded (no structured receipt or `.system_generated/subagents/` link on `agy` 1.5.23). |
 
 Keep evidence with its host build, platform and scope when revising these

@@ -187,7 +187,7 @@ test('OmO native entry uses icons on native Windows with WSLENV and text fallbac
   t.mock.method(Date, 'now', () => now)
 
   const runOmoCase = (env: Record<string, string | undefined>, platform: NodeJS.Platform) =>
-    withProcessState({ ...env, NO_COLOR: '1' }, platform, () => {
+    withProcessState({ ...env, NO_COLOR: '1' }, platform, async () => {
       const entries: SessionEntry[] = [
         {
           id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
@@ -202,7 +202,7 @@ test('OmO native entry uses icons on native Windows with WSLENV and text fallbac
           },
         },
       ]
-      const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+      const handlers = new Map<string, (event: unknown, ctx: Context) => void | Promise<void>>()
       type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
       let row: { render(width: number): string[]; invalidate(): void } | undefined
       let contextFail = false
@@ -215,9 +215,9 @@ test('OmO native entry uses icons on native Windows with WSLENV and text fallbac
         },
         sessionManager: {
           getSessionId: () => 'wsl-test-session',
-          getEntry: id => entries.find(entry => entry.id === id),
+          getEntry: async id => entries.find(entry => entry.id === id),
           getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
-          reduceHistory: reducer => entries.reduce((state, entry) => reducer.add(state, entry), reducer.initial()),
+          reduceHistory: async reducer => entries.reduce((state, entry) => reducer.add(state, entry), reducer.initial()),
         },
         ui: {
           setFooter() {},
@@ -235,11 +235,11 @@ test('OmO native entry uses icons on native Windows with WSLENV and text fallbac
         registerCommand() {},
       }
       vargus(api, {})
-      handlers.get('session_start')?.({}, ctx)
+      await handlers.get('session_start')?.({}, ctx)
       try {
         const live = row!.render(200)[0]!
         contextFail = true
-        handlers.get('message_end')?.({}, ctx)
+        await handlers.get('message_end')?.({}, ctx)
         now += 6000
         const stale = row!.render(200)[0]!
         return { live, stale }

@@ -4,6 +4,7 @@ import { MAX_STALE_MS } from '../../src/core/limits.ts'
 import {
   collectOmo,
   collectOmoAgents,
+  collectOmoHistory,
   collectOmoSpawns,
   collectOmoSubagentSkills,
   createOmoHistory,
@@ -38,7 +39,8 @@ function host(entries: SessionEntry[] = []) {
     sessionManager: {
       getSessionId: () => 'main',
       getHeader: () => ({ timestamp: new Date(now - 60000).toISOString() }),
-      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+      async reduceHistory<S>(reducer: HistoryReducer<S>): Promise<S> {
+        await Promise.resolve()
         const previous = memo.get(reducer)
         let state = previous ? previous.state as S : reducer.initial()
         for (let i = previous?.through ?? 0; i < entries.length; i++) {
@@ -54,14 +56,14 @@ function host(entries: SessionEntry[] = []) {
   return { ctx, entries, folded: () => folded }
 }
 
-test('main assistant counts input, cacheWrite and output while excluding cacheRead and nested tool usage', () => {
+test('main assistant counts input, cacheWrite and output while excluding cacheRead and nested tool usage', async () => {
   const h = host([assistant('a'), result('r', 'nested', 'task'), assistant('b', [], 20, 3)])
-  const v = collectOmo(h.ctx, [], '/home/u', now)
+  const v = await collectOmo(h.ctx, [], '/home/u', now)
   assert.equal(v.session.counts.tokens, 135)
   assert.equal(v.session.model, 'gpt-6.1-sol')
   assert.equal(v.session.effort, 'high')
   assert.equal(v.session.defaultEffort, undefined)
-  const withDefault = collectOmo({ ...h.ctx, model: { ...h.ctx.model!, defaultThinkingLevel: 'medium' } }, [], '/home/u', now)
+  const withDefault = await collectOmo({ ...h.ctx, model: { ...h.ctx.model!, defaultThinkingLevel: 'medium' } }, [], '/home/u', now)
   assert.equal(withDefault.session.defaultEffort, 'medium')
   assert.equal(withDefault.session.effort, 'high')
   assert.equal(v.session.startedAt, now - 60000)
@@ -71,33 +73,33 @@ test('main assistant counts input, cacheWrite and output while excluding cacheRe
   assert.equal(v.session.contextWindow, 1000)
 })
 
-test('stable reducer consumes only appended entries and resume reconstructs all branches', () => {
+test('stable reducer consumes only appended entries and resume reconstructs all branches', async () => {
   const h = host([assistant('a')])
-  const first = collectOmo(h.ctx, [], undefined, now)
+  const first = await collectOmo(h.ctx, [], undefined, now)
   assert.equal(h.folded(), 1)
-  collectOmo(h.ctx, [], undefined, now)
+  await collectOmo(h.ctx, [], undefined, now)
   assert.equal(h.folded(), 1)
   h.entries.push({ id: 'compaction', type: 'compaction', timestamp: new Date(now).toISOString() })
   h.entries.push(assistant('branch-b', [], 5, 1))
-  const current = collectOmo(h.ctx, [], undefined, now)
+  const current = await collectOmo(h.ctx, [], undefined, now)
   assert.equal(h.folded(), 3)
   assert.equal(current.session.counts.tokens, 118)
   assert.equal(first.session.counts.tokens, 62)
-  assert.equal(collectOmo(host([...h.entries]).ctx, [], undefined, now).session.counts.tokens, 118)
-  assert.equal(collectOmo(host().ctx, [], undefined, now).session.counts.tokens, 0)
+  assert.equal((await collectOmo(host([...h.entries]).ctx, [], undefined, now)).session.counts.tokens, 118)
+  assert.equal((await collectOmo(host().ctx, [], undefined, now)).session.counts.tokens, 0)
 })
 
-test('tool counts use persisted main calls and deduplicate entries and runtime call keys', () => {
+test('tool counts use persisted main calls and deduplicate entries and runtime call keys', async () => {
   const first = assistant('a', [call('same', 'eval', {}, 'exe:one'), call('same', 'read')])
   const h = host([first, first, assistant('b', [call('same', 'eval', {}, 'exe:one'), call('same', 'write')])])
   h.entries.push(result('nested', 'same/1', 'read', { nestedCalls: [{ name: 'bash' }], toolCallCount: 100 }))
-  const v = collectOmo(h.ctx, [], undefined, now)
+  const v = await collectOmo(h.ctx, [], undefined, now)
   assert.equal(v.session.counts.tools, 3)
   assert.equal(v.session.counts.tokens, 124)
   assert.equal(v.session.counts.agents, 0)
 })
 
-test('skill availability, SKILL.md reads and child load requests do not establish skill loads', () => {
+test('skill availability, SKILL.md reads and child load requests do not establish skill loads', async () => {
   const h = host([
     assistant('a', [
       call('skill', 'read', { path: '/skills/bun/SKILL.md' }),
@@ -111,11 +113,11 @@ test('skill availability, SKILL.md reads and child load requests do not establis
     result('doc-r', 'doc', 'read'),
     message('catalog', { role: 'custom', customType: 'skills.catalog', details: { skills: ['bun', 'browser'] } }),
   ])
-  assert.equal(collectOmo(h.ctx, [], undefined, now).session.counts.skills, 0)
-  assert.equal(collectOmoSubagentSkills(h.ctx).size, 0)
+  assert.equal((await collectOmo(h.ctx, [], undefined, now)).session.counts.skills, 0)
+  assert.equal((await collectOmoSubagentSkills(h.ctx)).size, 0)
 })
 
-test('agent counts use distinct task IDs from accepted spawns', () => {
+test('agent counts use distinct task IDs from accepted spawns', async () => {
   const h = host([
     assistant('a', [call('task', 'task', { tasks: [{}, {}, {}] })]),
     result('spawn', 'task', 'task', { mode: 'spawn', task_id: 'a', items: [{ task_id: 'a' }, { task_id: 'b' }, { task_id: '' }] }),
@@ -123,11 +125,11 @@ test('agent counts use distinct task IDs from accepted spawns', () => {
     result('output', 'out', 'task_output', { task_id: 'c' }),
     message('dag', { role: 'custom', customType: 'omo-senpi.dag-run', details: { runId: 'run-1', status: 'paused' } }),
   ])
-  const counts = collectOmo(h.ctx, [], undefined, now).session.counts
+  const counts = (await collectOmo(h.ctx, [], undefined, now)).session.counts
   assert.deepEqual(counts, { tokens: 62, tools: 1, agents: 2, skills: 0 })
 })
 
-test('settings restore disabled state and full options across reload and malformed records', () => {
+test('settings restore disabled state and full options across reload and malformed records', async () => {
   const setting = (id: string, data: unknown): SessionEntry => ({
     id, type: 'custom', timestamp: new Date(now).toISOString(), customType: OMO_CONFIG_ENTRY, data,
   })
@@ -137,32 +139,32 @@ test('settings restore disabled state and full options across reload and malform
     setting('bad-values', { enabled: 'true', options: null }),
   ]
   const h = host(entries)
-  assert.deepEqual(h.ctx.sessionManager.reduceHistory(omoSettingsReducer), {
+  assert.deepEqual(await h.ctx.sessionManager.reduceHistory(omoSettingsReducer), {
     enabled: false, options: { tokens: false },
   })
-  assert.deepEqual(host([...entries]).ctx.sessionManager.reduceHistory(omoSettingsReducer), {
+  assert.deepEqual(await host([...entries]).ctx.sessionManager.reduceHistory(omoSettingsReducer), {
     enabled: false, options: { tokens: false },
   })
   entries.push(setting('on', { enabled: true, options: { theme: 'graphite' } }))
-  assert.deepEqual(h.ctx.sessionManager.reduceHistory(omoSettingsReducer), {
+  assert.deepEqual(await h.ctx.sessionManager.reduceHistory(omoSettingsReducer), {
     enabled: true, options: { theme: 'graphite' },
   })
 })
 
-test('unknown context and invalid header stay unknown', () => {
+test('unknown context and invalid header stay unknown', async () => {
   const h = host()
   h.ctx.getContextUsage = () => ({ tokens: null, percent: null, contextWindow: 1000 })
   h.ctx.sessionManager.getHeader = () => ({ timestamp: 'invalid' })
-  const v = collectOmo(h.ctx, [], undefined, now)
+  const v = await collectOmo(h.ctx, [], undefined, now)
   assert.equal(v.session.contextTokens, undefined)
   assert.equal(v.session.contextPercent, undefined)
   assert.equal(v.session.contextWindow, 1000)
   assert.equal(v.session.startedAt, undefined)
   h.ctx.getContextUsage = () => undefined
-  assert.equal(collectOmo(h.ctx, [], undefined, now).session.contextWindow, undefined)
+  assert.equal((await collectOmo(h.ctx, [], undefined, now)).session.contextWindow, undefined)
 })
 
-test('quotas show window labels without account names, omit spend_limit, and keep recent readings on error without stale marks', () => {
+test('quotas show window labels without account names, omit spend_limit, and keep recent readings on error without stale marks', async () => {
   const accounts: AccountLimits[] = [{
     provider: 'chatgpt-subscription', account: 'a', reportedAt: new Date(now - MAX_STALE_MS).toISOString(),
     windows: [
@@ -177,7 +179,7 @@ test('quotas show window labels without account names, omit spend_limit, and kee
     provider: 'chatgpt-subscription', account: 'b', reportedAt: new Date(now).toISOString(), error: 'auth stale',
     windows: [{ id: 'codex:primary', label: '5h', usedPercent: 50 }],
   }]
-  const limits = collectOmo(host().ctx, accounts, undefined, now).limits
+  const limits = (await collectOmo(host().ctx, accounts, undefined, now)).limits
   assert.deepEqual(limits, [
     { label: '5h', percent: 0, resetsAt: null },
     { label: '5h', percent: 50, resetsAt: null },
@@ -186,10 +188,10 @@ test('quotas show window labels without account names, omit spend_limit, and kee
   ])
 })
 
-test('expired, invalid and unsupported quota values never become zero readings', () => {
+test('expired, invalid and unsupported quota values never become zero readings', async () => {
   const fresh = { provider: 'chatgpt-subscription', account: 'a', reportedAt: new Date(now).toISOString() }
   const windows = [{ id: 'x', label: 'x', usedPercent: 10 }]
-  const limits = collectOmo(host().ctx, [
+  const limits = (await collectOmo(host().ctx, [
     { ...fresh, windows, reportedAt: new Date(now - MAX_STALE_MS - 1).toISOString() },
     { ...fresh, windows, reportedAt: 'invalid' },
     { ...fresh, windows: [
@@ -197,11 +199,11 @@ test('expired, invalid and unsupported quota values never become zero readings',
       { id: 'negative', label: 'negative', usedPercent: -1 },
       { id: 'overflow', label: 'overflow', usedPercent: 101 },
     ] },
-  ], undefined, now).limits
+  ], undefined, now)).limits
   assert.deepEqual(limits, [])
 })
 
-test('quota windows follow the selected provider across subscription and API model switches', () => {
+test('quota windows follow the selected provider across subscription and API model switches', async () => {
   const ctx = host().ctx
   const accounts: AccountLimits[] = [
     { provider: 'chatgpt-subscription', account: 'chatgpt', reportedAt: new Date(now).toISOString(),
@@ -213,31 +215,31 @@ test('quota windows follow the selected provider across subscription and API mod
     ['chatgpt-subscription', [37]], ['kimi-coding', [62]], ['deepseek', []],
   ] as const) {
     const selected = { ...ctx, model: { id: 'model', provider } }
-    assert.deepEqual(collectOmo(selected, accounts, undefined, now).limits.map(w => typeof w === 'string' ? w : w.percent), expected)
+    assert.deepEqual((await collectOmo(selected, accounts, undefined, now)).limits.map(w => typeof w === 'string' ? w : w.percent), expected)
   }
-  assert.deepEqual(collectOmo({ ...ctx, model: undefined }, accounts, undefined, now).limits, [])
+  assert.deepEqual((await collectOmo({ ...ctx, model: undefined }, accounts, undefined, now)).limits, [])
 })
 
-test('malformed persisted message data is ignored at the host boundary and cacheWrite-only turns still count', () => {
+test('malformed persisted message data is ignored at the host boundary and cacheWrite-only turns still count', async () => {
   const h = host([
     message('null', null), message('array', []),
     message('bad', { role: 'assistant', usage: { input: NaN, output: -1, cacheWrite: -5 }, content: [null, {}] }),
     message('bad-inf', { role: 'assistant', usage: { input: 0, output: 0, cacheWrite: Number.POSITIVE_INFINITY }, content: [] }),
   ])
-  assert.deepEqual(collectOmo(h.ctx, [], undefined, now).session.counts, {
+  assert.deepEqual((await collectOmo(h.ctx, [], undefined, now)).session.counts, {
     tokens: 0, tools: 0, agents: 0, skills: 0,
   })
-  assert.equal(h.ctx.sessionManager.reduceHistory(omoHistoryReducer).counts.tokens, 0)
+  assert.equal((await h.ctx.sessionManager.reduceHistory(omoHistoryReducer)).counts.tokens, 0)
 
   const cacheOnly = host([
     message('cw', { role: 'assistant', content: [], usage: { input: 0, output: 0, cacheRead: 100, cacheWrite: 500 } }),
   ])
-  const v = collectOmo(cacheOnly.ctx, [], undefined, now)
+  const v = await collectOmo(cacheOnly.ctx, [], undefined, now)
   assert.equal(v.session.counts.tokens, 500)
   assert.equal(v.session.cacheHitPercent, 100 * 100 / 600)
 })
 
-test('foldOmoEntry counts id-less JSONL entries separately and collectOmoAgents exposes memoized agents', () => {
+test('foldOmoEntry counts id-less JSONL entries separately and collectOmoAgents exposes memoized agents', async () => {
   const state = createOmoHistory()
   foldOmoEntry(state, {
     type: 'message',
@@ -255,10 +257,28 @@ test('foldOmoEntry counts id-less JSONL entries separately and collectOmoAgents 
     assistant('a', [call('t1', 'task')]),
     result('r1', 't1', 'task', { mode: 'spawn', items: [{ task_id: 'st_00000001' }, { task_id: 'st_00000002' }] }),
   ])
-  assert.deepEqual([...collectOmoAgents(h.ctx)].sort(), ['st_00000001', 'st_00000002'])
+  assert.deepEqual([...await collectOmoAgents(h.ctx)].sort(), ['st_00000001', 'st_00000002'])
 })
 
-test('agent counts exclude confirmed pre-launch refusals while keeping runtime errors and earlier accepted runs', () => {
+test('collectors accept synchronous legacy SessionManager reduceHistory mocks without version checks', async () => {
+  const entries = [assistant('a', [call('t1', 'task')], 25, 5)]
+  const legacyCtx: NativeContext = {
+    ...host(entries).ctx,
+    sessionManager: {
+      getSessionId: () => 'legacy-sync',
+      getHeader: () => ({ timestamp: new Date(now - 60000).toISOString() }),
+      reduceHistory: reducer => entries.reduce((state, entry) => reducer.add(state, entry), reducer.initial()),
+    },
+  }
+  const values = await collectOmo(legacyCtx, [], undefined, now)
+  assert.equal(values.session.counts.tokens, 80)
+  assert.equal(values.session.counts.tools, 1)
+  const history = await collectOmoHistory(legacyCtx)
+  assert.equal(history.counts.tokens, 80)
+  assert.equal(history.counts.tools, 1)
+})
+
+test('agent counts exclude confirmed pre-launch refusals while keeping runtime errors and earlier accepted runs', async () => {
   // 1. Single spawn receipts: refused model_unavailable vs completed.
   const single = host([
     assistant('a1', [call('t1', 'task'), call('t2', 'task')]),
@@ -271,8 +291,8 @@ test('agent counts exclude confirmed pre-launch refusals while keeping runtime e
     }),
     result('r2', 't2', 'task', { mode: 'spawn', task_id: 'st_00000002', status: 'completed' }),
   ])
-  assert.deepEqual([...collectOmoAgents(single.ctx)], ['st_00000002'])
-  assert.equal(collectOmo(single.ctx, [], undefined, now).session.counts.agents, 1)
+  assert.deepEqual([...await collectOmoAgents(single.ctx)], ['st_00000002'])
+  assert.equal((await collectOmo(single.ctx, [], undefined, now)).session.counts.agents, 1)
 
   // 2. Batch details.items[]: pre-launch refusals (with or without failure_reason) are excluded individually,
   //    while bare status:'error', post-launch failure kinds, and tasks with run_stats still count.
@@ -303,7 +323,7 @@ test('agent counts exclude confirmed pre-launch refusals while keeping runtime e
     }),
   ])
   assert.deepEqual(
-    [...collectOmoAgents(batch.ctx)].sort(),
+    [...await collectOmoAgents(batch.ctx)].sort(),
     ['st_00000002', 'st_00000003', 'st_00000004', 'st_00000005', 'st_00000006', 'st_00000007', 'st_00000008', 'st_00000009', 'st_00000011'],
   )
 
@@ -318,10 +338,10 @@ test('agent counts exclude confirmed pre-launch refusals while keeping runtime e
       failure_reason: 'model_not_in_child_profile',
     }),
   ])
-  assert.deepEqual([...collectOmoAgents(reused.ctx)], ['st_00000002'])
+  assert.deepEqual([...await collectOmoAgents(reused.ctx)], ['st_00000002'])
 })
 
-test('explicitly resolved task skills attribute to accepted children, exclude missing/refusals, and deduplicate replays', () => {
+test('explicitly resolved task skills attribute to accepted children, exclude missing/refusals, and deduplicate replays', async () => {
   // 1. Upstream OmO 5.1.61 single spawn receipt: 1 resolved + 1 missing -> 0 main skills, 1 child skill.
   const single = host([
     assistant('a1', [call('t1', 'task', { load_skills: ['audit', 'missing'] })]),
@@ -361,10 +381,10 @@ test('explicitly resolved task skills attribute to accepted children, exclude mi
       skills: { requested: ['ignored'], resolved: ['ignored'], missing: [] },
     }),
   ])
-  assert.deepEqual(collectOmo(single.ctx, [], undefined, now).session.counts, {
+  assert.deepEqual((await collectOmo(single.ctx, [], undefined, now)).session.counts, {
     tokens: 62, tools: 1, agents: 1, skills: 0,
   })
-  const singleSkills = collectOmoSubagentSkills(single.ctx)
+  const singleSkills = await collectOmoSubagentSkills(single.ctx)
   assert.deepEqual([...singleSkills.keys()], ['st_00000001'])
   assert.deepEqual([...singleSkills.get('st_00000001')!], ['audit'])
 
@@ -423,8 +443,8 @@ test('explicitly resolved task skills attribute to accepted children, exclude mi
       ],
     }),
   ])
-  assert.equal(collectOmo(batch.ctx, [], undefined, now).session.counts.skills, 0)
-  const batchSkills = collectOmoSubagentSkills(batch.ctx)
+  assert.equal((await collectOmo(batch.ctx, [], undefined, now)).session.counts.skills, 0)
+  const batchSkills = await collectOmoSubagentSkills(batch.ctx)
   assert.deepEqual([...batchSkills.keys()].sort(), ['st_00000001', 'st_00000002', 'st_00000005'])
   assert.equal(batchSkills.has('st_00000006'), false)
   assert.deepEqual([...batchSkills.get('st_00000001')!], ['audit'])
@@ -459,7 +479,7 @@ test('explicitly resolved task skills attribute to accepted children, exclude mi
   assert.deepEqual([...reusedState.subagentSkills.get('st_00000007')!], ['audit'])
 })
 
-test('isPreLaunchTaskRefusal recognizes admission-exhausted model chains while preserving mid-turn chain exhaustion', () => {
+test('isPreLaunchTaskRefusal recognizes admission-exhausted model chains while preserving mid-turn chain exhaustion', async () => {
   // Single-model refusal and two-model fallback chain exhaustion at admission (single and batch items) exclude agent + skill.
   const h = host([
     assistant('a1', [call('t1', 'task'), call('t2', 'task'), call('t3', 'task')]),
@@ -524,11 +544,11 @@ test('isPreLaunchTaskRefusal recognizes admission-exhausted model chains while p
       skills: { requested: ['audit'], resolved: ['audit'], missing: [] },
     }),
   ])
-  assert.deepEqual([...collectOmoAgents(h.ctx)].sort(), ['st_00000005', 'st_00000006', 'st_00000007'])
-  assert.equal(collectOmo(h.ctx, [], undefined, now).session.counts.agents, 3)
-  assert.deepEqual([...collectOmoSubagentSkills(h.ctx).keys()].sort(), ['st_00000005', 'st_00000006', 'st_00000007'])
-  assert.deepEqual([...collectOmoSubagentSkills(h.ctx).get('st_00000005')!], ['audit'])
-  assert.deepEqual([...collectOmoSubagentSkills(h.ctx).get('st_00000007')!], ['audit'])
+  assert.deepEqual([...await collectOmoAgents(h.ctx)].sort(), ['st_00000005', 'st_00000006', 'st_00000007'])
+  assert.equal((await collectOmo(h.ctx, [], undefined, now)).session.counts.agents, 3)
+  assert.deepEqual([...(await collectOmoSubagentSkills(h.ctx)).keys()].sort(), ['st_00000005', 'st_00000006', 'st_00000007'])
+  assert.deepEqual([...(await collectOmoSubagentSkills(h.ctx)).get('st_00000005')!], ['audit'])
+  assert.deepEqual([...(await collectOmoSubagentSkills(h.ctx)).get('st_00000007')!], ['audit'])
 
   // Direct predicate check for prior_runs_cost_usd > 0 launch fact.
   assert.equal(isPreLaunchTaskRefusal({
@@ -536,7 +556,7 @@ test('isPreLaunchTaskRefusal recognizes admission-exhausted model chains while p
   }), false)
 })
 
-test('reconcileOmoSpawns cancels matching provisional pending runs while retaining launched runs and earlier epochs', () => {
+test('reconcileOmoSpawns cancels matching provisional pending runs while retaining launched runs and earlier epochs', async () => {
   const h = host([
     // 1. Provisional pending run 0 refused in store.
     result('r1', 'c1', 'task', {
@@ -638,7 +658,7 @@ test('reconcileOmoSpawns cancels matching provisional pending runs while retaini
     }),
   ])
 
-  const reconciled = reconcileOmoSpawns(collectOmoSpawns(h.ctx), new Map([
+  const reconciled = reconcileOmoSpawns(await collectOmoSpawns(h.ctx), new Map([
     ['st_00000001', [{ runStartEpoch: 0, runEpoch: 0 }]],
     ['st_00000002', [{ runStartEpoch: 0, runEpoch: 2 }]],
     ['st_00000003', [{ runStartEpoch: 1, runEpoch: 1 }]],
@@ -674,7 +694,7 @@ test('reconcileOmoSpawns cancels matching provisional pending runs while retaini
   }
 })
 
-test('reconcileOmoSpawns handles multiple refused run ranges per task while keeping unrefused runs', () => {
+test('reconcileOmoSpawns handles multiple refused run ranges per task while keeping unrefused runs', async () => {
   const h = host([
     result('m1', 'c1', 'task', {
       mode: 'spawn',
@@ -692,7 +712,7 @@ test('reconcileOmoSpawns handles multiple refused run ranges per task while keep
     }),
   ])
 
-  const reconciled = reconcileOmoSpawns(collectOmoSpawns(h.ctx), new Map([
+  const reconciled = reconcileOmoSpawns(await collectOmoSpawns(h.ctx), new Map([
     ['st_00000011', [{ runStartEpoch: 0, runEpoch: 0 }, { runStartEpoch: 2, runEpoch: 3 }]],
     ['st_00000012', [{ runStartEpoch: 0, runEpoch: 1 }, { runStartEpoch: 2, runEpoch: 2 }]],
     ['st_00000013', [{ runStartEpoch: 1, runEpoch: 1 }, { runStartEpoch: 3, runEpoch: 3 }]],

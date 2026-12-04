@@ -1,11 +1,13 @@
 import { homedir } from 'node:os'
 import {
-  collectOmo,
-  collectOmoHistory,
+  buildOmoValues,
+  omoHistoryReducer,
   omoSettingsReducer,
   OMO_CONFIG_ENTRY,
   OMO_EDIT_ENTRY,
   reconcileOmoSpawns,
+  type OmoHistory,
+  type OmoSettings,
   type OmoSpawnReceipt,
   type OmoSpawnReceiptMap,
   type OmoSubagentSkillMap,
@@ -16,6 +18,7 @@ import { OmoSubagents } from './subagents.ts'
 import { OmoVcs } from './vcs.ts'
 import { OmoKimi, type ProviderAuth } from './kimi.ts'
 import { outputTokensPerSecond } from '../../core/session.ts'
+import type { Values } from '../../core/types.ts'
 import { initialVcs } from '../../core/vcs.ts'
 import { OptionsPoller, readOptionsFile } from '../../node/options.ts'
 import { detectWsl } from '../../node/wsl.ts'
@@ -40,12 +43,20 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined
 }
 
+function isSessionGoneError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const name = (error as { name?: unknown }).name
+  return name === 'SessionDisposedError' || name === 'StaleExtensionContextError'
+}
+
 type Context = NativeContext & {
   readonly modelRegistry: { getProviderAuth(provider: string): Promise<ProviderAuth | undefined> }
-  readonly sessionManager: NativeContext['sessionManager'] & { getEntry(id: string): SessionEntry | undefined }
+  readonly sessionManager: NativeContext['sessionManager'] & {
+    getEntry(id: string): Promise<SessionEntry | undefined> | SessionEntry | undefined
+  }
   readonly ui: OmoUi & { notify(message: string, type?: 'info' | 'warning' | 'error'): void }
 }
-type Handler = (event: unknown, ctx: Context) => void
+type Handler = (event: unknown, ctx: Context) => void | Promise<void>
 
 // Structural subset of the native API: runtime SDK provisioning belongs to OmO,
 // not to a VArgus user's node_modules (DESIGN, "OmO Native").
@@ -171,53 +182,191 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
     ctx: Context
     stop(): void
     syncOptions(): void
-    update(opts?: { forceVcs?: boolean; forceSubagents?: boolean }): void
+    update(opts?: { forceVcs?: boolean; forceSubagents?: boolean }): Promise<void>
     messageStart(event: unknown): void
     messageUpdate(event: unknown): void
     messageEnd(event: unknown): void
     modelSelected(event: unknown, nextCtx: Context): void
     clearRate(): void
   } | undefined
+  let lifecycleGen = 0
+  let sessionGen = 0
   let treeTarget: string | undefined
 
   function stop(): void {
+    lifecycleGen++
     active?.stop()
     active = undefined
   }
 
-  function start(ctx: Context): void {
+  function retireIfActive(instance: NonNullable<typeof active>): void {
+    if (active === instance) stop()
+    else instance.stop()
+  }
+
+  async function start(ctx: Context): Promise<void> {
     stop()
-    if (ctx.mode !== 'tui') return
-    const settings = ctx.sessionManager.reduceHistory(omoSettingsReducer)
-    if (!settings.enabled) return
+    const gen = lifecycleGen
+    let sessionManager: Context['sessionManager']
+    try {
+      if (ctx.mode !== 'tui') return
+      sessionManager = ctx.sessionManager
+    } catch (error) {
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+    let settings: OmoSettings
+    try {
+      settings = await sessionManager.reduceHistory(omoSettingsReducer)
+    } catch (error) {
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+    if (gen !== lifecycleGen || !settings.enabled) return
     source.sync()
     const sessionOptions = settings.options
     let options = resolveOptions(mergeOptionLayers(source.read(), sessionOptions))
+    const wantSubInitial = options.includeSubagents && (options.tokens || options.callCounts)
+    let initialHistory: OmoHistory
+    try {
+      initialHistory = await sessionManager.reduceHistory(omoHistoryReducer)
+    } catch (error) {
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+    if (gen !== lifecycleGen) return
+
+    let values: Values
+    let ui: Context['ui']
+    let currentProvider: string | undefined
+    let initialCwd: string
+    let lastModelKey: string | undefined
+    try {
+      values = buildOmoValues(ctx, initialHistory, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
+      ui = ctx.ui
+      currentProvider = ctx.model?.provider
+      initialCwd = ctx.cwd
+      lastModelKey = modelKey(ctx.model)
+    } catch (error) {
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+
     let vcs: OmoVcs | undefined = options.repo || options.branch || options.status ? new OmoVcs() : undefined
-    let subagents = options.includeSubagents && (options.tokens || options.callCounts)
-      ? new OmoSubagents() : undefined
-    let kimi: OmoKimi | undefined = options.rateLimits
-      ? new OmoKimi(() => instance.ctx.modelRegistry.getProviderAuth('kimi-coding')) : undefined
+    let subagents: OmoSubagents | undefined = wantSubInitial ? new OmoSubagents() : undefined
+    const resolveKimiAuth = async (): Promise<ProviderAuth | undefined> => {
+      try {
+        return await instance.ctx.modelRegistry.getProviderAuth('kimi-coding')
+      } catch (error) {
+        if (isSessionGoneError(error)) {
+          retireIfActive(instance)
+          return undefined
+        }
+        throw error
+      }
+    }
+    let kimi: OmoKimi | undefined = options.rateLimits ? new OmoKimi(resolveKimiAuth) : undefined
     let theme = makeTheme(options.theme, Boolean(process.env.NO_COLOR), OMO_THEME, options.customTheme)
     const labels = resolveLabels('en')
     const isWsl = detectWsl()
     let disposed = false
     let stream: { firstAt?: number; lastAt?: number; events: number } | undefined
     let tokensPerSecond: number | undefined
-    let lastModelKey = modelKey(ctx.model)
-    let values = collectOmo(ctx, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
-    let lastSpawnsHistory: unknown
-    let lastSpawnsVersion = -1
-    let mainSpawns: OmoSpawnReceiptMap = new Map()
-    if (subagents) {
-      const initialHistory = collectOmoHistory(ctx)
-      mainSpawns = snapshotSpawns(initialHistory.spawnReceipts)
-      lastSpawnsHistory = initialHistory
-      lastSpawnsVersion = initialHistory.spawnsVersion
-    }
+    let lastSpawnsHistory: unknown = wantSubInitial ? initialHistory : undefined
+    let lastSpawnsVersion = wantSubInitial ? initialHistory.spawnsVersion : -1
+    let mainSpawns: OmoSpawnReceiptMap | undefined = wantSubInitial ? snapshotSpawns(initialHistory.spawnReceipts) : undefined
     let checkedAt = Date.now()
     let unsubscribe: () => void = () => {}
-    const instance = {
+    let timer: ReturnType<typeof setInterval> | undefined
+    let updating = false
+    let pendingUpdate: { forceVcs: boolean; forceSubagents: boolean; waiters: Array<() => void> } | undefined
+
+    const flushPendingWaiters = () => {
+      const queued = pendingUpdate
+      pendingUpdate = undefined
+      if (!queued) return
+      for (const resolveWait of queued.waiters) resolveWait()
+    }
+
+    const triggerAsyncRefreshes = (
+      provider: string | undefined,
+      cwd: string,
+      sessionId: string,
+      forceVcs: boolean,
+      forceSubagents: boolean,
+    ) => {
+      const activeKimi = kimi
+      if (options.rateLimits && activeKimi) {
+        void activeKimi.refresh(provider).then(changed => {
+          if (!changed || disposed || kimi !== activeKimi || currentProvider !== 'kimi-coding') return
+          output.refresh()
+        }).catch(() => {})
+      }
+      values.vcs = vcs ? vcs.values : initialVcs()
+      const activeSubagents = subagents
+      if (activeSubagents) {
+        const prevSub = activeSubagents.snapshot
+        void activeSubagents.refresh(cwd, sessionId, Date.now(), forceSubagents).then(nextSub => {
+          if (disposed || subagents !== activeSubagents || nextSub === prevSub) return
+          output.refresh()
+        }).catch(() => {})
+      }
+      output.refresh()
+      const activeVcs = vcs
+      if (activeVcs && (options.repo || options.branch || options.status)) {
+        const prevVcs = activeVcs.values
+        void activeVcs.refresh(cwd, Date.now(), forceVcs).then(reading => {
+          if (disposed || vcs !== activeVcs || reading === prevVcs) return
+          values.vcs = reading
+          output.refresh()
+        }).catch(() => {})
+      }
+    }
+
+    const runUpdate = async (forceVcs: boolean, forceSubagents: boolean) => {
+      if (disposed) return
+      let provider: string | undefined
+      let cwd: string
+      let sessionId = ''
+      try {
+        const current = instance.ctx
+        const currentManager = current.sessionManager
+        const history = await currentManager.reduceHistory(omoHistoryReducer)
+        if (disposed) return
+        const nextValues = buildOmoValues(current, history, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
+        const nextSessionId = subagents ? current.sessionManager.getSessionId() : ''
+        let nextSpawns = mainSpawns
+        let nextLastHistory = lastSpawnsHistory
+        let nextLastVersion = lastSpawnsVersion
+        if (subagents && (mainSpawns === undefined || history !== lastSpawnsHistory || history.spawnsVersion !== lastSpawnsVersion)) {
+          nextSpawns = snapshotSpawns(history.spawnReceipts)
+          nextLastHistory = history
+          nextLastVersion = history.spawnsVersion
+        }
+        provider = current.model?.provider
+        cwd = current.cwd
+        nextValues.session.tokensPerSecond = tokensPerSecond
+        currentProvider = provider
+        values = nextValues
+        mainSpawns = nextSpawns
+        lastSpawnsHistory = nextLastHistory
+        lastSpawnsVersion = nextLastVersion
+        sessionId = nextSessionId
+        checkedAt = Date.now()
+      } catch (error) {
+        if (disposed) return
+        if (isSessionGoneError(error)) {
+          retireIfActive(instance)
+          return
+        }
+        output.refresh()
+        return
+      }
+      if (disposed) return
+      triggerAsyncRefreshes(provider, cwd, sessionId, forceVcs, forceSubagents)
+    }
+
+    const instance: NonNullable<typeof active> = {
       ctx,
       messageStart(event: unknown) {
         if (disposed) return
@@ -264,6 +413,7 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         const nextKey = modelKey(next) ?? modelKey(nextCtx.model)
         if (prevKey !== undefined && nextKey !== prevKey) this.clearRate()
         lastModelKey = nextKey
+        currentProvider = typeof next?.provider === 'string' ? next.provider : nextCtx.model?.provider
       },
       clearRate() {
         stream = undefined
@@ -287,22 +437,29 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         const wantSub = next.includeSubagents && (next.tokens || next.callCounts)
         if (wantSub && !subagents) {
           subagents = new OmoSubagents()
-          const history = collectOmoHistory(instance.ctx)
-          mainSpawns = snapshotSpawns(history.spawnReceipts)
-          lastSpawnsHistory = history
-          lastSpawnsVersion = history.spawnsVersion
+          mainSpawns = undefined
+          lastSpawnsHistory = undefined
+          lastSpawnsVersion = -1
         } else if (!wantSub && subagents) {
           subagents.dispose()
           subagents = undefined
-          mainSpawns = new Map()
+          mainSpawns = undefined
           lastSpawnsHistory = undefined
           lastSpawnsVersion = -1
         }
         if (next.rateLimits && !options.rateLimits) {
-          kimi = new OmoKimi(() => instance.ctx.modelRegistry.getProviderAuth('kimi-coding'))
-          unsubscribe = pi.onSubscriptionLimits(() => instance.update())
+          try {
+            unsubscribe = pi.onSubscriptionLimits(() => { void instance.update() })
+          } catch (error) {
+            if (isSessionGoneError(error)) {
+              retireIfActive(instance)
+              return
+            }
+            throw error
+          }
+          kimi = new OmoKimi(resolveKimiAuth)
         } else if (!next.rateLimits && options.rateLimits) {
-          unsubscribe()
+          try { unsubscribe() } catch (error) { if (!isSessionGoneError(error)) throw error }
           unsubscribe = () => {}
           kimi?.dispose()
           kimi = undefined
@@ -310,77 +467,60 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
         }
         options = next
       },
-      update(opts?: { forceVcs?: boolean; forceSubagents?: boolean }) {
+      async update(opts?: { forceVcs?: boolean; forceSubagents?: boolean }): Promise<void> {
         if (disposed) return
-        const current = instance.ctx
         const forceVcs = opts?.forceVcs ?? false
         const forceSubagents = opts?.forceSubagents ?? false
-        let sessionId = ''
+        if (updating) {
+          return new Promise<void>(resolveWait => {
+            if (!pendingUpdate) {
+              pendingUpdate = { forceVcs, forceSubagents, waiters: [resolveWait] }
+            } else {
+              pendingUpdate.forceVcs ||= forceVcs
+              pendingUpdate.forceSubagents ||= forceSubagents
+              pendingUpdate.waiters.push(resolveWait)
+            }
+          })
+        }
+        updating = true
         try {
-          const nextValues = collectOmo(current, options.rateLimits ? pi.getSubscriptionLimits() : [], homedir(), Date.now())
-          const nextSessionId = subagents ? current.sessionManager.getSessionId() : ''
-          let nextSpawns = mainSpawns
-          if (subagents) {
-            const history = collectOmoHistory(current)
-            if (history !== lastSpawnsHistory || history.spawnsVersion !== lastSpawnsVersion) {
-              nextSpawns = snapshotSpawns(history.spawnReceipts)
-              lastSpawnsHistory = history
-              lastSpawnsVersion = history.spawnsVersion
+          await runUpdate(forceVcs, forceSubagents)
+          while (pendingUpdate && !disposed) {
+            const nextRun = pendingUpdate
+            pendingUpdate = undefined
+            try {
+              await runUpdate(nextRun.forceVcs, nextRun.forceSubagents)
+            } finally {
+              for (const resolveWait of nextRun.waiters) resolveWait()
             }
           }
-          nextValues.session.tokensPerSecond = tokensPerSecond
-          values = nextValues
-          mainSpawns = nextSpawns
-          sessionId = nextSessionId
-          checkedAt = Date.now()
-        } catch {
-          output.refresh()
-          return
-        }
-        if (options.rateLimits && kimi) {
-          void kimi.refresh(current.model?.provider).then(changed => {
-            if (!changed || disposed || instance.ctx.model?.provider !== 'kimi-coding') return
-            output.refresh()
-          })
-        }
-        values.vcs = vcs ? vcs.values : initialVcs()
-        if (subagents) {
-          const prevSub = subagents.snapshot
-          void subagents.refresh(current.cwd, sessionId, Date.now(), forceSubagents).then(nextSub => {
-            if (disposed || nextSub === prevSub) return
-            output.refresh()
-          })
-        }
-        output.refresh()
-        if (vcs && (options.repo || options.branch || options.status)) {
-          const prevVcs = vcs.values
-          void vcs.refresh(current.cwd, Date.now(), forceVcs).then(reading => {
-            if (disposed || reading === prevVcs) return
-            values.vcs = reading
-            output.refresh()
-          })
+        } finally {
+          updating = false
+          flushPendingWaiters()
         }
       },
       stop() {
+        if (disposed) return
         disposed = true
-        clearInterval(timer)
-        unsubscribe()
+        if (timer !== undefined) clearInterval(timer)
+        flushPendingWaiters()
+        try { unsubscribe() } catch (error) { if (!isSessionGoneError(error)) throw error }
         vcs?.dispose()
         subagents?.dispose()
         kimi?.dispose()
-        output.dispose()
+        try { output.dispose() } catch (error) { if (!isSessionGoneError(error)) throw error }
       },
     }
-    const output = mountOmo(ctx.ui, width => {
+    const output = mountOmo(ui, width => {
       const err = source.error()
       if (err) return configErrorLine(err, { t: theme, l: labels, columns: width })
       const stale = Date.now() - checkedAt >= REFRESH_GRACE_MS
       const now = stale ? checkedAt : Date.now()
-      const limits = options.rateLimits && kimi && instance.ctx.model?.provider === 'kimi-coding'
+      const limits = options.rateLimits && kimi && currentProvider === 'kimi-coding'
         ? kimi.readings(now, labels) : values.limits
       const sub = subagents?.snapshot
       let effectiveSession = values.session
-      if (sub) {
+      if (sub && mainSpawns) {
         const reconciled = reconcileOmoSpawns(mainSpawns, sub.refusedTasks)
         const agents = unionSize(reconciled.agents, sub.taskIds)
         const foldedSkills = unionSkillCount(reconciled.skills, sub.skills)
@@ -403,57 +543,110 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
       })
       return stale ? staleParts(parts, width, { t: theme, l: labels, isWsl }) : joinParts(parts, theme)
     })
-    unsubscribe = options.rateLimits ? pi.onSubscriptionLimits(() => instance.update()) : () => {}
-    const timer = setInterval(() => {
+    try {
+      unsubscribe = options.rateLimits ? pi.onSubscriptionLimits(() => { void instance.update() }) : () => {}
+    } catch (error) {
+      instance.stop()
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+    timer = setInterval(() => {
       instance.syncOptions()
-      instance.update()
+      void instance.update()
     }, 1000)
     timer.unref()
     active = instance
-    instance.update()
+
+    let initialSessionId = ''
+    if (subagents) {
+      try {
+        initialSessionId = ctx.sessionManager.getSessionId()
+      } catch (error) {
+        if (isSessionGoneError(error)) {
+          retireIfActive(instance)
+          return
+        }
+        output.refresh()
+        return
+      }
+    }
+    triggerAsyncRefreshes(currentProvider, initialCwd, initialSessionId, false, false)
   }
 
-  pi.on('session_start', (_event, ctx) => start(ctx))
-  pi.on('session_shutdown', () => { treeTarget = undefined; stop() })
-  const update: Handler = (_event, ctx) => {
+  pi.on('session_start', async (_event, ctx) => {
+    sessionGen++
+    await start(ctx)
+  })
+  pi.on('session_shutdown', () => {
+    sessionGen++
+    treeTarget = undefined
+    stop()
+  })
+  const update: Handler = async (_event, ctx) => {
     if (!active) return
     active.ctx = ctx
-    active.update()
+    await active.update()
   }
   pi.on('session_before_tree', (event, ctx) => {
     treeTarget = undefined
-    if (ctx.mode !== 'tui' || event === null || typeof event !== 'object' || !('preparation' in event)) return
+    try {
+      if (ctx.mode !== 'tui') return
+    } catch (error) {
+      if (isSessionGoneError(error)) return
+      throw error
+    }
+    if (event === null || typeof event !== 'object' || !('preparation' in event)) return
     const preparation = event.preparation
     if (preparation !== null && typeof preparation === 'object'
       && 'targetId' in preparation && typeof preparation.targetId === 'string') treeTarget = preparation.targetId
   })
-  pi.on('session_tree', (event, ctx) => {
-    const target = treeTarget === undefined ? undefined : ctx.sessionManager.getEntry(treeTarget)
+  pi.on('session_tree', async (event, ctx) => {
+    const targetId = treeTarget
     treeTarget = undefined
+    const gen = sessionGen
     let isAssistantEdit = false
-    if (target && event !== null && typeof event === 'object'
-      && 'newLeafId' in event && typeof event.newLeafId === 'string' && event.newLeafId !== target.id) {
-      const edited = ctx.sessionManager.getEntry(event.newLeafId)
-      const originalMessage = target.message
-      const editedMessage = edited?.message
-      // A normal navigation selects an existing entry or appends a branch
-      // summary. An assistant edit appends an assistant copy of the target
-      // without a model request, preserving its usage (DESIGN, "OmO Native").
-      if (target.type === 'message' && edited?.type === 'message'
-        && originalMessage !== null && typeof originalMessage === 'object'
-        && 'role' in originalMessage && originalMessage.role === 'assistant'
-        && editedMessage !== null && typeof editedMessage === 'object'
-        && 'role' in editedMessage && editedMessage.role === 'assistant') {
-        isAssistantEdit = true
-        pi.appendEntry(OMO_EDIT_ENTRY, { entryId: edited.id })
+    let editedId: string | undefined
+    if (targetId !== undefined && event !== null && typeof event === 'object'
+      && 'newLeafId' in event && typeof event.newLeafId === 'string') {
+      try {
+        const sessionManager = ctx.sessionManager
+        const target = await sessionManager.getEntry(targetId)
+        if (gen !== sessionGen) return
+        if (target && event.newLeafId !== target.id) {
+          const edited = await sessionManager.getEntry(event.newLeafId)
+          if (gen !== sessionGen) return
+          const originalMessage = target.message
+          const editedMessage = edited?.message
+          // A normal navigation selects an existing entry or appends a branch
+          // summary. An assistant edit appends an assistant copy of the target
+          // without a model request, preserving its usage (DESIGN, "OmO Native").
+          if (target.type === 'message' && edited?.type === 'message'
+            && originalMessage !== null && typeof originalMessage === 'object'
+            && 'role' in originalMessage && originalMessage.role === 'assistant'
+            && editedMessage !== null && typeof editedMessage === 'object'
+            && 'role' in editedMessage && editedMessage.role === 'assistant') {
+            isAssistantEdit = true
+            editedId = edited.id
+          }
+        }
+      } catch (error) {
+        if (isSessionGoneError(error)) return
+      }
+    }
+    if (editedId !== undefined) {
+      try {
+        pi.appendEntry(OMO_EDIT_ENTRY, { entryId: editedId })
+      } catch (error) {
+        if (isSessionGoneError(error)) return
+        throw error
       }
     }
     if (!isAssistantEdit) active?.clearRate()
-    update(event, ctx)
+    await update(event, ctx)
   })
-  pi.on('session_compact', (event, ctx) => {
+  pi.on('session_compact', async (event, ctx) => {
     active?.clearRate()
-    update(event, ctx)
+    await update(event, ctx)
   })
   pi.on('message_start', (event, ctx) => {
     if (!active) return
@@ -465,59 +658,92 @@ function mountExtension(pi: OmoApi, source: OptionsSource): void {
     active.ctx = ctx
     active.messageUpdate(event)
   })
-  pi.on('message_end', (event, ctx) => {
+  pi.on('message_end', async (event, ctx) => {
     if (!active) return
     active.ctx = ctx
     active.messageEnd(event)
-    active.update({ forceSubagents: true })
+    await active.update({ forceSubagents: true })
   })
-  pi.on('model_select', (event, ctx) => {
-    active?.modelSelected(event, ctx)
-    update(event, ctx)
+  pi.on('model_select', async (event, ctx) => {
+    try {
+      active?.modelSelected(event, ctx)
+    } catch (error) {
+      if (isSessionGoneError(error)) {
+        stop()
+        return
+      }
+      throw error
+    }
+    await update(event, ctx)
   })
   pi.on('thinking_level_select', update)
-  pi.on('tool_execution_end', (event, ctx) => {
+  pi.on('tool_execution_end', async (event, ctx) => {
     if (!active) return
     active.ctx = ctx
     const tool = asRecord(event)?.toolName
-    active.update({ forceVcs: tool !== 'read' && tool !== 'grep', forceSubagents: true })
+    await active.update({ forceVcs: tool !== 'read' && tool !== 'grep', forceSubagents: true })
   })
   pi.registerCommand('vargus', {
     description: 'VArgus: on, off, status, or config JSON (saved in this session)',
     async handler(args, ctx) {
-      if (ctx.mode !== 'tui') return
+      try {
+        if (ctx.mode !== 'tui') return
+      } catch (error) {
+        if (isSessionGoneError(error)) return
+        throw error
+      }
       const text = args.trim()
-      const previous = ctx.sessionManager.reduceHistory(omoSettingsReducer)
       if (text === 'status' || text === '') {
         ctx.ui.notify(`VArgus is ${active ? 'on' : 'off'}. Native footer statuses are hidden while on.`, 'info')
         return
       }
-      if (text === 'off' || text === 'on') {
-        pi.appendEntry(OMO_CONFIG_ENTRY, { ...previous, enabled: text === 'on' })
-        if (text === 'off') stop()
-        else start(ctx)
+      if (text !== 'off' && text !== 'on' && !text.startsWith('config ')) {
+        ctx.ui.notify('Usage: /vargus on|off|status|config {"theme":"graphite"}', 'info')
         return
       }
+      let given: Record<string, unknown> | undefined
       if (text.startsWith('config ')) {
-        let given: Record<string, unknown>
         try { given = parseOptions(text.slice(7)) }
         catch {
           ctx.ui.notify('VArgus config must be a JSON object.', 'error')
           return
         }
-        const overrides = mergeOptionLayers(previous.options, given)
-        // Persist the session's keys so other options still follow the file on reload.
-        const options: Record<string, unknown> = Object.fromEntries(
-          Object.entries(resolveOptions(overrides)).filter(([key]) => Object.hasOwn(overrides, key)),
-        )
-        if (Object.hasOwn(overrides, 'customTheme') && !Object.hasOwn(options, 'customTheme')) {
-          options.customTheme = null
+      }
+      const gen = sessionGen
+      let previous: OmoSettings
+      try {
+        previous = await ctx.sessionManager.reduceHistory(omoSettingsReducer)
+      } catch (error) {
+        if (isSessionGoneError(error)) return
+        throw error
+      }
+      if (gen !== sessionGen) return
+      if (text === 'off' || text === 'on') {
+        try {
+          pi.appendEntry(OMO_CONFIG_ENTRY, { ...previous, enabled: text === 'on' })
+        } catch (error) {
+          if (isSessionGoneError(error)) return
+          throw error
         }
-        pi.appendEntry(OMO_CONFIG_ENTRY, { enabled: previous.enabled, options })
-        start(ctx)
+        if (text === 'off') stop()
+        else await start(ctx)
         return
       }
-      ctx.ui.notify('Usage: /vargus on|off|status|config {"theme":"graphite"}', 'info')
+      const overrides = mergeOptionLayers(previous.options, given!)
+      // Persist the session's keys so other options still follow the file on reload.
+      const options: Record<string, unknown> = Object.fromEntries(
+        Object.entries(resolveOptions(overrides)).filter(([key]) => Object.hasOwn(overrides, key)),
+      )
+      if (Object.hasOwn(overrides, 'customTheme') && !Object.hasOwn(options, 'customTheme')) {
+        options.customTheme = null
+      }
+      try {
+        pi.appendEntry(OMO_CONFIG_ENTRY, { enabled: previous.enabled, options })
+      } catch (error) {
+        if (isSessionGoneError(error)) return
+        throw error
+      }
+      await start(ctx)
     },
   })
 }

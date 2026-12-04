@@ -333,29 +333,29 @@ export const omoHistoryReducer: HistoryReducer<OmoHistory> = {
   add: (state, entry) => foldOmoEntry(state, entry),
 }
 
-export function collectOmoAgents(ctx: NativeContext): ReadonlySet<string> {
-  return ctx.sessionManager.reduceHistory(omoHistoryReducer).agents
+export async function collectOmoAgents(ctx: NativeContext): Promise<ReadonlySet<string>> {
+  return (await ctx.sessionManager.reduceHistory(omoHistoryReducer)).agents
 }
 
-export function collectOmoSubagentSkills(ctx: NativeContext): OmoSubagentSkillMap {
-  return ctx.sessionManager.reduceHistory(omoHistoryReducer).subagentSkills
+export async function collectOmoSubagentSkills(ctx: NativeContext): Promise<OmoSubagentSkillMap> {
+  return (await ctx.sessionManager.reduceHistory(omoHistoryReducer)).subagentSkills
 }
 
-export function collectOmoHistory(ctx: NativeContext): OmoHistory {
-  return ctx.sessionManager.reduceHistory(omoHistoryReducer)
+export async function collectOmoHistory(ctx: NativeContext): Promise<OmoHistory> {
+  return await ctx.sessionManager.reduceHistory(omoHistoryReducer)
 }
 
-export function collectOmoSpawns(ctx: NativeContext): OmoSpawnReceiptMap {
-  return ctx.sessionManager.reduceHistory(omoHistoryReducer).spawnReceipts
+export async function collectOmoSpawns(ctx: NativeContext): Promise<OmoSpawnReceiptMap> {
+  return (await ctx.sessionManager.reduceHistory(omoHistoryReducer)).spawnReceipts
 }
 
-export function collectOmo(
+export function buildOmoValues(
   ctx: NativeContext,
+  history: OmoHistory,
   accounts: readonly AccountLimits[],
   home: string | undefined,
   now: number,
 ): Values {
-  const history = ctx.sessionManager.reduceHistory(omoHistoryReducer)
   const session = initialSession()
   session.counts = { ...history.counts }
   session.cacheHitPercent = history.latestUsage?.cacheHitPercent
@@ -391,4 +391,14 @@ export function collectOmo(
     core: { cwd: ctx.cwd, home, columns: undefined, isWsl: false },
     session, limits, vcs: initialVcs(),
   }
+}
+
+export async function collectOmo(
+  ctx: NativeContext,
+  accounts: readonly AccountLimits[],
+  home: string | undefined,
+  now: number,
+): Promise<Values> {
+  const history = await ctx.sessionManager.reduceHistory(omoHistoryReducer)
+  return buildOmoValues(ctx, history, accounts, home, now)
 }

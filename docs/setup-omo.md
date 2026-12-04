@@ -1,7 +1,8 @@
 # VArgus for OmO Native
 
 VArgus adds a widget below the editor in the OmO Native TUI. The installer uses
-Node.js 24.12 or later. Linux TUI checks used OmO 5.1.61 on 2026-11-14. See the
+Node.js 24.12 or later. Linux TUI checks used OmO 5.1.61 on 2026-11-14 and
+OmO 5.1.92 on 2026-12-04. See the
 [verification details](../DESIGN.md#live-evidence-and-limits) for what they cover.
 
 ## Install
