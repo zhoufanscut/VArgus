@@ -502,9 +502,11 @@ With `includeSubagents: false`, or when both `tokens` and `callCounts`
 are `false`, the worker polls only the displayed thread and skips `.jsonl.zst`
 discovery for unrelated background children so they are not decompressed, while
 still resolving the displayed thread's own compressed segments and
-`history_base` chain (passing the active `selected` thread to `Views.refresh`
-and refreshing immediately when switching to a child with an unresolved
-`history_base`). With
+`history_base` chain (passing the active `selected` thread to `Views.refresh`,
+retaining verified in-window children in `known` via `deferredCompressed` when
+their `.jsonl` compresses while another view is active, and triggering an
+immediate refresh via `hasUnresolvedHistory` when switching to a child with an
+unresolved `history_base` or deferred `.jsonl.zst`). With
 `includeSubagents: true` (default) and `tokens` or `callCounts` enabled, the worker also
 discovers and polls saved descendant threads of the viewed thread
 (`Views.descendants`), plus subtree `guardian` review rollouts (`Views.guardiansFor`
@@ -523,7 +525,8 @@ and are skipped by `worker.ts` (avoiding full-file polling and decompression
 when `options.tokens` is `false`, while `Views.refresh(true)` still reads the
 first-line header of new `.jsonl.zst` files once to classify them; `includeSubagents: false`
 or setting both `tokens` and `callCounts` to `false` skips `.jsonl.zst` discovery
-altogether). `Views.refresh` treats `<stem>.jsonl` and
+for unrelated background children and guardians while still resolving the bound
+root, a selected child, and `restore`-mode pending backup targets). `Views.refresh` treats `<stem>.jsonl` and
 `<stem>.jsonl.zst` as one logical history (preferring `.jsonl` while both
 coexist and switching to `.jsonl.zst` once the plain file disappears, without
 marking it ambiguous) while still rejecting genuinely distinct stems, role
@@ -547,20 +550,30 @@ across plain and `.jsonl.zst` segments (sharing chunked plain/zstd streaming and
 UTF-8/JSONL line parsing via `LineDecoder`, `readPlainChunks`, and
 `streamZstdFrame`) before tailing the active file. During normal `on`-mode
 refreshes, when the reported root rollout sits under a `YYYY/MM/DD/` session
-subfolder, `Views.refresh` starts from one day before the root's folder date,
-resolves filename-matched `-<threadId>` / `-<threadId>_<uuid>` segments for
-open `history_base` chains (admitting compressed segments only for the root or
-currently displayed thread when `includeCompressed` is `false`, keyed per
-thread/compression allowance in `checkedOlderChains`), and then expands its
-monotonic `familyCutoff` to one day before the earliest retained root segment's
-folder date so older children and `guardian` reviews are discovered on
-continuation attach while reusing the date-bounded scan and header cache on
-subsequent refreshes and keeping older unrelated archives pruned. `restore` mode
-still scans all dates so older backed-up roots stay restorable, and returning from
-`restore` (`includeOlder: true`) to date-bounded `on` mode—or removing a non-root
-log—evicts out-of-window/vanished non-root entries from `known` and `guardians`
-while keeping `this.root` and an in-window `displayedThread` cached for
-stale-reading retention until the view switches away (or falls out of window).
+subfolder, `Views.refresh` starts from one day before the active root's folder
+date, resolves filename-matched `-<threadId>` / `-<threadId>_<uuid>` segments
+for active `history_base` chains (admitting compressed segments only for the
+root, currently displayed thread, or pending restore targets when
+`includeCompressed` is `false`, keyed per thread/compression allowance in
+`checkedOlderChains`), and recomputes `familyCutoff` to one day before the
+earliest retained active root segment's folder date whenever that chain
+changes (updating `activeRootRealStem` first). Older continuations expand the
+window so earlier children and `guardian` reviews are discovered while keeping
+older unrelated archives pruned; a full revert before Turn 1 (`ordinal: 0`, no
+`history_base`) narrows the window, evicts out-of-window family members and
+header cache entries (preserving older `history_base` prefixes still referenced
+by in-window active threads), and scopes chain resolution to active segments so
+obsolete continuations do not re-pull evicted bases. `restore` mode scans all
+dates, resets refresh pacing on transition, passes pending footer backup IDs as
+`extraTargets` to `Views.refresh` so compressed pending children (and any
+missing compressed ancestor views needed for family-local `path` labels) are
+filename-matched and header-verified without opening unrelated `.jsonl.zst`
+archives, and returning from `restore` (`includeOlder: true`) to date-bounded
+`on` mode—or removing a non-root log—evicts out-of-window/vanished non-root
+entries from `known` and `guardians` while keeping `this.root`, an in-window
+`displayedThread` (stale-reading retention until switching away or falling out
+of window), and any in-window child whose matching `.jsonl.zst` remains present
+under `includeCompressed: false` until visited or removed.
 `RolloutReader`
 (with worker `Views.refresh` pacing every 3 s in steady state and immediately on
 an unidentified view after 1 s) validates RFC 8878 frame, block and checksum spans on the

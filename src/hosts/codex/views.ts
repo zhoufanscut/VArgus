@@ -118,12 +118,36 @@ export class Views {
   private activeRootRealStem: string | undefined
   private familyCutoff: DateCutoff | undefined
   private retainedMissing = new Set<string>()
+  private deferredCompressed = new Set<string>()
   constructor(home: string, root: string, rootFile?: string) {
     this.home = home; this.root = root; this.rootFile = rootFile
   }
+  private activeSegmentFor(
+    threadId: string,
+    segMap: Map<string, Segment>,
+    rootRealStem: string | undefined,
+  ): Segment | undefined {
+    return threadId === this.root
+      ? this.resolveRootActive(segMap, rootRealStem)
+      : selectActiveSegment(segMap)
+  }
   hasUnresolvedHistory(threadId: string): boolean {
+    if (this.deferredCompressed.has(threadId)) return true
     const segMap = this.segments.get(threadId)
     if (!segMap) return false
+    const active = this.activeSegmentFor(threadId, segMap, this.rootRealStemCache?.stem)
+    if (active) {
+      const seen = new Set<string>([active.key])
+      let cur: Segment | undefined = active
+      while (cur?.historyBase) {
+        const baseId = cur.historyBase.threadId
+        if (!segMap.has(baseId)) return true
+        if (seen.has(baseId)) break
+        seen.add(baseId)
+        cur = segMap.get(baseId)
+      }
+      return false
+    }
     for (const seg of segMap.values()) {
       if (seg.historyBase && !segMap.has(seg.historyBase.threadId)) return true
     }
@@ -144,7 +168,12 @@ export class Views {
     }
     return selectActiveSegment(segMap) ?? (this.known.has(this.root) ? undefined : [...segMap.values()][0])
   }
-  async refresh(includeCompressed = true, includeOlder = false, displayedThread?: string): Promise<void> {
+  async refresh(
+    includeCompressed = true,
+    includeOlder = false,
+    displayedThread?: string,
+    extraTargets?: Iterable<string>,
+  ): Promise<void> {
     const directory = join(this.home, 'sessions')
     if (this.rootFile && !this.rootRealStemCache?.resolved) {
       const altRoot = isCompressedRollout(this.rootFile) ? rolloutStem(this.rootFile) : this.rootFile + '.zst'
@@ -156,8 +185,8 @@ export class Views {
     }
     const rootRealStem = this.rootRealStemCache?.stem
     const realDir = this.realDir ?? await realpath(directory).then(resolved => (this.realDir = resolved), () => resolve(directory))
-    const rootCutoff = includeOlder ? undefined : parseDateCutoff(realDir, rootRealStem)
-    let cutoff = rootCutoff ? minDateCutoff(rootCutoff, this.familyCutoff) : undefined
+    const rootCutoff = includeOlder ? undefined : parseDateCutoff(realDir, this.activeRootRealStem ?? rootRealStem)
+    let cutoff = includeOlder ? undefined : (this.familyCutoff ?? rootCutoff)
     const entries = cutoff ? await collectSessionFiles(directory, cutoff) : await readdir(directory, { recursive: true })
     const present = new Set(entries)
     const olderEntries: string[] = []
@@ -180,12 +209,19 @@ export class Views {
     }
     for (const name of this.seen) if (!present.has(name)) this.seen.delete(name)
     for (const name of this.failedCompressed.keys()) if (!present.has(name)) this.failedCompressed.delete(name)
-    const dirtyThreads = new Set<string>(this.retainedMissing)
+    const dirtyThreads = new Set<string>([...this.retainedMissing, ...this.deferredCompressed])
+    const clearCheckedOlderChains = (threadId: string) => {
+      const prefix = `${threadId}:`
+      for (const key of this.checkedOlderChains) {
+        if (key.startsWith(prefix)) this.checkedOlderChains.delete(key)
+      }
+    }
     for (const [threadId, segMap] of this.segments) {
       for (const [key, seg] of segMap) {
         if (!present.has(seg.rel)) {
           segMap.delete(key)
           dirtyThreads.add(threadId)
+          clearCheckedOlderChains(threadId)
         }
       }
       if (segMap.size === 0) this.segments.delete(threadId)
@@ -194,9 +230,33 @@ export class Views {
     const effectiveRootBase = effectiveRootStem ? basename(effectiveRootStem) : undefined
     const targetThreads = new Set<string>([this.root])
     if (displayedThread) targetThreads.add(displayedThread)
-    const displayedFile = displayedThread && displayedThread !== this.root ? this.known.get(displayedThread)?.file : undefined
-    const displayedActiveStem = displayedFile ? rolloutStem(displayedFile) : undefined
+    const extraTargetList = extraTargets ? [...extraTargets].filter(Boolean) : []
+    for (const tid of extraTargetList) targetThreads.add(tid)
+    const targetStems = new Set<string>()
+    for (const tid of targetThreads) {
+      if (tid === this.root) continue
+      const knownFile = this.known.get(tid)?.file
+      if (knownFile) targetStems.add(rolloutStem(knownFile))
+    }
     const allowCompressedFor = (threadId: string) => includeCompressed || targetThreads.has(threadId)
+    const hasDeferredCompressed = (threadId: string, requireActiveMissing: boolean): boolean => {
+      if (includeCompressed || threadId === this.root || targetThreads.has(threadId)) return false
+      const existing = this.known.get(threadId)
+      if (!existing) return false
+      const existingRel = relative(directory, existing.file)
+      if (!isWithinCutoff(existingRel, cutoff)) return false
+      if (requireActiveMissing && present.has(existingRel)) return false
+      const zstRel = rolloutStem(existingRel) + '.zst'
+      if (present.has(zstRel) && !present.has(rolloutStem(zstRel)) && !this.seen.has(zstRel) && !this.failedCompressed.has(zstRel)) return true
+      for (const name of present) {
+        if (isCompressedRollout(name) && !present.has(rolloutStem(name)) && !this.seen.has(name) && !this.failedCompressed.has(name)
+          && parseRolloutSegment(name, threadId).kind !== 'other') {
+          return true
+        }
+      }
+      return false
+    }
+    const newlyInspected = new Set<string>()
     const inspectEntries = async (candidates: readonly string[], older: boolean) => {
       for (const name of candidates) {
         if (!isRolloutFile(name) || this.seen.has(name)) continue
@@ -209,7 +269,7 @@ export class Views {
               || (basename(rolloutStem(name)) === effectiveRootBase && rolloutStem(await realpath(file).catch(() => resolve(file))) === effectiveRootStem)
             )
             const isTarget = isRoot
-              || (displayedActiveStem !== undefined && rolloutStem(file) === displayedActiveStem)
+              || targetStems.has(rolloutStem(file))
               || [...targetThreads].some(tid => parseRolloutSegment(name, tid).kind !== 'other')
             if (!isTarget) continue
           }
@@ -300,6 +360,7 @@ export class Views {
               if (collision) {
                 this.ambiguous.add(p.id)
                 this.retainedMissing.delete(p.id)
+                this.deferredCompressed.delete(p.id)
                 this.known.delete(p.id)
                 this.guardians.delete(p.id)
                 this.segments.delete(p.id)
@@ -307,6 +368,7 @@ export class Views {
                 continue
               }
               segMap.set(seg.key, seg)
+              newlyInspected.add(seg.rel)
               dirtyThreads.add(p.id)
             }
           } else {
@@ -326,7 +388,65 @@ export class Views {
       }
     }
     await inspectEntries(entries, false)
-    if (olderEntries.length > 0) await inspectEntries(olderEntries, true)
+    if (!includeCompressed && extraTargetList.length > 0) {
+      for (;;) {
+        const missingParents = new Set<string>()
+        for (const tid of targetThreads) {
+          const segMap = this.segments.get(tid)
+          if (!segMap) continue
+          for (const seg of segMap.values()) {
+            if (!seg.isGuardian && seg.parent && !targetThreads.has(seg.parent) && !this.segments.has(seg.parent)) {
+              missingParents.add(seg.parent)
+            }
+          }
+        }
+        if (missingParents.size === 0) break
+        for (const parentId of missingParents) {
+          targetThreads.add(parentId)
+          const knownFile = this.known.get(parentId)?.file
+          if (knownFile) targetStems.add(rolloutStem(knownFile))
+        }
+        const parentCandidates: string[] = []
+        for (const name of present) {
+          if (!isCompressedRollout(name) || this.seen.has(name)) continue
+          if (targetStems.has(rolloutStem(join(directory, name)))) {
+            parentCandidates.push(name)
+            continue
+          }
+          for (const parentId of missingParents) {
+            if (parseRolloutSegment(name, parentId).kind !== 'other') {
+              parentCandidates.push(name)
+              break
+            }
+          }
+        }
+        if (parentCandidates.length === 0) break
+        await inspectEntries(parentCandidates, false)
+      }
+    }
+    if (cutoff) {
+      for (const [threadId, segMap] of this.segments) {
+        if (threadId === this.root) continue
+        if ([...segMap.values()].some(s => !s.older)) continue
+        if (hasDeferredCompressed(threadId, true)) continue
+        for (const seg of segMap.values()) {
+          const plainRel = rolloutStem(seg.rel)
+          const zstRel = plainRel + '.zst'
+          for (const rel of [seg.rel, plainRel, zstRel]) {
+            present.delete(rel)
+            this.seen.delete(rel)
+            this.failedCompressed.delete(rel)
+          }
+        }
+        this.segments.delete(threadId)
+        dirtyThreads.add(threadId)
+        clearCheckedOlderChains(threadId)
+      }
+    }
+    if (olderEntries.length > 0) {
+      const remainingOlder = olderEntries.filter(name => present.has(name))
+      if (remainingOlder.length > 0) await inspectEntries(remainingOlder, true)
+    }
     let allEntries: string[] | undefined
     const resolveOlderChains = async () => {
       if (!cutoff) return
@@ -334,12 +454,32 @@ export class Views {
       const pendingKeys: string[] = []
       for (const [threadId, segMap] of this.segments) {
         const allowCompressed = allowCompressedFor(threadId)
-        for (const seg of segMap.values()) {
-          if (!seg.historyBase || segMap.has(seg.historyBase.threadId)) continue
-          const checkKey = `${threadId}:${seg.historyBase.threadId}:${allowCompressed}`
-          if (!this.checkedOlderChains.has(checkKey)) {
-            unresolved.set(threadId, allowCompressed)
-            pendingKeys.push(checkKey)
+        const active = this.activeSegmentFor(threadId, segMap, rootRealStem)
+        if (active) {
+          const seen = new Set<string>([active.key])
+          let cur: Segment | undefined = active
+          while (cur?.historyBase) {
+            const baseId = cur.historyBase.threadId
+            if (!segMap.has(baseId)) {
+              const checkKey = `${threadId}:${baseId}:${allowCompressed}`
+              if (!this.checkedOlderChains.has(checkKey)) {
+                unresolved.set(threadId, allowCompressed)
+                pendingKeys.push(checkKey)
+              }
+              break
+            }
+            if (seen.has(baseId)) break
+            seen.add(baseId)
+            cur = segMap.get(baseId)
+          }
+        } else {
+          for (const seg of segMap.values()) {
+            if (!seg.historyBase || segMap.has(seg.historyBase.threadId)) continue
+            const checkKey = `${threadId}:${seg.historyBase.threadId}:${allowCompressed}`
+            if (!this.checkedOlderChains.has(checkKey)) {
+              unresolved.set(threadId, allowCompressed)
+              pendingKeys.push(checkKey)
+            }
           }
         }
       }
@@ -367,6 +507,7 @@ export class Views {
       const rootSegMap = this.segments.get(this.root)
       const rootActive = rootSegMap?.size ? this.resolveRootActive(rootSegMap, rootRealStem) : undefined
       if (rootActive && rootSegMap) {
+        this.activeRootRealStem = rootActive.realStem
         const retained: Segment[] = [rootActive]
         const seenSegs = new Set<string>([rootActive.key])
         let cur: Segment | undefined = rootActive
@@ -379,30 +520,70 @@ export class Views {
           retained.push(prev)
           cur = prev
         }
-        let nextCutoff: DateCutoff | undefined = cutoff
+        let retainedCutoff: DateCutoff | undefined
         for (const seg of retained) {
-          nextCutoff = minDateCutoff(nextCutoff, parseDateCutoffFromRel(seg.rel))
+          retainedCutoff = minDateCutoff(retainedCutoff, parseDateCutoffFromRel(seg.rel))
         }
-        if (nextCutoff && cutoffKey(nextCutoff) < cutoffKey(cutoff)) {
-          this.familyCutoff = minDateCutoff(this.familyCutoff, nextCutoff)
-          cutoff = nextCutoff
-          const expandedEntries = await collectSessionFiles(directory, cutoff)
-          const expandedSet = new Set(expandedEntries)
-          for (const segMap of this.segments.values()) {
-            for (const seg of segMap.values()) {
-              if (seg.older && expandedSet.has(seg.rel)) seg.older = false
+        if (retainedCutoff) {
+          this.familyCutoff = retainedCutoff
+          if (cutoffKey(retainedCutoff) < cutoffKey(cutoff)) {
+            cutoff = retainedCutoff
+            const expandedEntries = await collectSessionFiles(directory, cutoff)
+            const expandedSet = new Set(expandedEntries)
+            for (const segMap of this.segments.values()) {
+              for (const seg of segMap.values()) {
+                if (seg.older && expandedSet.has(seg.rel)) seg.older = false
+              }
             }
-          }
-          const extraEntries: string[] = []
-          for (const name of expandedEntries) {
-            if (!present.has(name)) {
-              present.add(name)
-              extraEntries.push(name)
+            const extraEntries: string[] = []
+            for (const name of expandedEntries) {
+              if (!present.has(name)) {
+                present.add(name)
+                extraEntries.push(name)
+              }
             }
-          }
-          if (extraEntries.length > 0) {
-            await inspectEntries(extraEntries, false)
-            await resolveOlderChains()
+            if (extraEntries.length > 0) {
+              await inspectEntries(extraEntries, false)
+              await resolveOlderChains()
+            }
+          } else if (cutoffKey(retainedCutoff) > cutoffKey(cutoff)) {
+            cutoff = retainedCutoff
+            const keptOlderRels = new Set<string>()
+            for (const [tid, segMap] of this.segments) {
+              const active = this.activeSegmentFor(tid, segMap, rootRealStem)
+              if (!active || !isWithinCutoff(active.rel, cutoff)) continue
+              const seenSeg = new Set<string>([active.key])
+              let segCur: Segment | undefined = active
+              while (segCur?.historyBase) {
+                const prevKey = segCur.historyBase.threadId
+                if (seenSeg.has(prevKey)) break
+                const prev = segMap.get(prevKey)
+                if (!prev) break
+                seenSeg.add(prevKey)
+                if (!isWithinCutoff(prev.rel, cutoff)) {
+                  prev.older = true
+                  keptOlderRels.add(prev.rel)
+                }
+                segCur = prev
+              }
+            }
+            for (const name of [...present]) {
+              if (!isWithinCutoff(name, cutoff) && !keptOlderRels.has(name)) {
+                present.delete(name)
+                this.seen.delete(name)
+                this.failedCompressed.delete(name)
+              }
+            }
+            for (const [threadId, segMap] of this.segments) {
+              for (const [key, seg] of segMap) {
+                if (!present.has(seg.rel)) {
+                  segMap.delete(key)
+                  dirtyThreads.add(threadId)
+                }
+              }
+              if (segMap.size === 0) this.segments.delete(threadId)
+            }
+            this.checkedOlderChains.clear()
           }
         }
       }
@@ -411,22 +592,29 @@ export class Views {
       const segMap = this.segments.get(threadId)
       if (!segMap || segMap.size === 0) {
         if (threadId !== this.root) {
-          const existing = this.known.get(threadId)
-          const keepDisplayed = threadId === displayedThread
-            && existing !== undefined
-            && isWithinCutoff(relative(directory, existing.file), cutoff)
-          if (keepDisplayed) {
-            this.retainedMissing.add(threadId)
-          } else {
+          if (hasDeferredCompressed(threadId, false)) {
+            this.deferredCompressed.add(threadId)
             this.retainedMissing.delete(threadId)
-            this.known.delete(threadId)
-            this.guardians.delete(threadId)
+          } else {
+            this.deferredCompressed.delete(threadId)
+            const existing = this.known.get(threadId)
+            const keepDisplayed = threadId === displayedThread
+              && existing !== undefined
+              && isWithinCutoff(relative(directory, existing.file), cutoff)
+            if (keepDisplayed) {
+              this.retainedMissing.add(threadId)
+            } else {
+              this.retainedMissing.delete(threadId)
+              this.known.delete(threadId)
+              this.guardians.delete(threadId)
+            }
           }
         }
         continue
       }
-      this.retainedMissing.delete(threadId)
       if (threadId === this.root) {
+        this.retainedMissing.delete(threadId)
+        this.deferredCompressed.delete(threadId)
         const active = this.resolveRootActive(segMap, rootRealStem)
         if (active) {
           this.activeRootRealStem = active.realStem
@@ -444,10 +632,22 @@ export class Views {
         const active = selectActiveSegment(segMap)
         if (!active) {
           this.ambiguous.add(threadId)
+          this.retainedMissing.delete(threadId)
+          this.deferredCompressed.delete(threadId)
           this.known.delete(threadId)
           this.guardians.delete(threadId)
           this.segments.delete(threadId)
         } else {
+          const existing = this.known.get(threadId)
+          const isDowngrade = existing !== undefined
+            && (!newlyInspected.has(active.rel) || !!existing.prefixes?.some(p => rolloutStem(p.file) === active.stem))
+          if (!active.isGuardian && isDowngrade && hasDeferredCompressed(threadId, true)) {
+            this.deferredCompressed.add(threadId)
+            this.retainedMissing.delete(threadId)
+            continue
+          }
+          this.retainedMissing.delete(threadId)
+          this.deferredCompressed.delete(threadId)
           const prefixes = buildRolloutPrefixes(active, segMap)
           const view: View = {
             thread: active.thread,

@@ -4,14 +4,14 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, utimes } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, utimes } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
-import zlib, { zstdDecompressSync } from 'node:zlib'
+import zlib, { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { PaneInput } from '../../../src/outputs/tmux/input.ts'
 import { codexComposer } from '../../../src/hosts/codex/footer.ts'
 import { RolloutReader, findRollout } from '../../../src/hosts/codex/rollout.ts'
@@ -22,6 +22,14 @@ import { nativeFixtureEnv, removeNativeFixture, startTestDaemon } from '../../na
 
 const exec = promisify(execFile)
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
+const pending = async (controlRoot: string, thread: string) => {
+  for (const name of await readdir(join(controlRoot, 'footers'))) {
+    try {
+      if (JSON.parse(await readFile(join(controlRoot, 'footers', name), 'utf8')).thread === thread) return 'pending'
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  }
+  return 'restored'
+}
 
 const crowdedSelection = ['current-dir', 'model-with-reasoning', 'five-hour-limit', 'weekly-limit', 'context-used', 'approval-mode', 'permissions', 'run-state', 'git-branch', 'branch-changes']
 for (const fixture of [
@@ -197,14 +205,6 @@ trust_level = "trusted"
         try { values.push(JSON.parse(await readFile(join(controlRoot, name), 'utf8'))) } catch (e) { if ((e as any).code !== 'ENOENT') throw e }
       }
       return values
-    }
-    const pending = async (thread: string) => {
-      for (const name of await readdir(join(controlRoot, 'footers'))) {
-        try {
-          if (JSON.parse(await readFile(join(controlRoot, 'footers', name), 'utf8')).thread === thread) return 'pending'
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-      }
-      return 'restored'
     }
     const activation = '--socket ' + quote(socket)
     await submit(command('on', activation))
@@ -444,7 +444,7 @@ os.execv('/usr/bin/ps',['ps']+sys.argv[1:])
     await control('off')
     await wait(row, /^$/)
     await wait(screen, new RegExp(active.thread))
-    await wait(() => pending(active.thread), /^restored$/)
+    await wait(() => pending(controlRoot, active.thread), /^restored$/)
     // Visiting each child restores only its own saved selection. The helper then exits.
     lastPath = ''
     for (let i = 0; i < 2; i++) {
@@ -456,7 +456,7 @@ os.execv('/usr/bin/ps',['ps']+sys.argv[1:])
       const path = childScreen.match(/`(\/root\/(?:follow_test_)?(?:first|second))`/)![1]!
       lastPath = path
       await wait(screen, new RegExp(expected.get(path)!.id))
-      await wait(() => pending(expected.get(path)!.id), /^restored$/)
+      await wait(() => pending(controlRoot, expected.get(path)!.id), /^restored$/)
       assert.equal(await row(), '')
     }
     await wait(async () => String((await records()).length), /^0$/)
@@ -474,7 +474,7 @@ os.execv('/usr/bin/ps',['ps']+sys.argv[1:])
   }
 })
 
-test('official Codex includeSubagents folds nested and paginated forked descendants per viewed subtree and reloads cleanly', { timeout: 90000 }, async () => {
+test('official Codex includeSubagents folds nested and paginated forked descendants per viewed subtree and reloads cleanly', { timeout: 120000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vargus-subagents-engine-'))
   const checkout = await fixtureCheckout(dir)
   const cfg = join(dir, 'codex'), project = join(dir, 'project'), temporary = join(dir, 'tmp')
@@ -749,7 +749,28 @@ trust_level = "trusted"
     assert.doesNotMatch(selfMain, /🔧|⚡/)
     await wait(async () => codexComposer(await new PaneInput(reloaded.target).snapshot(), '') ? 'ready' : '', /^ready$/)
 
-    // Visiting /root/mid under includeSubagents: false also excludes its grandchild.
+    // Compress /root/mid while Main is displayed under includeSubagents: false and wait for a steady-state refresh tick.
+    const childIdsByPath = new Map<string, { id: string; file: string }>()
+    for (const rel of await readdir(join(cfg, 'sessions'), { recursive: true })) {
+      if (!rel.endsWith('.jsonl')) continue
+      const full = join(cfg, 'sessions', rel)
+      const first = (await readFile(full, 'utf8')).split('\n', 1)[0]
+      if (!first) continue
+      const meta = JSON.parse(first)
+      const agentPath = meta?.payload?.source?.subagent?.thread_spawn?.agent_path
+      if (agentPath === '/root/mid' || agentPath === '/root/forked') {
+        childIdsByPath.set(agentPath, { id: meta.payload.id, file: full })
+      }
+    }
+    const midEntry = childIdsByPath.get('/root/mid')!
+    const forkedEntry = childIdsByPath.get('/root/forked')!
+    assert.ok(midEntry && forkedEntry, 'expected /root/mid and /root/forked rollouts on disk')
+    await writeFile(midEntry.file + '.zst', zstdCompressSync(await readFile(midEntry.file)))
+    await rm(midEntry.file)
+    await delay(3400)
+    assert.match(await row(), /token:4\.2k\(94\.3%\)/)
+
+    // Visiting /root/mid under includeSubagents: false still identifies the compressed child, recovers 8.2k, and excludes its grandchild.
     let seen = ''
     for (let i = 0; i < 2; i++) {
       await tmux('send-keys', '-t', pane, 'M-Left')
@@ -765,6 +786,58 @@ trust_level = "trusted"
     const selfMid = await wait(row, /token:8\.2k\(0%\)/)
     assert.match(selfMid, /🤖1/)
     assert.doesNotMatch(selfMid, /🔧|⚡/)
+    await wait(async () => {
+      const snapshot = await new PaneInput(reloaded.target).snapshot()
+      return codexComposer(snapshot, '') && !new RegExp(midEntry.id).test(await childFooter()) ? 'ready' : ''
+    }, /^ready$/)
+
+    // Return to Main while /root/mid stays .jsonl.zst-only, run off + reload (fresh restore worker with Main bound),
+    // and verify both children restore their saved session-id footers on visit.
+    for (let i = 0; i < 2; i++) {
+      await tmux('send-keys', '-t', pane, 'M-Left')
+      const matched = await wait(async () => {
+        const snapshot = await new PaneInput(reloaded.target).snapshot()
+        if (!codexComposer(snapshot, '')) return ''
+        const text = await screen()
+        if (text.slice(text.lastIndexOf('Ask Codex')).includes('Ask Codex to do anything') && !/Viewing sub-agent/.test(text.slice(-500))) {
+          return 'main'
+        }
+        const m = (await childFooter()).match(/`(\/root\/(?:mid|forked))`/)
+        return m ? m[1]! : ''
+      }, /^(?:main|\/root\/(?:mid|forked))$/)
+      if (matched === 'main') break
+    }
+    await wait(row, /token:4\.2k\(94\.3%\)/)
+    const control = (action: string) => exec(join(checkout, 'bin/vargus'), [action], { cwd: project, env: { ...env, CODEX_THREAD_ID: active.thread } })
+    await control('off')
+    await wait(row, /^$/)
+    await wait(screen, new RegExp(active.thread))
+    await wait(() => pending(controlRoot, active.thread), /^restored$/)
+    await wait(async () => (await records())[0]?.mode ?? '', /^restore$/)
+    const beforeRestoreReloadPid = (await records())[0]?.pid
+    await control('reload')
+    await wait(async () => {
+      const rec = (await records())[0]
+      return rec && rec.pid !== beforeRestoreReloadPid && rec.mode === 'restore' ? String(rec.pid) : ''
+    }, /^\d+$/)
+
+    let restoredLast = ''
+    const restoredPaths = new Set<string>()
+    for (let i = 0; i < 2; i++) {
+      await tmux('send-keys', '-t', pane, 'M-Left')
+      const path = await settled(reloaded.target, restoredLast
+        ? new RegExp('`(' + (restoredLast === '/root/mid' ? '/root/forked' : '/root/mid') + ')`')
+        : /`(\/root\/(?:mid|forked))`/)
+      restoredLast = path
+      restoredPaths.add(path)
+      const expectedId = path === '/root/mid' ? midEntry.id : forkedEntry.id
+      await wait(screen, new RegExp(expectedId))
+      await wait(() => pending(controlRoot, expectedId), /^restored$/)
+      assert.equal(await row(), '')
+    }
+    assert.deepEqual(restoredPaths, new Set(['/root/mid', '/root/forked']))
+    await wait(async () => String((await records()).length), /^0$/)
+    assert.deepEqual(await readdir(join(controlRoot, 'footers')), [])
   } finally {
     await tmux('kill-server').catch(() => {})
     await exec('codex', ['app-server', 'daemon', 'stop'], { env, timeout: 10000 }).catch(() => {})

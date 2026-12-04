@@ -202,18 +202,18 @@ export async function rowWorker(spec: Spec): Promise<number> {
       renderAt = 0
       lastOutputAt = 0
     }
+    const restoreBackups = mode === 'restore' ? await backups(target) : undefined
+    if (restoreBackups !== undefined) pendingCount = restoreBackups.length
+    const saved = restoreBackups ? new Map(restoreBackups.map(backup => [backup.thread, backup.selection])) : undefined
     let refreshedThisStep = false
     const refreshViews = async () => {
-      await views.refresh(mode === 'on' && foldSubagents, mode === 'restore', selected)
+      await views.refresh(mode === 'on' && foldSubagents, mode === 'restore', selected, saved?.keys())
       if (mode === 'on') await footerSettings.preload(views.family().map(view => view.cwd))
       lastViewsRefreshAt = Date.now()
       refreshAt = lastViewsRefreshAt + VIEWS_REFRESH_MS
       refreshedThisStep = true
     }
     if (Date.now() >= refreshAt || Date.now() < lastViewsRefreshAt) await refreshViews()
-    const restoreBackups = mode === 'restore' ? await backups(target) : undefined
-    if (restoreBackups !== undefined) pendingCount = restoreBackups.length
-    const saved = restoreBackups ? new Map(restoreBackups.map(backup => [backup.thread, backup.selection])) : undefined
     // A new root replaces the reader, but earlier footer backups still belong
     // to this TUI. Restore those views too; on-mode readings stay in one family.
     const updateCandidates = () => {
@@ -390,7 +390,10 @@ export async function rowWorker(spec: Spec): Promise<number> {
             footerSettings.reset(); optionsAt = 0; refreshAt = 0; inactive = false; lastReconcileAt = 0
             suppressed.clear(); lastOutputLine = undefined; lastOutputAt = 0; renderAt = 0
             if (!attached) { await output.attach(); attached = true }
-          } else if (attached) { await output.detach(); attached = false; inactive = false; lastReconcileAt = 0; lastOutputLine = undefined; lastOutputAt = 0 }
+          } else {
+            refreshAt = 0
+            if (attached) { await output.detach(); attached = false; inactive = false; lastReconcileAt = 0; lastOutputLine = undefined; lastOutputAt = 0 }
+          }
           await step()
           await save(replyPath(request.id), await state())
         } catch (e) { await save(replyPath(request.id), { ...await state(), failed: (e as Error).message }) }

@@ -47,7 +47,12 @@ Notable changes to this project. The format follows
   `false` (keeping unrelated compressed children unopened) and expand `Views.refresh`
   date discovery to one day before the earliest retained root segment so
   reopening a rotated continuation on a later UTC day recovers earlier-day
-  children and `guardian` reviews while keeping older unrelated archives pruned.
+  children and `guardian` reviews while keeping older unrelated archives pruned,
+  keeps verified in-window children selectable if compressed while another view
+  is displayed under `includeSubagents: false`, narrows the family date window
+  and evicts out-of-window descendants after a full revert before Turn 1, and
+  resolves compressed `.jsonl.zst` pending footer targets (and their compressed
+  ancestors) during `restore` mode without opening unrelated archives.
 - Recovered missing Codex CLI context-compaction tokens by reading cumulative
   `token_usage_record.payload.thread_token_usage` alongside
   `token_count.info.total_token_usage` when `token_count` omits compaction
