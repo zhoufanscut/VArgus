@@ -4,13 +4,15 @@
 // (the hook passes `next(e)` on unchanged and returns what `next` gave).
 //
 // What each count means, against VantageHUD 0.6.0 (src/hud/token-tally.js):
-// - tokens: `input_tokens + output_tokens` of `turn.step` results' usage.
-//   Cache read and cache creation tokens are left out, as VantageHUD's
-//   tokensFromUsage left them out ("`ctx:` is the cache-inclusive gauge");
-//   `input_tokens` is the uncached part alone (ModelUsage), so nothing is
-//   counted twice. One `turn.step` is one request with its settled usage, so
-//   VantageHUD's per-message.id de-duplication and its `~` for unsettled rows
-//   have nothing to do here.
+// - tokens: `input_tokens + cache_creation_input_tokens + output_tokens` of
+//   `turn.step` results' usage. Deliberately departs from VantageHUD 0.6.0's
+//   `tokensFromUsage` by including newly written cache tokens alongside
+//   uncached input and output (matching OpenAI, Gemini and direct Kimi),
+//   while leaving `cache_read_input_tokens` out; `input_tokens` is the part
+//   neither read from nor written to the prompt cache (`ModelUsage`), so
+//   nothing is counted twice. One `turn.step` is one request with its settled
+//   usage, so VantageHUD's per-message.id de-duplication and its `~` for
+//   unsettled rows have nothing to do here.
 // - tools, agents, skills: `tool.call` starts, including a call later refused.
 //   Calls to `Agent` and `Skill` also increment their respective totals.
 //   Counting `agent.spawn` would include agents started by plugins.
@@ -67,6 +69,10 @@ let subagentCounts: Counts = initialCounts()
 
 export function effectiveCounts(values: SessionValues, includeSubagents: boolean): Counts {
   return includeSubagents ? addCounts(values.counts, subagentCounts) : values.counts
+}
+
+function nonnegative(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
 }
 
 function hasCounts(c: Counts): boolean {
@@ -210,7 +216,9 @@ export async function stepDone(
   const usage = r.usage
   if (usage) {
     const target = e.agentId === undefined ? values.counts : subagentCounts
-    target.tokens += usage.input_tokens + usage.output_tokens
+    target.tokens += nonnegative(usage.input_tokens)
+      + nonnegative(usage.cache_creation_input_tokens)
+      + nonnegative(usage.output_tokens)
   }
   const mainResponse = e.agentId === undefined && (usage !== null || r.stopReason !== null)
   if (mainResponse) {

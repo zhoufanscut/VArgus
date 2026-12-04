@@ -129,7 +129,7 @@ reference this checkout, then finish removing those host integrations first.
 | `opus:high` / `carbon:high` / `sol:xhigh` | the model and effort level |
 | `5h:` `7d:` `1mo:` | rate-limit windows with used percent and time until reset. `1mo` is Kimi Code's membership monthly total. |
 | `ctx:` | how full the context window is |
-| `token:` | uncached input plus output tokens (scope varies by host), with the latest prompt's cache-hit share and output speed (`t/s`) in parentheses when available |
+| `token:` | non-cache-read input plus output tokens (includes cache writes in Claude Code and OmO Native; scope varies by host), with the latest prompt's cache-hit share and output speed (`t/s`) in parentheses when available |
 | `session:` | age of the session or active conversation |
 | `🔧` `🤖` `⚡` | tool, agent and skill counts described in the host guides |
 | `repo:` `branch:` | Git or SVN repository and branch. On a detached Git HEAD, the label shows the checkout ref or short commit ID. During a rebase it shows the branch being rebased when available. |

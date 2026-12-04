@@ -8,6 +8,9 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- Include prompt cache-write tokens (`cache_creation_input_tokens` in Claude Code
+  and `cacheWrite` in OmO Native, across both main sessions and subagents) in
+  `token:` while keeping cache reads excluded.
 - Raised the token alert from `4.00M` to `8.00M` (`7,995,000` tokens) by
   default, and from `1.00M` to `2.00M` (`1,995,000` tokens) with
   `includeSubagents: false`.

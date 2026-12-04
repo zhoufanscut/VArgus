@@ -511,7 +511,7 @@ describe('register: the line as the host sets it up', () => {
     await step($, { agentId: 'a1' })
     await $.tool.call({ tool: 'Bash', tool_use_id: 'u1', command: 'ls', agentId: 'a1' } as never)
     const mainOnly = await line(clock, w)
-    expect(mainOnly).toContain('token:3(37.5%) | session:0m')
+    expect(mainOnly).toContain('token:7(37.5%) | session:0m')
     expect(mainOnly).not.toContain('🔧')
 
     // Opening /config copies the shared false choice into the picker.
@@ -526,7 +526,7 @@ describe('register: the line as the host sets it up', () => {
     expect(await $.config.set(setTrue)).toEqual({ value: true })
     expect(file).toBe('{"includeSubagents":true}\n')
     expect(operations).toEqual(['prepare', 'commit'])
-    expect(await line(clock, w)).toContain('token:6(37.5%) | session:0m | 🔧1')
+    expect(await line(clock, w)).toContain('token:14(37.5%) | session:0m | 🔧1')
 
     // Removing the key from vargus.jsonc and reloading/opening /config keeps the saved native true.
     file = '{}\n'

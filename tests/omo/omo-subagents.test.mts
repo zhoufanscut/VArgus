@@ -384,7 +384,7 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
     Buffer.concat([Buffer.from(line1 + '{corrupt-line\n' + line2, 'utf8'), utf8Line.subarray(0, splitAt)]),
   )
 
-  // Grandchild: 200+50 tokens, 1 tool, plus missing child dir for a pending sibling st_00000005.
+  // Grandchild: 350 tokens (200+100+50), 1 tool, plus missing child dir for a pending sibling st_00000005.
   await writeChildJsonl(stateDir, 'st_00000002', '001.jsonl', assistantLine({
     id: 'gc-1', input: 200, output: 50, tools: [{ name: 'grep' }],
   }))
@@ -396,10 +396,10 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
 
   t.mock.method(Date, 'now', () => 0)
 
-  // Poll 1: line1 (120 tok, 2 tools) + line2 (60 tok, 1 new tool after runtimeItemKey dedup) + gc-1 (250 tok, 1 tool).
+  // Poll 1: line1 (220 tok, 2 tools) + line2 (160 tok, 1 new tool after runtimeItemKey dedup) + gc-1 (350 tok, 1 tool).
   // Partial UTF-8 line is held in carry, not parsed yet.
   const snap1 = await reader.refresh(project, 'main-sess', 100_000)
-  assert.equal(snap1.tokens, 120 + 60 + 250)
+  assert.equal(snap1.tokens, 220 + 160 + 350)
   assert.equal(snap1.tools, 2 + 1 + 1)
   assert.deepEqual([...snap1.taskIds].sort(), ['st_00000001', 'st_00000002', 'st_00000005'])
 
@@ -422,17 +422,17 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
 
   // Paused child enforces 1000ms cadence: 100_999 is throttled, 101_000 rescans.
   const throttled = await reader.refresh(project, 'main-sess', 100_999)
-  assert.equal(throttled.tokens, 430)
+  assert.equal(throttled.tokens, 730)
 
   const snap2 = await reader.refresh(project, 'main-sess', 101_000)
-  assert.equal(snap2.tokens, 430 + 35 + 100)
+  assert.equal(snap2.tokens, 730 + 135 + 100 + 200)
   assert.equal(snap2.tools, 4 + 1 + 1)
   assert.deepEqual([...snap2.taskIds].sort(), ['st_00000001', 'st_00000002', 'st_00000005'])
 
   // File shrink resets from offset 0.
   await writeFile(child1File2, assistantLine({ id: 'c1-short', input: 10, output: 5 }))
   const snap3 = await reader.refresh(project, 'main-sess', 102_000)
-  assert.equal(snap3.tokens, 430 + 35 + 15)
+  assert.equal(snap3.tokens, 730 + 135 + 100 + 115)
   assert.equal(snap3.tools, 5)
 
   // Atomic rename (inode change, even with larger or same size) resets from offset 0.
@@ -440,7 +440,7 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
   await writeFile(tmpReplace, assistantLine({ id: 'c1-short', input: 40, output: 10, tools: [{ name: 'bash' }] }))
   await rename(tmpReplace, child1File2)
   const snap4 = await reader.refresh(project, 'main-sess', 103_000)
-  assert.equal(snap4.tokens, 430 + 35 + 50)
+  assert.equal(snap4.tokens, 730 + 135 + 100 + 150)
   assert.equal(snap4.tools, 6)
 
   // Expunging st_00000002 & st_00000005 drops their counts and prunes their caches.
@@ -454,18 +454,18 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
     status: 'completed',
   })
   const snap5 = await reader.refresh(project, 'main-sess', 104_000)
-  assert.equal(snap5.tokens, 180 + 35 + 50)
+  assert.equal(snap5.tokens, 380 + 135 + 100 + 150)
   assert.equal(snap5.tools, 5)
   assert.deepEqual([...snap5.taskIds].sort(), ['st_00000001', 'st_00000002'])
 
   // All tasks are now terminal -> idle 5000ms cadence unless forced (1000ms floor).
   await appendFile(child1File2, assistantLine({ id: 'c1-late', input: 20, output: 5 }))
-  assert.equal((await reader.refresh(project, 'main-sess', 108_999)).tokens, 265)
-  assert.equal((await reader.refresh(project, 'main-sess', 104_999, true)).tokens, 265)
-  assert.equal((await reader.refresh(project, 'main-sess', 105_000, true)).tokens, 290)
+  assert.equal((await reader.refresh(project, 'main-sess', 108_999)).tokens, 765)
+  assert.equal((await reader.refresh(project, 'main-sess', 104_999, true)).tokens, 765)
+  assert.equal((await reader.refresh(project, 'main-sess', 105_000, true)).tokens, 890)
   await appendFile(child1File2, assistantLine({ id: 'c1-idle', input: 10, output: 0 }))
-  assert.equal((await reader.refresh(project, 'main-sess', 109_999)).tokens, 290)
-  assert.equal((await reader.refresh(project, 'main-sess', 110_000)).tokens, 300)
+  assert.equal((await reader.refresh(project, 'main-sess', 109_999)).tokens, 890)
+  assert.equal((await reader.refresh(project, 'main-sess', 110_000)).tokens, 1000)
 
   // Session change resets snapshot and caches cleanly.
   const emptyOther = await reader.refresh(project, 'brand-new-sess', 110_001)
@@ -475,7 +475,7 @@ test('OmoSubagents folds direct child + grandchild + revived runs and reads incr
 
   // Disposal clears snapshot and ignores future refreshes.
   await reader.refresh(project, 'main-sess', 110_002)
-  assert.equal(reader.snapshot.tokens, 300)
+  assert.equal(reader.snapshot.tokens, 1000)
   reader.dispose()
   assert.equal(reader.snapshot.tokens, 0)
   assert.equal((await reader.refresh(project, 'main-sess', 120_000, true)).tokens, 0)
@@ -513,17 +513,17 @@ test('OmoSubagents handles slow-scan 10x holdoff, backward clock steps, cycles, 
   })
   const reader = new OmoSubagents({ env: { HOME: home, OMO_CODING_AGENT_DIR: agentDir }, accountHomeDir: home })
   const first = await reader.refresh(project, 'root-sess', 100_000)
-  assert.equal(first.tokens, 15)
+  assert.equal(first.tokens, 115)
   assert.deepEqual([...first.taskIds].sort(), ['st_0000000a', 'st_0000000b'])
 
   // 600ms scan -> 6000ms holdoff after end (100_000 + 600 + 6000 = 106_600), even when active or forced.
   await appendFile(fileA, assistantLine({ id: 'a2', input: 20, output: 5 }))
-  assert.equal((await reader.refresh(project, 'root-sess', 106_599, true)).tokens, 15)
-  assert.equal((await reader.refresh(project, 'root-sess', 106_600, true)).tokens, 40)
+  assert.equal((await reader.refresh(project, 'root-sess', 106_599, true)).tokens, 115)
+  assert.equal((await reader.refresh(project, 'root-sess', 106_600, true)).tokens, 240)
 
   // Backward clock step must not freeze readings.
   await appendFile(fileA, assistantLine({ id: 'a3', input: 10, output: 0 }))
-  assert.equal((await reader.refresh(project, 'root-sess', 99_999)).tokens, 50)
+  assert.equal((await reader.refresh(project, 'root-sess', 99_999)).tokens, 350)
 
   // Unreadable tasks dir never rejects.
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
@@ -564,7 +564,7 @@ test('OmoSubagents coalesces concurrent refreshes and resets cleanly on cwd chan
     reader.refresh(projA, 's1', 10_000),
     reader.refresh(projA, 's1', 10_000, true),
   ])
-  assert.equal(r1.tokens, 120)
+  assert.equal(r1.tokens, 220)
   assert.equal(r1, r2)
 
   // Concurrent cwd change immediately resets snapshot and resolves to the new cwd's store.
@@ -573,7 +573,7 @@ test('OmoSubagents coalesces concurrent refreshes and resets cleanly on cwd chan
   assert.equal(reader.snapshot.tokens, 0)
   await first
   const bSnap = await second
-  assert.equal(bSnap.tokens, 350)
+  assert.equal(bSnap.tokens, 450)
   assert.deepEqual([...bSnap.taskIds], ['st_00000002'])
 })
 
@@ -615,12 +615,12 @@ test('OmoSubagents matches byParent and byRoot independently and recovers after 
   // Viewing from child-1: matches ONLY via parent_session_id closure (st_00000002 -> st_00000003);
   // excludes parent st_00000001, sibling st_00000004, and orphan st_00000005 (all have root=main).
   const childView = await reader.refresh(project, 'child-1', 10_000)
-  assert.equal(childView.tokens, 150)
+  assert.equal(childView.tokens, 350)
   assert.deepEqual([...childView.taskIds].sort(), ['st_00000002', 'st_00000003'])
 
   // Viewing from main: also admits st_00000005 solely via root_session_id despite missing intermediate parent.
   const mainView = await reader.refresh(project, 'main', 20_000)
-  assert.equal(mainView.tokens, 150 + 900 + 70)
+  assert.equal(mainView.tokens, 350 + 1000 + 170)
   assert.deepEqual([...mainView.taskIds].sort(), [
     'st_00000001', 'st_00000002', 'st_00000003', 'st_00000004', 'st_00000005',
   ])
@@ -644,7 +644,7 @@ test('OmoSubagents matches byParent and byRoot independently and recovers after 
 
     await chmod(taskFile, 0o644)
     const recovered = await transientReader.refresh(project, 'transient-sess', 101_000, true)
-    assert.equal(recovered.tokens, 600)
+    assert.equal(recovered.tokens, 700)
     assert.deepEqual([...recovered.taskIds], ['st_00000006'])
   }
 })
@@ -700,7 +700,7 @@ test('OmoSubagents excludes confirmed pre-launch refused task records while keep
 
   const snap1 = await reader.refresh(project, 'root', 10_000)
   assert.deepEqual([...snap1.taskIds], ['st_00000002'])
-  assert.equal(snap1.tokens, 120)
+  assert.equal(snap1.tokens, 220)
   assert.equal(snap1.tools, 1)
 
   // 3. Controls that actually ran and later errored MUST stay counted along with their work:
@@ -759,7 +759,7 @@ test('OmoSubagents excludes confirmed pre-launch refused task records while keep
     [...snap2.taskIds].sort(),
     ['st_00000002', 'st_00000003', 'st_00000004', 'st_00000005', 'st_00000006', 'st_00000007', 'st_00000008'],
   )
-  assert.equal(snap2.tokens, 120 + 250 + 40)
+  assert.equal(snap2.tokens, 220 + 350 + 140)
   assert.equal(snap2.tools, 2)
 })
 
@@ -976,7 +976,7 @@ test('OmoSubagents excludes admission-exhausted chains, carries refused run fenc
 
   const snap = await reader.refresh(project, 'root', 10_000)
   assert.deepEqual([...snap.taskIds].sort(), ['st_00000002', 'st_00000004', 'st_00000006'])
-  assert.equal(snap.tokens, 120)
+  assert.equal(snap.tokens, 220)
   assert.equal(snap.tools, 1)
   assert.deepEqual([...snap.skills.keys()], ['st_00000004'])
   assert.deepEqual([...snap.skills.get('st_00000004')!], ['kept'])
@@ -1060,7 +1060,7 @@ test('OmoSubagents preserves snapshot identity on unchanged scans', async t => {
   t.mock.method(Date, 'now', () => 0)
   const reader = new OmoSubagents({ env: { HOME: home, OMO_CODING_AGENT_DIR: agentDir }, accountHomeDir: home })
   const snap1 = await reader.refresh(project, 's1', 100_000)
-  assert.equal(snap1.tokens, 120)
+  assert.equal(snap1.tokens, 220)
 
   // Forced rescan with no disk changes returns the exact same snapshot reference.
   const snap2 = await reader.refresh(project, 's1', 102_000, true)
@@ -1099,12 +1099,12 @@ test('OmoSubagents handles multi-chunk (>128 KiB) child JSONL with split UTF-8 a
 
   await appendFile(jsonlPath, Buffer.concat([line1.subarray(65536), line2]))
   const snap2 = await reader.refresh(project, 'root', 12_000, true)
-  assert.equal(snap2.tokens, 420)
+  assert.equal(snap2.tokens, 520)
   assert.deepEqual([...(snap2.skills.get('st_00000002') ?? [])], [skillName])
 
   // Repeat poll contributes exactly once.
   const snap3 = await reader.refresh(project, 'root', 15_000, true)
   assert.equal(snap3, snap2)
-  assert.equal(snap3.tokens, 420)
+  assert.equal(snap3.tokens, 520)
   assert.deepEqual([...(snap3.skills.get('st_00000002') ?? [])], [skillName])
 })

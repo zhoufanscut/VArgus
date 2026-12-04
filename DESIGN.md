@@ -104,8 +104,9 @@ ancestor and is strictly shorter than the home-shortened path. The folded label
 can still exceed the threshold. At 16 columns `~/projects/payments/api` folds.
 The 24-column default keeps that 23-column path intact.
 
-The [token fragment](src/render/fragments/tokens.ts) keeps the session's token
-total and appends a `detail` parenthesized suffix with the latest request's
+The [token fragment](src/render/fragments/tokens.ts) keeps the session's non-cache-read
+prompt input plus output total (including `cache_creation_input_tokens` in Claude Code
+and `cacheWrite` in OmO Native) and appends a `detail` parenthesized suffix with the latest request's
 cache-read share of prompt input and its output speed (`t/s`), separated by `, `
 when both are present.
 Cache-hit share rounds to one decimal place with trailing zeros omitted, and a
@@ -768,7 +769,10 @@ subscriptions. Other native widgets and dialogs still belong to OmO.
 
 [History reducers](src/hosts/omo/collect.ts) fold persisted main-session
 assistant entries across branches and compaction history. Tokens sum
-uncached input and output. The latest assistant request supplies cache reads
+uncached input, cache writes (`cacheWrite`) and output across both main sessions
+and child JSONLs (excluding `cacheRead` and embedded tool-result usage), matching
+OpenAI, Gemini and direct Kimi non-cache-read prompt accounting. The latest
+assistant request supplies cache reads
 divided by the sum of input, cache reads and cache writes. Removing an observed
 edit copy also removes its cache reading. For output decode speed (`t/s`),
 [registration](src/hosts/omo/register.ts) observes live `message_start`,
@@ -1079,7 +1083,10 @@ state shapes. [Mod reference](https://code.claude.com/docs/en/plugins/mods/refer
 ### Data sources
 
 - [Session collector](src/hosts/claude/collect/session.ts) sums uncached
-  input plus output from `turn.step` usage and counts `tool.call` starts (with
+  input, cache writes (`cache_creation_input_tokens`) and output from `turn.step`
+  usage (deliberately departing from VantageHUD 0.6.0's cache-creation exclusion
+  so newly cached prompt input counts alongside uncached input, matching OpenAI,
+  Gemini and direct Kimi, while keeping `cache_read_input_tokens` excluded) and counts `tool.call` starts (with
   `Agent` and `Skill` also incrementing their own totals), storing main-loop
   (`e.agentId` absent) and in-process subagent (`e.agentId` present) counts
   separately in memory and in `$.state` (top-level main fields plus optional

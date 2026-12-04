@@ -124,9 +124,9 @@ Removal touches only the owned loader.
 On a detached Git HEAD, the branch label shows the checkout ref or short commit ID.
 During a rebase it shows the branch being rebased when available.
 
-Main-session tokens count persisted assistant input plus output across the whole
-session history, including earlier branches and compaction history. Cache reads,
-cache writes and embedded tool-result usage are excluded. Native assistant edits made
+Main-session tokens count persisted assistant input, cache writes and output across the whole
+session history, including earlier branches and compaction history. Cache reads
+and embedded tool-result usage are excluded. Native assistant edits made
 while this extension is loaded are recorded as non-billable copies, so editing a
 response does not increase its token total. OmO does not persist edit provenance
 itself: copies made before installation or through another client without VArgus

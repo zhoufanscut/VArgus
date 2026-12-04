@@ -1443,3 +1443,137 @@ test('OmO real Git integration skips forced VCS scans on read/grep, refreshes on
     h.event('session_shutdown')
   }
 })
+
+test('OmO includes cacheWrite across main session and subagent JSONLs while keeping cacheRead excluded', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-entry-cache-write-'))
+  const home = join(dir, 'home')
+  const agentDir = join(dir, 'agent')
+  const project = join(dir, 'project')
+  const savedHome = process.env.HOME
+  const savedAgentDir = process.env.OMO_CODING_AGENT_DIR
+  const savedNoColor = process.env.NO_COLOR
+  const hadHome = 'HOME' in process.env
+  const hadAgentDir = 'OMO_CODING_AGENT_DIR' in process.env
+  const hadNoColor = 'NO_COLOR' in process.env
+  t.after(async () => {
+    if (hadHome) process.env.HOME = savedHome
+    else delete process.env.HOME
+    if (hadAgentDir) process.env.OMO_CODING_AGENT_DIR = savedAgentDir
+    else delete process.env.OMO_CODING_AGENT_DIR
+    if (hadNoColor) process.env.NO_COLOR = savedNoColor
+    else delete process.env.NO_COLOR
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await mkdir(home, { recursive: true })
+  await mkdir(project, { recursive: true })
+  process.env.HOME = home
+  process.env.OMO_CODING_AGENT_DIR = agentDir
+  process.env.NO_COLOR = '1'
+
+  const stateDir = join(agentDir, 'projects', projectStateKey(project), 'senpi-task')
+  await mkdir(join(stateDir, 'tasks'), { recursive: true })
+  await mkdir(join(stateDir, 'children', 'st_00000001', 'sessions', 'st_00000001'), { recursive: true })
+  await writeFile(join(stateDir, 'tasks', 'st_00000001.json'), JSON.stringify({
+    task_id: 'st_00000001',
+    parent_session_id: 'sess-cw',
+    root_session_id: 'sess-cw',
+    child_session_id: 'sess-child-cw',
+    status: 'completed',
+  }))
+  await writeFile(
+    join(stateDir, 'children', 'st_00000001', 'sessions', 'st_00000001', '001.jsonl'),
+    JSON.stringify({
+      id: 'c1', type: 'message', timestamp: '',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'tc1', name: 'read', arguments: {} }],
+        usage: { input: 42, output: 8_086, cacheRead: 10_000, cacheWrite: 54_136 },
+      },
+    }) + '\n',
+  )
+
+  const entries: SessionEntry[] = [
+    { id: 'settings', type: 'custom', timestamp: '', customType: 'vargus-settings',
+      data: { enabled: true, options: { repo: false, branch: false, status: false, rateLimits: false } } },
+    { id: 'm1', type: 'message', timestamp: '', message: {
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: 'mt1', name: 'task', arguments: {} }],
+      usage: { input: 4, output: 137, cacheRead: 100, cacheWrite: 31_995 },
+    } },
+    { id: 'r1', type: 'message', timestamp: '', message: {
+      role: 'toolResult', toolCallId: 'mt1', toolName: 'task',
+      details: { mode: 'spawn', task_id: 'st_00000001', status: 'completed' },
+    } },
+  ]
+  const memo = new Map<object, { state: unknown; through: number }>()
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void>()
+  type Context = Parameters<Parameters<OmoApi['on']>[1]>[1]
+  let command: Parameters<OmoApi['registerCommand']>[1] | undefined
+  let row: { render(width: number): string[]; invalidate(): void } | undefined
+  let onRender: (() => void) | undefined
+  const ctx: Context = {
+    modelRegistry: { getProviderAuth: async () => undefined },
+    mode: 'tui', cwd: project, model: { id: 'claude-opus-5-5', provider: 'anthropic' }, thinkingLevel: 'high',
+    getContextUsage: () => ({ tokens: 32_099, contextWindow: 200_000, percent: 16 }),
+    sessionManager: {
+      getSessionId: () => 'sess-cw',
+      getEntry: id => entries.find(entry => entry.id === id),
+      getHeader: () => ({ timestamp: '2026-11-14T00:00:00Z' }),
+      reduceHistory<S>(reducer: HistoryReducer<S>): S {
+        const previous = memo.get(reducer)
+        let state = previous ? previous.state as S : reducer.initial()
+        for (let i = previous?.through ?? 0; i < entries.length; i++) {
+          state = reducer.add(state, entries[i]!)
+        }
+        memo.set(reducer, { state, through: entries.length })
+        return state
+      },
+    },
+    ui: {
+      setFooter() {},
+      setWidget(_key, factory) { row = factory?.({ requestRender() { onRender?.() } }) },
+      notify() {},
+    },
+  }
+  const api: OmoApi = {
+    on(name, handler) { handlers.set(name, handler); return () => handlers.delete(name) },
+    getSubscriptionLimits: () => [],
+    onSubscriptionLimits: () => () => {},
+    appendEntry(customType, data) {
+      entries.push({ id: String(entries.length), type: 'custom', timestamp: '', customType, data })
+    },
+    registerCommand(_name, value) { command = value },
+  }
+
+  const lineText = () => row?.render(200).join('') ?? ''
+  const waitForLine = (pattern: RegExp) => new Promise<string>((resolveWait, rejectWait) => {
+    const check = () => {
+      const current = lineText()
+      if (pattern.test(current)) {
+        clearTimeout(timeout)
+        onRender = undefined
+        resolveWait(current)
+      }
+    }
+    const timeout = setTimeout(() => {
+      onRender = undefined
+      rejectWait(new Error(`Timed out waiting for ${pattern}; got: ${lineText()}`))
+    }, 3000)
+    onRender = check
+    check()
+  })
+
+  vargus(api, {})
+  handlers.get('session_start')?.({}, ctx)
+  try {
+    // Main (4 + 31,995 + 137 = 32,136) + child (42 + 54,136 + 8,086 = 62,264) = 94,400 -> 94.4k(0.3%).
+    await waitForLine(/token:94\.4k\(0\.3%\)/)
+
+    // Toggling includeSubagents off shows main-only tokens (32,136 -> 32.1k(0.3%)).
+    await command!.handler('config {"includeSubagents":false}', ctx)
+    assert.match(lineText(), /token:32\.1k\(0\.3%\)/)
+  } finally {
+    handlers.get('session_shutdown')?.({}, ctx)
+  }
+})

@@ -280,9 +280,11 @@ export function foldOmoEntry(state: OmoHistory, entry: OmoEntryInput, fallbackId
   if (!message) return state
   if (message.role === 'assistant') {
     const usage = record(message.usage)
-    // input is already separate from cacheRead/cacheWrite. Tool-result usage
+    // input is already separate from cacheRead/cacheWrite; include cacheWrite
+    // (newly cached prompt input) and exclude cacheRead. Tool-result usage
     // belongs to nested work and is deliberately excluded.
     const tokens = (nonnegative(usage?.input) ? usage.input : 0)
+      + (nonnegative(usage?.cacheWrite) ? usage.cacheWrite : 0)
       + (nonnegative(usage?.output) ? usage.output : 0)
     if (id === undefined || !state.edits.has(id)) {
       const reading: AssistantUsage = {

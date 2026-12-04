@@ -251,7 +251,7 @@ directly after the model name when effort is absent or hidden.
 Claude's token total and tool, agent and skill counts cover the main
 conversation and in-process subagents by default (`includeSubagents: true`)
 since the mod first loaded, or since the last `/clear` or in-session resume.
-Cache reads and writes are excluded. Set `includeSubagents: false` (**Include
+Tokens sum uncached input, cache writes and output; cache reads are excluded. Set `includeSubagents: false` (**Include
 subagents** in `/config`) to restrict those totals to the main conversation
 only, reflecting already-recorded session activity immediately. The cache-hit
 percentage and output decode speed (`t/s`) in parentheses always follow the

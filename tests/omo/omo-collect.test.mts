@@ -54,10 +54,10 @@ function host(entries: SessionEntry[] = []) {
   return { ctx, entries, folded: () => folded }
 }
 
-test('main assistant input plus output excludes cache buckets and nested tool usage', () => {
+test('main assistant counts input, cacheWrite and output while excluding cacheRead and nested tool usage', () => {
   const h = host([assistant('a'), result('r', 'nested', 'task'), assistant('b', [], 20, 3)])
   const v = collectOmo(h.ctx, [], '/home/u', now)
-  assert.equal(v.session.counts.tokens, 35)
+  assert.equal(v.session.counts.tokens, 135)
   assert.equal(v.session.model, 'gpt-6.1-sol')
   assert.equal(v.session.effort, 'high')
   assert.equal(v.session.defaultEffort, undefined)
@@ -81,9 +81,9 @@ test('stable reducer consumes only appended entries and resume reconstructs all 
   h.entries.push(assistant('branch-b', [], 5, 1))
   const current = collectOmo(h.ctx, [], undefined, now)
   assert.equal(h.folded(), 3)
-  assert.equal(current.session.counts.tokens, 18)
-  assert.equal(first.session.counts.tokens, 12)
-  assert.equal(collectOmo(host([...h.entries]).ctx, [], undefined, now).session.counts.tokens, 18)
+  assert.equal(current.session.counts.tokens, 118)
+  assert.equal(first.session.counts.tokens, 62)
+  assert.equal(collectOmo(host([...h.entries]).ctx, [], undefined, now).session.counts.tokens, 118)
   assert.equal(collectOmo(host().ctx, [], undefined, now).session.counts.tokens, 0)
 })
 
@@ -93,7 +93,7 @@ test('tool counts use persisted main calls and deduplicate entries and runtime c
   h.entries.push(result('nested', 'same/1', 'read', { nestedCalls: [{ name: 'bash' }], toolCallCount: 100 }))
   const v = collectOmo(h.ctx, [], undefined, now)
   assert.equal(v.session.counts.tools, 3)
-  assert.equal(v.session.counts.tokens, 24)
+  assert.equal(v.session.counts.tokens, 124)
   assert.equal(v.session.counts.agents, 0)
 })
 
@@ -124,7 +124,7 @@ test('agent counts use distinct task IDs from accepted spawns', () => {
     message('dag', { role: 'custom', customType: 'omo-senpi.dag-run', details: { runId: 'run-1', status: 'paused' } }),
   ])
   const counts = collectOmo(h.ctx, [], undefined, now).session.counts
-  assert.deepEqual(counts, { tokens: 12, tools: 1, agents: 2, skills: 0 })
+  assert.deepEqual(counts, { tokens: 62, tools: 1, agents: 2, skills: 0 })
 })
 
 test('settings restore disabled state and full options across reload and malformed records', () => {
@@ -218,15 +218,23 @@ test('quota windows follow the selected provider across subscription and API mod
   assert.deepEqual(collectOmo({ ...ctx, model: undefined }, accounts, undefined, now).limits, [])
 })
 
-test('malformed persisted message data is ignored at the host boundary', () => {
+test('malformed persisted message data is ignored at the host boundary and cacheWrite-only turns still count', () => {
   const h = host([
     message('null', null), message('array', []),
-    message('bad', { role: 'assistant', usage: { input: NaN, output: -1 }, content: [null, {}] }),
+    message('bad', { role: 'assistant', usage: { input: NaN, output: -1, cacheWrite: -5 }, content: [null, {}] }),
+    message('bad-inf', { role: 'assistant', usage: { input: 0, output: 0, cacheWrite: Number.POSITIVE_INFINITY }, content: [] }),
   ])
   assert.deepEqual(collectOmo(h.ctx, [], undefined, now).session.counts, {
     tokens: 0, tools: 0, agents: 0, skills: 0,
   })
   assert.equal(h.ctx.sessionManager.reduceHistory(omoHistoryReducer).counts.tokens, 0)
+
+  const cacheOnly = host([
+    message('cw', { role: 'assistant', content: [], usage: { input: 0, output: 0, cacheRead: 100, cacheWrite: 500 } }),
+  ])
+  const v = collectOmo(cacheOnly.ctx, [], undefined, now)
+  assert.equal(v.session.counts.tokens, 500)
+  assert.equal(v.session.cacheHitPercent, 100 * 100 / 600)
 })
 
 test('foldOmoEntry counts id-less JSONL entries separately and collectOmoAgents exposes memoized agents', () => {
@@ -354,7 +362,7 @@ test('explicitly resolved task skills attribute to accepted children, exclude mi
     }),
   ])
   assert.deepEqual(collectOmo(single.ctx, [], undefined, now).session.counts, {
-    tokens: 12, tools: 1, agents: 1, skills: 0,
+    tokens: 62, tools: 1, agents: 1, skills: 0,
   })
   const singleSkills = collectOmoSubagentSkills(single.ctx)
   assert.deepEqual([...singleSkills.keys()], ['st_00000001'])
