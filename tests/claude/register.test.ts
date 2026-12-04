@@ -535,7 +535,7 @@ describe('register: the line as the host sets it up', () => {
     expect(row.value).toBe(true)
   })
 
-  test('token alert threshold flips from 4M (default) to 1M when includeSubagents is disabled', NO_VCS, async ($, on) => {
+  test('token alert threshold flips from 8M (default) to 2M when includeSubagents is disabled', NO_VCS, async ($, on) => {
     const { clock, w, rows, state, command } = sharedPicker($, on)
     const provider = { plugin: 'vargus@vargus', tier: 'user' } as const
     rows.push({
@@ -547,32 +547,32 @@ describe('register: the line as the host sets it up', () => {
       theme.paint('label', 'token:') + theme.paint(tone, value)
 
     await $.session.start(start)
-    w.stepUsage = { input_tokens: 1_500_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
+    w.stepUsage = { input_tokens: 2_500_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
     await step($)
-    expect(await line(clock, w)).toContain(tokenText('calm', '1.50M'))
+    expect(await line(clock, w)).toContain(tokenText('calm', '2.50M'))
 
-    // Disabling includeSubagents narrows the alert threshold to 1.00M (999,950) immediately.
+    // Disabling includeSubagents narrows the alert threshold to 2.00M (1,995,000) immediately.
     state.file = '{"includeSubagents":false}\n'
     await command('reload-plugins')
-    expect(await line(clock, w)).toContain(tokenText('alert', '1.50M'))
+    expect(await line(clock, w)).toContain(tokenText('alert', '2.50M'))
 
-    // Re-enabling includeSubagents restores the 4.00M (3,995,000) alert threshold.
+    // Re-enabling includeSubagents restores the 8.00M (7,995,000) alert threshold.
     state.file = '{"includeSubagents":true}\n'
     await command('reload-plugins')
-    expect(await line(clock, w)).toContain(tokenText('calm', '1.50M'))
+    expect(await line(clock, w)).toContain(tokenText('calm', '2.50M'))
 
-    w.stepUsage = { input_tokens: 2_494_999, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
+    w.stepUsage = { input_tokens: 5_494_999, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
     await step($, { agentId: 'a1' })
-    expect(await line(clock, w)).toContain(tokenText('calm', '3.99M'))
+    expect(await line(clock, w)).toContain(tokenText('calm', '7.99M'))
 
     w.stepUsage = { input_tokens: 1, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
     await step($, { agentId: 'a1' })
-    expect(await line(clock, w)).toContain(tokenText('alert', '4.00M'))
+    expect(await line(clock, w)).toContain(tokenText('alert', '8.00M'))
 
-    // Disabling includeSubagents returns to main-only counts and the 1.00M alert threshold.
+    // Disabling includeSubagents returns to main-only counts and the 2.00M alert threshold.
     state.file = '{"includeSubagents":false}\n'
     await command('reload-plugins')
-    expect(await line(clock, w)).toContain(tokenText('alert', '1.50M'))
+    expect(await line(clock, w)).toContain(tokenText('alert', '2.50M'))
   })
 
   test('vargus.jsonc creation, equal-length edits, invalid JSONC and deletion apply on the next 1s tick without touching picker until /config', NO_VCS, async ($, on) => {

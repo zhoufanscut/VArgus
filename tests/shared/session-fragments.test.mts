@@ -129,35 +129,38 @@ describe('context', () => {
 describe('tokens', () => {
   test('raw under 1k, k to one decimal, M from 999,950', () => {
     assert.deepEqual(
-      [0, 999, 1000, 69_500, 999_949, 999_950, 3_994_999, 3_995_000, 12_345_678].map(formatTokenCount),
-      ['0', '999', '1.0k', '69.5k', '999.9k', '1.00M', '3.99M', '4.00M', '12.35M'],
+      [0, 999, 1000, 69_500, 999_949, 999_950, 1_994_999, 1_995_000, 3_994_999, 3_995_000, 7_994_999, 7_995_000, 12_345_678].map(formatTokenCount),
+      ['0', '999', '1.0k', '69.5k', '999.9k', '1.00M', '1.99M', '2.00M', '3.99M', '4.00M', '7.99M', '8.00M', '12.35M'],
     )
   })
 
-  test('token count alerts at 4.00M (3,995,000) by default and 1.00M (999,950) with includeSubagents: false; hidden at zero', () => {
-    // Default (includeSubagents: true) keeps the k/M format switch at 999,950 while alerting at 4.00M (3,995,000).
+  test('token count alerts at 8.00M (7,995,000) by default and 2.00M (1,995,000) with includeSubagents: false; hidden at zero', () => {
+    // Default (includeSubagents: true) keeps the k/M format switch at 999,950 while alerting at 8.00M (7,995,000).
     assert.equal(tokens(input({ counts: counts({ tokens: 69_500 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '69.5k'))
     assert.equal(tokens(input({ counts: counts({ tokens: 999_949 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '999.9k'))
     assert.equal(tokens(input({ counts: counts({ tokens: 999_950 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '1.00M'))
     assert.equal(tokens(input({ counts: counts({ tokens: 1_500_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '1.50M'))
-    assert.equal(tokens(input({ counts: counts({ tokens: 3_994_999 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '3.99M'))
-    assert.equal(tokens(input({ counts: counts({ tokens: 3_995_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(alert, '4.00M'))
-    assert.equal(tokens(input({ counts: counts({ tokens: 4_500_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(alert, '4.50M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 4_500_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '4.50M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 6_500_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '6.50M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 7_994_999 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(calm, '7.99M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 7_995_000 }) }, {}, { color: true })), t.paint('label', 'token:') + t.paint(alert, '8.00M'))
     assert.equal(
-      tokens(input({ counts: counts({ tokens: 3_994_999 }), cacheHitPercent: 95, tokensPerSecond: 48 }, {}, { color: true })),
-      t.paint('label', 'token:') + t.paint(calm, '3.99M') + t.paint('detail', '(95%, 48t/s)'),
+      tokens(input({ counts: counts({ tokens: 7_994_999 }), cacheHitPercent: 95, tokensPerSecond: 48 }, {}, { color: true })),
+      t.paint('label', 'token:') + t.paint(calm, '7.99M') + t.paint('detail', '(95%, 48t/s)'),
     )
     assert.equal(
-      tokens(input({ counts: counts({ tokens: 3_995_000 }), cacheHitPercent: 95, tokensPerSecond: 48 }, {}, { color: true })),
-      t.paint('label', 'token:') + t.paint(alert, '4.00M') + t.paint('detail', '(95%, 48t/s)'),
+      tokens(input({ counts: counts({ tokens: 7_995_000 }), cacheHitPercent: 95, tokensPerSecond: 48 }, {}, { color: true })),
+      t.paint('label', 'token:') + t.paint(alert, '8.00M') + t.paint('detail', '(95%, 48t/s)'),
     )
     assert.equal(tokens(input({}, {}, { color: true })), null)
 
-    // Opt-out (includeSubagents: false) alerts at 1.00M (999,950).
+    // Opt-out (includeSubagents: false) alerts at 2.00M (1,995,000).
     assert.equal(tokens(input({ counts: counts({ tokens: 69_500 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(calm, '69.5k'))
     assert.equal(tokens(input({ counts: counts({ tokens: 999_949 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(calm, '999.9k'))
-    assert.equal(tokens(input({ counts: counts({ tokens: 999_950 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(alert, '1.00M'))
-    assert.equal(tokens(input({ counts: counts({ tokens: 1_500_000 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(alert, '1.50M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 999_950 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(calm, '1.00M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 1_500_000 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(calm, '1.50M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 1_994_999 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(calm, '1.99M'))
+    assert.equal(tokens(input({ counts: counts({ tokens: 1_995_000 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(alert, '2.00M'))
     assert.equal(tokens(input({ counts: counts({ tokens: 3_994_999 }) }, { includeSubagents: false }, { color: true })), t.paint('label', 'token:') + t.paint(alert, '3.99M'))
     assert.equal(tokens(input({}, { includeSubagents: false }, { color: true })), null)
   })

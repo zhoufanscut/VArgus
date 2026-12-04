@@ -6,6 +6,12 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the token alert from `4.00M` to `8.00M` (`7,995,000` tokens) by
+  default, and from `1.00M` to `2.00M` (`1,995,000` tokens) with
+  `includeSubagents: false`.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

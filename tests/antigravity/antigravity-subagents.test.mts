@@ -921,7 +921,7 @@ test('Antigravity includeSubagents resolves isolated worktree and multi-root chi
 })
 
 
-test('Antigravity token alert threshold switches from 4M (default) to 1M (includeSubagents: false) without row-cache bleed', async () => {
+test('Antigravity token alert threshold switches from 8M (default) to 2M (includeSubagents: false) without row-cache bleed', async () => {
   const root = await mkdtemp(join(tmpdir(), 'vargus-agy-token-alert-'))
   try {
     const home = join(root, 'home')
@@ -932,7 +932,7 @@ test('Antigravity token alert threshold switches from 4M (default) to 1M (includ
     const transcriptPath = join(convDir, 'transcript.jsonl')
     await writeFile(transcriptPath, [
       JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-24T00:00:00Z' }),
-      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:01Z', input_tokens: 1_500_000, output_tokens: 0 }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:01Z', input_tokens: 2_500_000, output_tokens: 0 }),
     ].join('\n') + '\n')
 
     const colored = makeTheme('agy-tokyonight', false)
@@ -942,12 +942,12 @@ test('Antigravity token alert threshold switches from 4M (default) to 1M (includ
     const subCalmRow = await renderAntigravityStatusLine(payload, {
       home, appDataDir, cacheDir, noColor: false, isWsl: false, givenOptions: baseOpts,
     })
-    assert.equal(subCalmRow, '  ' + colored.paint('label', 'token:') + colored.paint('calm', '1.50M'))
+    assert.equal(subCalmRow, '  ' + colored.paint('label', 'token:') + colored.paint('calm', '2.50M'))
 
     const mainRow = await renderAntigravityStatusLine(payload, {
       home, appDataDir, cacheDir, noColor: false, isWsl: false, givenOptions: { ...baseOpts, includeSubagents: false },
     })
-    assert.equal(mainRow, '  ' + colored.paint('label', 'token:') + colored.paint('alert', '1.50M'))
+    assert.equal(mainRow, '  ' + colored.paint('label', 'token:') + colored.paint('alert', '2.50M'))
 
     // Corrupt the transcript cache and force an incremental read failure: each mode must
     // fall back to its own cached row (calm vs alert) without row-cache bleed.
@@ -965,15 +965,15 @@ test('Antigravity token alert threshold switches from 4M (default) to 1M (includ
     })
     assert.equal(mainStaleRow, mainRow + staleSuffix)
 
-    // Restore the valid transcript cache and check the exact 3,994,999 -> 3,995,000 flip.
+    // Restore the valid transcript cache and check the exact 7,994,999 -> 7,995,000 flip.
     await writeFile(transcriptCache, savedTranscriptCache)
     await appendFile(transcriptPath, JSON.stringify({
-      step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:02Z', input_tokens: 2_494_999, output_tokens: 0,
+      step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:02Z', input_tokens: 5_494_999, output_tokens: 0,
     }) + '\n')
     const subBorderCalmRow = await renderAntigravityStatusLine(payload, {
       home, appDataDir, cacheDir, noColor: false, isWsl: false, givenOptions: baseOpts,
     })
-    assert.equal(subBorderCalmRow, '  ' + colored.paint('label', 'token:') + colored.paint('calm', '3.99M'))
+    assert.equal(subBorderCalmRow, '  ' + colored.paint('label', 'token:') + colored.paint('calm', '7.99M'))
 
     await appendFile(transcriptPath, JSON.stringify({
       step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-11-24T00:00:03Z', input_tokens: 1, output_tokens: 0,
@@ -981,7 +981,7 @@ test('Antigravity token alert threshold switches from 4M (default) to 1M (includ
     const subAlertRow = await renderAntigravityStatusLine(payload, {
       home, appDataDir, cacheDir, noColor: false, isWsl: false, givenOptions: baseOpts,
     })
-    assert.equal(subAlertRow, '  ' + colored.paint('label', 'token:') + colored.paint('alert', '4.00M'))
+    assert.equal(subAlertRow, '  ' + colored.paint('label', 'token:') + colored.paint('alert', '8.00M'))
   } finally {
     await rm(root, { recursive: true, force: true })
   }

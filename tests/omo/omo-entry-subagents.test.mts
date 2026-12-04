@@ -1087,7 +1087,7 @@ test('OmO reconciles queued pending receipts against store refusals, excludes ad
 })
 
 
-test('OmO token alert threshold switches from 4M (default) to 1M when toggling includeSubagents', async () => {
+test('OmO token alert threshold switches from 8M (default) to 2M when toggling includeSubagents', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vargus-omo-token-alert-'))
   const savedNoColor = process.env.NO_COLOR
   const savedAgentDir = process.env.OMO_CODING_AGENT_DIR
@@ -1099,7 +1099,7 @@ test('OmO token alert threshold switches from 4M (default) to 1M when toggling i
     process.env.OMO_CODING_AGENT_DIR = join(dir, 'agent')
     h.append({
       id: 'm1', type: 'message', timestamp: '2026-11-24T00:00:01Z',
-      message: { role: 'assistant', usage: { input: 1_500_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      message: { role: 'assistant', usage: { input: 2_500_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
     h.load()
     h.event('session_start')
@@ -1108,33 +1108,33 @@ test('OmO token alert threshold switches from 4M (default) to 1M when toggling i
     const tokenText = (tone: 'calm' | 'alert', value: string) =>
       colored.paint('label', 'token:') + colored.paint(tone, value)
 
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '1.50M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '2.50M')))
 
     await h.command('config {"includeSubagents":false}')
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '1.50M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '2.50M')))
 
     await h.command('config {"includeSubagents":true}')
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '1.50M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '2.50M')))
 
     h.append({
       id: 'm2', type: 'message', timestamp: '2026-11-24T00:00:02Z',
-      message: { role: 'assistant', usage: { input: 2_494_999, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      message: { role: 'assistant', usage: { input: 5_494_999, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
     h.event('message_end', { message: { role: 'assistant' } })
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '3.99M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '7.99M')))
 
     await h.command('config {"includeSubagents":false}')
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '3.99M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '7.99M')))
 
     await h.command('config {"includeSubagents":true}')
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '3.99M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('calm', '7.99M')))
 
     h.append({
       id: 'm3', type: 'message', timestamp: '2026-11-24T00:00:03Z',
       message: { role: 'assistant', usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 } },
     })
     h.event('message_end', { message: { role: 'assistant' } })
-    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '4.00M')))
+    assert.ok((h.row?.render(200).join('') ?? '').includes(tokenText('alert', '8.00M')))
   } finally {
     h.event('session_shutdown')
     if (savedNoColor === undefined) delete process.env.NO_COLOR

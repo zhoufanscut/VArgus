@@ -5,13 +5,15 @@ import type { Fragment } from '../../core/types.ts'
 // (DESIGN, "Fragments").
 
 // Raw under 1k, one decimal of k under 1M, two decimals of M beyond. The k/M
-// switch (and `includeSubagents: false` calm -> alert flip) is at
-// 999,950, where one decimal of k would round to `1000.0k` and switches to
-// `1.00M` (VantageHUD's formatTokenCount).
+// switch is at 999,950, where one decimal of k would round to `1000.0k` and
+// switches to `1.00M` (VantageHUD's formatTokenCount).
 const MILLION_THRESHOLD = 999_950
+// Main-only mode (`includeSubagents: false`) flips calm -> alert at 1,995,000,
+// where two-decimal M rounds from `1.99M` to `2.00M`.
+const MAIN_ALERT_THRESHOLD = 1_995_000
 // Default mode (`includeSubagents: true`) expands the calm -> alert flip to
-// 3,995,000, where two-decimal M rounds from `3.99M` to `4.00M`.
-const SUBAGENT_ALERT_THRESHOLD = 3_995_000
+// 7,995,000, where two-decimal M rounds from `7.99M` to `8.00M`.
+const SUBAGENT_ALERT_THRESHOLD = 7_995_000
 
 export function formatTokenCount(tokens: number): string {
   if (tokens < 1000) return `${tokens}`
@@ -40,6 +42,6 @@ export const tokens: Fragment = ({ v, o, l, t }) => {
   const rate = v.session.tokensPerSecond === undefined ? null : formatTokenRate(v.session.tokensPerSecond)
   if (rate !== null) details.push(`${rate}${l.tokensPerSecond}`)
   const suffix = details.length ? t.paint('detail', `(${details.join(', ')})`) : ''
-  const alertThreshold = o.includeSubagents ? SUBAGENT_ALERT_THRESHOLD : MILLION_THRESHOLD
+  const alertThreshold = o.includeSubagents ? SUBAGENT_ALERT_THRESHOLD : MAIN_ALERT_THRESHOLD
   return t.paint('label', `${l.tokens}:`) + t.paint(total >= alertThreshold ? 'alert' : 'calm', formatTokenCount(total)) + suffix
 }

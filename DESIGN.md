@@ -344,9 +344,9 @@ Element-to-token mappings follow the [visual grammar](#visual-grammar).
 Readings with a threshold use two flat tiers (`calm` / `alert`):
 
 - `ctx` and rate-limit percentages flip at 80%.
-- `tokens` flips at `4.00M` (3,995,000 tokens, matching two-decimal `M` rounding
-  from `3.99M` to `4.00M`) by default (`includeSubagents: true`) and at `1.00M`
-  (999,950 tokens, matching its `k`/`M` switch) when `includeSubagents` is `false`.
+- `tokens` flips at `8.00M` (7,995,000 tokens, matching two-decimal `M` rounding
+  from `7.99M` to `8.00M`) by default (`includeSubagents: true`) and at `2.00M`
+  (1,995,000 tokens, rounding from `1.99M`) when `includeSubagents` is `false`.
 - `session` age flips at 12 hours.
 - Effort uses `calm` at or above the model's default and `alert` below it. An
   absent default uses `high`. An exact match to the baseline is `calm` even for
