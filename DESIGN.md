@@ -989,9 +989,9 @@ the displayed five-hour and weekly windows.
 [Transcript lookup](src/hosts/antigravity/transcript.ts) scopes supplied paths
 to a normalized `brain/<id>` segment and has a CLI-directory fallback for
 paths reported under the IDE directory. Replay tracks a byte
-offset (cache version 5) together with a normalized workspace/skill-context
+offset (cache version 6) together with a normalized workspace/skill-context
 fingerprint (`skillContextKey`), advancing through complete newline-delimited
-records across chunks with buffered partial-line carry, upgrading older v3/v4
+records across chunks with buffered partial-line carry, upgrading older v3/v4/v5
 caches on read and replaying when
 evaluated under a different workspace so a child transcript cached under one
 workspace cannot poison another while preserving `epoch` when underlying bytes
@@ -1000,11 +1000,25 @@ shrinks or the first-line or trailing digest changes, dropping any rewound
 subagent links alongside counts.
 Session age, uncached tokens and call counts come from the active log.
 Context's input tokens measure the live window. Skill counts require known
-skill roots and deduplicate within a turn.
+skill roots and deduplicate within a turn. A 2026-12-04 audit of 283 local
+transcripts established that discarded `PLANNER_RESPONSE` attempts carry
+`status: "ERROR"` alongside billed `input_tokens`/`output_tokens` and unexecuted
+`tool_calls`, while API retry notices emit `ERROR_MESSAGE` steps (including
+mid-batch). `PLANNER_RESPONSE` steps with `status: "ERROR"` still count billed
+tokens, skip `tool_calls` (so discarded tools, mutating-tool counts, agents and
+skills are untouched and `seenSkills` is not polluted), clear pending
+tool/subagent-batch state, set `awaitingModel` for retries, leave `lastPlanner`
+and `plannerStepsSeen` untouched (preserving prior `t/s`), and set
+`unboundedTrailingStep` when following an earlier planner step. `ERROR_MESSAGE`
+steps leave `pendingTools` and `batchHasSubagentSpawn` intact (preventing
+mid-batch error notices from consuming a pending tool slot or dropping an
+`invoke_subagent` `GENERIC` receipt), set `awaitingModel` when `pendingTools`
+is zero, and set `unboundedTrailingStep` while clearing
+`firstToolAfterPlannerCreatedAt` when following a planner step.
 
 [transcript.ts](src/hosts/antigravity/transcript.ts) tracks `invoke_subagent`
 spawn batches and records validated `{ id, workspaceDirs? }` entries in cache
-v5 on root reads so toggling `includeSubagents` takes effect immediately on a
+v6 on root reads so toggling `includeSubagents` takes effect immediately on a
 cache hit: it inspects subsequent `GENERIC` tool results only after stripping
 leading `Created At:` / `Completed At:` wrapper lines, requiring an anchored
 `Created the following subagent:\n{` header (verified against `agy` 1.5.14 on

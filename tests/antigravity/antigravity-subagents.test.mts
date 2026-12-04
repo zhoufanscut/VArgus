@@ -244,34 +244,41 @@ test('Antigravity includeSubagents parses anchored GENERIC spawns, guards agains
     const s2Cached = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(s2Cached.subagentIds, [child1, child2])
 
-    // Legacy v3 and v4 caches (matching size & hashes, lacking v5 subagent workspaces/skillContextKey) trigger full replay and upgrade to v5.
+    // Legacy v3/v4 caches (lacking v5+ fields) and v5 caches (older version) trigger full replay and upgrade to v6.
     const cacheFile = cachePath(cacheDir, 'transcript', transcript)
-    const v5Cache = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, unknown>
-    assert.equal(v5Cache.version, 5)
-    const v3Cache: Record<string, unknown> = { ...v5Cache, version: 3 }
+    const v6Cache = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, unknown>
+    assert.equal(v6Cache.version, 6)
+    const v3Cache: Record<string, unknown> = { ...v6Cache, version: 3 }
     delete v3Cache.batchHasSubagentSpawn
     delete v3Cache.subagents
     delete v3Cache.skillContextKey
     await writeFile(cacheFile, JSON.stringify(v3Cache))
     const sUpgradedV3 = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(sUpgradedV3.subagentIds, [child1, child2])
-    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 5)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
 
-    const v4Cache: Record<string, unknown> = { ...v5Cache, version: 4, subagentIds: [child1] }
+    const v4Cache: Record<string, unknown> = { ...v6Cache, version: 4, subagentIds: [child1] }
     delete v4Cache.subagents
     delete v4Cache.skillContextKey
     await writeFile(cacheFile, JSON.stringify(v4Cache))
     const sUpgradedV4 = await readTranscriptState(transcript, cacheDir)
     assert.deepEqual(sUpgradedV4.subagentIds, [child1, child2])
-    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 5)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
 
-    // Poisoned v5 caches with an unsafe subagent ID or non-absolute workspaceDir force full replay instead of trusting cached entries.
+    const v5Cache: Record<string, unknown> = { ...v6Cache, version: 5, counts: { tokens: 1, tools: 99, agents: 0, skills: 0 } }
+    await writeFile(cacheFile, JSON.stringify(v5Cache))
+    const sUpgradedV5 = await readTranscriptState(transcript, cacheDir)
+    assert.deepEqual(sUpgradedV5.subagentIds, [child1, child2])
+    assert.equal(sUpgradedV5.counts.tools, 9)
+    assert.equal(JSON.parse(await readFile(cacheFile, 'utf8')).version, 6)
+
+    // Poisoned v6 caches with an unsafe subagent ID or non-absolute workspaceDir force full replay instead of trusting cached entries.
     for (const poisonedSubagents of [
       [{ id: '../escape' }],
       [{ id: child1, workspaceDirs: ['relative/escape'] }],
       [{ id: child1, workspaceDirs: [] }],
     ]) {
-      await writeFile(cacheFile, JSON.stringify({ ...v5Cache, subagents: poisonedSubagents }))
+      await writeFile(cacheFile, JSON.stringify({ ...v6Cache, subagents: poisonedSubagents }))
       const sRecovered = await readTranscriptState(transcript, cacheDir)
       assert.deepEqual(sRecovered.subagentIds, [child1, child2])
     }
@@ -705,13 +712,13 @@ test('Antigravity includeSubagents resolves isolated worktree and multi-root chi
       assert.equal(freshChild, '  token:30 | 🔧1 ⚡1', `${label} fresh child`)
     }
 
-    // 2. Stale v4 caches (parent lacking workspaceUris, child holding poisoned skills:0) upgrade to v5 and recover skills:1.
+    // 2. Stale v4 caches (parent lacking workspaceUris, child holding poisoned skills:0) upgrade to v6 and recover skills:1.
     const upgradeCacheDir = join(root, 'cache-upgrade')
     const upParentId = 'parent-worktree'
     const upChildId = 'child-worktree'
     const upParentTr = join(brainDir, upParentId, '.system_generated', 'logs', 'transcript.jsonl')
     const upChildTr = join(brainDir, upChildId, '.system_generated', 'logs', 'transcript.jsonl')
-    // Seed valid v5 caches first, then downgrade both on disk to poisoned v4 entries.
+    // Seed valid v6 caches first, then downgrade both on disk to poisoned v4 entries.
     const upParentState = await readTranscriptState(upParentTr, upgradeCacheDir, { cwd: parentWs, projectDir: parentWs, home, appDataDir })
     assert.deepEqual(upParentState.subagents, [{ id: upChildId, workspaceDirs: [childWs] }])
     await readTranscriptState(upChildTr, upgradeCacheDir, { cwd: childWs, projectDir: childWs, home, appDataDir })
@@ -725,7 +732,7 @@ test('Antigravity includeSubagents resolves isolated worktree and multi-root chi
       conversation_id: upParentId, transcript_path: upParentTr, cwd: parentWs, workspace: { current_dir: parentWs, project_dir: parentWs },
     }, { home, appDataDir, cacheDir: upgradeCacheDir, noColor: true, givenOptions: { ...baseOpts, includeSubagents: true } })
     assert.equal(upgradedParent, '  token:130 | 🔧2 🤖1 ⚡1')
-    assert.equal(JSON.parse(await readFile(cCacheFile, 'utf8')).version, 5)
+    assert.equal(JSON.parse(await readFile(cCacheFile, 'utf8')).version, 6)
 
     // 3. Cross-workspace cache isolation: a child first read under parentWs (skills:0) replays under childWs (skills:1)
     //    while preserving transcript epoch when underlying bytes have not changed.
@@ -1034,6 +1041,233 @@ test('Antigravity includeSubagents folds >4 concurrent wave children while isola
       rootTranscriptPath: rootTr, rootId: 'wave-root', rootTranscript: rootState, cacheDir, maxTranscripts: 5,
     })
     assert.deepEqual(capped, { tokens: 100 + 4 * 100, tools: 6, agents: 6, skills: 0 })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity readTranscriptState skips discarded tool_calls on errored PLANNER_RESPONSE, preserves pendingTools across ERROR_MESSAGE, and upgrades v5 caches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-error-steps-'))
+  try {
+    const cacheDir = join(root, 'cache')
+    const home = join(root, 'home')
+    const appDataDir = join(home, '.gemini', 'antigravity-cli')
+    const brainDir = join(appDataDir, 'brain')
+    const builtinSkill = join(appDataDir, 'builtin', 'skills', 'guide', 'SKILL.md')
+    const writeLines = async (id: string, steps: Record<string, unknown>[]) => {
+      const tr = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl')
+      await mkdir(join(tr, '..'), { recursive: true })
+      await writeFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+      return tr
+    }
+    const appendSteps = async (tr: string, steps: Record<string, unknown>[]) => {
+      await appendFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+    }
+
+    // 1. PLANNER_RESPONSE with status: "ERROR": counts billed tokens, ignores discarded tool_calls, preserves lastPlanner/plannerStepsSeen,
+    //    sets awaitingModel & unboundedTrailingStep, clears pendingTools/batchHasSubagentSpawn/firstToolAfterPlannerCreatedAt, and does not poison seenSkills.
+    const ctx = { cwd: root, projectDir: root, home, appDataDir }
+    const errPlannerTr = await writeLines('conv-err-planner', [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-23T09:44:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-23T09:44:05Z',
+        input_tokens: 100,
+        output_tokens: 40,
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(join(root, 'notes.txt')) } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-11-23T09:44:06Z', content: 'ok' },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'ERROR',
+        error: 'Malformed function call',
+        created_at: '2026-11-23T09:44:41Z',
+        input_tokens: 500,
+        output_tokens: 50,
+        tool_calls: [
+          { name: 'read_file', args: { Path: JSON.stringify(builtinSkill) } },
+          { name: 'run_command', args: { CommandLine: '"echo nope"' } },
+          { name: 'invoke_subagent', args: { TypeName: '"research"' } },
+          { name: 'swarm', args: { action: '"add"', n: 2 } },
+        ],
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-11-23T09:44:42Z',
+        content: 'Created the following subagent:\n{"conversationId":"spoof-after-error"}\n',
+      },
+    ])
+    const sErrPlanner = await readTranscriptState(errPlannerTr, cacheDir, ctx)
+    assert.deepEqual(sErrPlanner.counts, { tokens: 690, tools: 1, agents: 0, skills: 0 })
+    assert.equal(sErrPlanner.mutatingToolsSeen, 0)
+    assert.equal(sErrPlanner.plannerStepsSeen, 1)
+    assert.deepEqual(sErrPlanner.lastPlanner, { stepCount: 2, outputTokens: 40 })
+    assert.equal(sErrPlanner.awaitingModel, true)
+    assert.equal(sErrPlanner.unboundedTrailingStep, true)
+    assert.equal(sErrPlanner.firstToolAfterPlannerCreatedAt, undefined)
+    assert.deepEqual(sErrPlanner.subagentIds, [])
+
+    // Subsequent retry PLANNER_RESPONSE ("DONE") reading the same builtin skill must still count it.
+    await appendSteps(errPlannerTr, [
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-23T09:44:50Z',
+        input_tokens: 200,
+        output_tokens: 25,
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(builtinSkill) } }],
+      },
+    ])
+    const sRetryDone = await readTranscriptState(errPlannerTr, cacheDir, ctx)
+    assert.deepEqual(sRetryDone.counts, { tokens: 915, tools: 2, agents: 0, skills: 1 })
+    assert.equal(sRetryDone.plannerStepsSeen, 2)
+
+    // 4. Legacy v5 cache (matching size/hashes/epoch, inflated by pre-fix errored tool_calls) upgrades to v6, fixes counts, and keeps epoch.
+    const errCacheFile = cachePath(cacheDir, 'transcript', errPlannerTr)
+    const errCacheV6 = JSON.parse(await readFile(errCacheFile, 'utf8')) as Record<string, unknown>
+    assert.equal(errCacheV6.version, 6)
+    await writeFile(errCacheFile, JSON.stringify({
+      ...errCacheV6,
+      version: 5,
+      plannerStepsSeen: 3,
+      mutatingToolsSeen: 1,
+      counts: { tokens: 915, tools: 6, agents: 3, skills: 1 },
+    }))
+    const sUpgraded = await readTranscriptState(errPlannerTr, cacheDir, ctx)
+    assert.deepEqual(sUpgraded.counts, { tokens: 915, tools: 2, agents: 0, skills: 1 })
+    assert.equal(sUpgraded.mutatingToolsSeen, 0)
+    assert.equal(sUpgraded.plannerStepsSeen, 2)
+    assert.equal(sUpgraded.epoch, errCacheV6.epoch)
+    assert.equal(JSON.parse(await readFile(errCacheFile, 'utf8')).version, 6)
+
+    // 1b. Errored PLANNER_RESPONSE immediately after a 0-tool DONE planner (no trailing GENERIC)
+    //     sets awaitingModel and unboundedTrailingStep; mid-batch errored PLANNER_RESPONSE clears pendingTools/batchHasSubagentSpawn.
+    const zeroToolErrTr = await writeLines('conv-err-zero-tool', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-23T09:50:00Z' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-23T09:50:02Z', input_tokens: 80, output_tokens: 40 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: '2026-11-23T09:50:04Z', input_tokens: 90, output_tokens: 10 },
+    ])
+    const sZeroToolErr = await readTranscriptState(zeroToolErrTr, cacheDir, ctx)
+    assert.equal(sZeroToolErr.awaitingModel, true)
+    assert.equal(sZeroToolErr.unboundedTrailingStep, true)
+    assert.equal(sZeroToolErr.plannerStepsSeen, 1)
+
+    const midErrPlannerTr = await writeLines('conv-err-mid-batch', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-23T09:55:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-23T09:55:02Z',
+        input_tokens: 80,
+        output_tokens: 20,
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"a.txt"' } },
+          { name: 'invoke_subagent', args: { TypeName: '"research"' } },
+        ],
+      },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: '2026-11-23T09:55:03Z', input_tokens: 50, output_tokens: 5 },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-11-23T09:55:04Z',
+        content: 'Created the following subagent:\n{"conversationId":"spoof-after-mid-err"}\n',
+      },
+    ])
+    const sMidErrPlanner = await readTranscriptState(midErrPlannerTr, cacheDir, ctx)
+    assert.deepEqual(sMidErrPlanner.subagentIds, [])
+    assert.equal(sMidErrPlanner.awaitingModel, true)
+    assert.equal(sMidErrPlanner.firstToolAfterPlannerCreatedAt, undefined)
+    assert.equal(sMidErrPlanner.unboundedTrailingStep, true)
+    const midErrCached = JSON.parse(await readFile(cachePath(cacheDir, 'transcript', midErrPlannerTr), 'utf8')) as Record<string, unknown>
+    assert.equal(midErrCached.pendingTools, 0)
+    assert.equal(midErrCached.batchHasSubagentSpawn, false)
+
+    // 2. Failed GENERIC (status: "ERROR") and mid-batch ERROR_MESSAGE during a 2-tool batch leave pendingTools and batchHasSubagentSpawn intact across incremental reads.
+    const midBatchTr = await writeLines('conv-mid-err-msg', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-23T10:00:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-23T10:00:02Z',
+        input_tokens: 100,
+        output_tokens: 30,
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"a.txt"' } },
+          { name: 'invoke_subagent', args: { TypeName: '"research"' } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'ERROR', created_at: '2026-11-23T10:00:03Z', content: 'Error reading file' },
+    ])
+    const sBeforeErr = await readTranscriptState(midBatchTr, cacheDir, ctx)
+    assert.equal(sBeforeErr.awaitingModel, false)
+    assert.equal(sBeforeErr.firstToolAfterPlannerCreatedAt, Date.parse('2026-11-23T10:00:03Z'))
+
+    await appendSteps(midBatchTr, [
+      {
+        step_index: 3,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'Mid-batch transient notice',
+        created_at: '2026-11-23T10:00:04Z',
+      },
+    ])
+    const sAfterErr = await readTranscriptState(midBatchTr, cacheDir, ctx)
+    assert.equal(sAfterErr.awaitingModel, false)
+    assert.equal(sAfterErr.unboundedTrailingStep, true)
+    assert.equal(sAfterErr.firstToolAfterPlannerCreatedAt, undefined)
+    assert.deepEqual(sAfterErr.subagentIds, [])
+
+    await appendSteps(midBatchTr, [
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: '2026-11-23T10:00:05Z',
+        content: 'Created the following subagent:\n{"conversationId":"child-after-err-msg"}\n',
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        created_at: '2026-11-23T10:00:06Z',
+        content: 'Created the following subagent:\n{"conversationId":"spoof-trailing"}\n',
+      },
+    ])
+    const sBatchDone = await readTranscriptState(midBatchTr, cacheDir, ctx)
+    assert.equal(sBatchDone.awaitingModel, true)
+    assert.deepEqual(sBatchDone.subagentIds, ['child-after-err-msg'])
+
+    // 3. ERROR_MESSAGE when pendingTools === 0 after a 0-tool PLANNER_RESPONSE sets awaitingModel and unboundedTrailingStep.
+    const idleErrTr = await writeLines('conv-idle-err-msg', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-23T11:00:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-23T11:00:02Z',
+        input_tokens: 100,
+        output_tokens: 20,
+      },
+      {
+        step_index: 2,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'API error',
+        created_at: '2026-11-23T11:00:05Z',
+      },
+    ])
+    const sIdleErr = await readTranscriptState(idleErrTr, cacheDir, ctx)
+    assert.equal(sIdleErr.awaitingModel, true)
+    assert.equal(sIdleErr.unboundedTrailingStep, true)
+    assert.equal(sIdleErr.firstToolAfterPlannerCreatedAt, undefined)
+    assert.equal(sIdleErr.plannerStepsSeen, 1)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

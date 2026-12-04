@@ -22,6 +22,12 @@ Notable changes to this project. The format follows
 
 ### Fixed
 
+- Hardened Antigravity CLI transcript parsing against `PLANNER_RESPONSE`
+  (`status: "ERROR"`) and `ERROR_MESSAGE` steps: keeps billed tokens on errored
+  planner attempts while ignoring discarded `tool_calls` and preserving prior
+  `t/s` and skill deduplication, leaves `pendingTools` and subagent-spawn batch
+  state intact across `ERROR_MESSAGE` steps, and bumps the Antigravity
+  transcript cache to v6 so cached logs replay cleanly.
 - Preserved Codex CLI history, cumulative tokens, start time, and call/skill
   counts across live rollout stem rotations (`-<threadId>_<uuid>.jsonl`, such as
   after reverting a turn) by tracking continuation chains and replaying `history_base`

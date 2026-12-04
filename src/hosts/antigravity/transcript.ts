@@ -30,7 +30,7 @@ export type SpawnedSubagent = {
 }
 
 type TranscriptCache = {
-  version: 5
+  version: 6
   path: string
   skillContextKey: string
   epoch: string
@@ -390,6 +390,7 @@ function isSkillPath(normalizedPath: string, customRoots: readonly string[], app
 
 type TranscriptStep = {
   type?: unknown
+  status?: unknown
   created_at?: unknown
   input_tokens?: unknown
   output_tokens?: unknown
@@ -558,9 +559,10 @@ function applyStep(
     state.counts.tokens += inputTokens + outputTokens
   }
 
+  const erroredPlanner = step.type === 'PLANNER_RESPONSE' && step.status === 'ERROR'
   let validToolCalls = 0
   let hasSubagentSpawn = false
-  if (Array.isArray(step.tool_calls)) {
+  if (!erroredPlanner && Array.isArray(step.tool_calls)) {
     for (const call of step.tool_calls) {
       if (!call || typeof call !== 'object') continue
       const name = typeof call.name === 'string' ? call.name.trim() : ''
@@ -600,6 +602,14 @@ function applyStep(
     state.awaitingModel = true
     state.firstToolAfterPlannerCreatedAt = undefined
     if (state.lastPlanner) state.unboundedTrailingStep = true
+  } else if (erroredPlanner) {
+    // Discarded response attempt (e.g. malformed function call): billed tokens were
+    // already added above, but its tool_calls do not run and prior t/s is preserved.
+    state.pendingTools = 0
+    state.batchHasSubagentSpawn = false
+    state.awaitingModel = true
+    state.firstToolAfterPlannerCreatedAt = undefined
+    if (state.lastPlanner) state.unboundedTrailingStep = true
   } else if (step.type === 'PLANNER_RESPONSE') {
     state.plannerStepsSeen += 1
     state.lastPlanner = { stepCount: state.stepCount, outputTokens }
@@ -618,6 +628,12 @@ function applyStep(
   } else if (step.type === 'SYSTEM_MESSAGE') {
     if (state.pendingTools === 0) state.awaitingModel = true
     if (state.lastPlanner) state.unboundedTrailingStep = true
+  } else if (step.type === 'ERROR_MESSAGE') {
+    if (state.pendingTools === 0) state.awaitingModel = true
+    if (state.lastPlanner) {
+      state.unboundedTrailingStep = true
+      state.firstToolAfterPlannerCreatedAt = undefined
+    }
   } else if (typeof step.type === 'string' && step.type !== '' && state.pendingTools > 0) {
     if (state.batchHasSubagentSpawn && step.type === 'GENERIC' && typeof step.content === 'string') {
       const spawn = extractSpawnedSubagent(step.content)
@@ -709,7 +725,7 @@ export async function readTranscriptState(
     const canResume = Boolean(
       sameBytes
       && cached
-      && cached.version === 5
+      && cached.version === 6
       && cached.skillContextKey === skillContextKey
       && typeof cached.stepCount === 'number'
       && typeof cached.plannerStepsSeen === 'number'
@@ -813,7 +829,7 @@ export async function readTranscriptState(
     const subagents = serializeSubagents(state.subagents)
     const subagentIds = subagents.map(s => s.id)
     const updated: TranscriptCache = {
-      version: 5,
+      version: 6,
       path: transcriptPath,
       skillContextKey,
       epoch,

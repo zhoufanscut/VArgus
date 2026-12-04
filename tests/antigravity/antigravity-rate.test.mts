@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { renderAntigravityStatusLine } from '../../src/cli/antigravity.ts'
@@ -675,7 +675,7 @@ test('Antigravity end-to-end transcript wiring fails closed on intervening/trail
     assert.equal(fastToolState.awaitingModel, true)
 
     // 2b. Trailing-step fail-closed checks: slow GENERIC, slow GENERIC + USER_INPUT, 0-tool PLANNER + USER_INPUT,
-    // dateless GENERIC, fast GENERIC + SYSTEM_MESSAGE, and 2-tool batch where the second GENERIC omits created_at.
+    // dateless GENERIC, fast GENERIC + SYSTEM_MESSAGE, error steps, and 2-tool batch where the second GENERIC omits created_at.
     for (const [name, trailing, mtimeDelta] of [
       ['slow-generic', [
         { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 200, tool_calls: [{ name: 'run_command' }] },
@@ -698,6 +698,25 @@ test('Antigravity end-to-end transcript wiring fails closed on intervening/trail
         { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400, tool_calls: [{ name: 'read_file' }] },
         { step_index: 2, type: 'GENERIC', created_at: '2026-11-22T04:00:02Z' },
         { step_index: 3, type: 'SYSTEM_MESSAGE', created_at: '2026-11-22T04:00:03Z' },
+      ], 3050],
+      ['fast-generic-plus-errored-planner', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400, tool_calls: [{ name: 'read_file' }] },
+        { step_index: 2, type: 'GENERIC', created_at: '2026-11-22T04:00:02Z' },
+        { step_index: 3, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: '2026-11-22T04:00:03Z', input_tokens: 100, output_tokens: 50 },
+      ], 3050],
+      ['zero-tool-plus-errored-planner', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400 },
+        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: '2026-11-22T04:00:03Z', input_tokens: 100, output_tokens: 50 },
+      ], 3050],
+      ['fast-generic-plus-error-message', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400, tool_calls: [{ name: 'read_file' }] },
+        { step_index: 2, type: 'GENERIC', created_at: '2026-11-22T04:00:02Z' },
+        { step_index: 3, type: 'ERROR_MESSAGE', status: 'DONE', created_at: '2026-11-22T04:00:03Z' },
+      ], 3050],
+      ['mid-batch-error-message-plus-fast-generic', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400, tool_calls: [{ name: 'read_file' }] },
+        { step_index: 2, type: 'ERROR_MESSAGE', status: 'DONE', created_at: '2026-11-22T04:00:01Z' },
+        { step_index: 3, type: 'GENERIC', created_at: '2026-11-22T04:00:02Z' },
       ], 3050],
       ['two-tools-second-dateless', [
         { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-22T04:00:00Z', input_tokens: 200, output_tokens: 400, tool_calls: [{ name: 'read_file' }, { name: 'run_command' }] },
@@ -725,6 +744,142 @@ test('Antigravity end-to-end transcript wiring fails closed on intervening/trail
     await hAbort.writeLines([u0, uTurn2, pTurn2], baseTime + 5000)
     const afterMissedAbort = await hAbort.run(baseTime + 5050, {}, 'idle')
     assert.doesNotMatch(afterMissedAbort, /t\/s/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity rate preserves prior t/s across errored PLANNER_RESPONSE and ERROR_MESSAGE retries and resets cleanly on v5->v6 plannerStepsSeen drop', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vargus-agy-rate-error-'))
+  try {
+    const home = join(root, 'home')
+    const workspace = join(home, 'proj', 'demo')
+    await mkdir(workspace, { recursive: true })
+    const cacheDir = join(root, 'cache')
+    const id = 'conv-rate-error'
+    const tr = join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
+    await mkdir(join(tr, '..'), { recursive: true })
+    const baseTime = Date.parse('2026-12-02T08:00:00.000Z')
+    const writeLines = async (lines: unknown[], mtimeMs: number) => {
+      await writeFile(tr, lines.map(l => JSON.stringify(l)).join('\n') + '\n')
+      const at = new Date(mtimeMs)
+      await utimes(tr, at, at)
+    }
+    const payload = (state = 'working'): AntigravityPayload => ({
+      cwd: workspace,
+      session_id: id,
+      conversation_id: id,
+      transcript_path: tr,
+      agent_state: state,
+      model: { id: 'Gemini 4 Neon (High)', display_name: 'Gemini 4 Neon (High)', effort: 'high' },
+      workspace: { current_dir: workspace, project_dir: workspace },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 100, context_window_size: 1048576, used_percentage: 1 },
+      terminal_width: 200,
+    })
+    const run = (now: number, state = 'working') =>
+      renderAntigravityStatusLine(payload(state), {
+        home,
+        noColor: true,
+        cacheDir,
+        now,
+        observedAt: now,
+        givenOptions: { repo: false, branch: false, status: false, session: false, callCounts: false, rateLimits: false },
+      })
+
+    // Seed initial 100 t/s (500 output tokens / 5000 ms).
+    const u0 = { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-02T08:00:00Z' }
+    await writeLines([u0], baseTime + 100)
+    await run(baseTime + 200, 'working')
+    await run(baseTime + 1000, 'working')
+    const p1 = { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T08:00:00Z', input_tokens: 500, output_tokens: 500 }
+    await writeLines([u0, p1], baseTime + 6000)
+    assert.match(await run(baseTime + 6050, 'idle'), /\(100t\/s\)$/)
+
+    // 1a. Errored PLANNER_RESPONSE with output_tokens: 0 preserves 100 t/s, clears streamStartMs,
+    //     and lets the live retry compute 200 t/s (600 output / 3000 ms).
+    const u1 = { step_index: 2, type: 'USER_INPUT', created_at: '2026-12-02T08:00:10Z' }
+    await writeLines([u0, p1, u1], baseTime + 10000)
+    await run(baseTime + 10100, 'working')
+    await run(baseTime + 11000, 'working')
+    const pErrZero = {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      status: 'ERROR',
+      created_at: '2026-12-02T08:00:12Z',
+      input_tokens: 100,
+      output_tokens: 0,
+      tool_calls: [{ name: 'read_file', args: { Path: '"x.txt"' } }],
+    }
+    await writeLines([u0, p1, u1, pErrZero], baseTime + 12000)
+    assert.match(await run(baseTime + 12050, 'working'), /\(100t\/s\)$/)
+    await run(baseTime + 13000, 'working')
+    const pRetry1 = { step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T08:00:13Z', input_tokens: 200, output_tokens: 600 }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1], baseTime + 16000)
+    assert.match(await run(baseTime + 16050, 'idle'), /\(200t\/s\)$/)
+
+    // 1b. Errored PLANNER_RESPONSE with output_tokens > 0 + discarded tool_calls preserves 200 t/s,
+    //     and retry while agent_state === 'working' measures 150 t/s (300 output / 2000 ms).
+    const u2 = { step_index: 5, type: 'USER_INPUT', created_at: '2026-12-02T08:00:20Z' }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2], baseTime + 20000)
+    await run(baseTime + 20100, 'working')
+    await run(baseTime + 21000, 'working')
+    const pErrNonZero = {
+      step_index: 6,
+      type: 'PLANNER_RESPONSE',
+      status: 'ERROR',
+      created_at: '2026-12-02T08:00:22Z',
+      input_tokens: 400,
+      output_tokens: 50,
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo err"' } }],
+    }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero], baseTime + 22000)
+    assert.match(await run(baseTime + 22050, 'working'), /\(200t\/s\)$/)
+    await run(baseTime + 23000, 'working')
+    const pRetry2 = { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T08:00:23Z', input_tokens: 200, output_tokens: 300 }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2], baseTime + 25000)
+    assert.match(await run(baseTime + 25050, 'idle'), /\(150t\/s\)$/)
+
+    // 2. Missed-poll retry (PLANNER_RESPONSE ERROR + ERROR_MESSAGE + PLANNER_RESPONSE DONE landing in one poll)
+    //    fails closed and preserves 150 t/s.
+    const u3 = { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-02T08:00:30Z' }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3], baseTime + 30000)
+    await run(baseTime + 30100, 'working')
+    await run(baseTime + 31000, 'working')
+    const pErrMissed = { step_index: 9, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: '2026-12-02T08:00:32Z', input_tokens: 100, output_tokens: 40 }
+    const eMissed = { step_index: 10, type: 'ERROR_MESSAGE', status: 'DONE', created_at: '2026-12-02T08:00:32Z' }
+    const pRetryMissed = { step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T08:00:32Z', input_tokens: 100, output_tokens: 900 }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed], baseTime + 33000)
+    assert.match(await run(baseTime + 33050, 'idle'), /\(150t\/s\)$/)
+
+    // 3. Repeated ERROR_MESSAGE API retries after USER_INPUT clear prior streamStartMs and measure the eventual retry (250 t/s).
+    const u4 = { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-02T08:00:40Z' }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed, u4], baseTime + 40000)
+    await run(baseTime + 40100, 'working')
+    await run(baseTime + 41000, 'working')
+    const errApi1 = { step_index: 13, type: 'ERROR_MESSAGE', status: 'DONE', error: 'TLS timeout 1', created_at: '2026-12-02T08:00:42Z' }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed, u4, errApi1], baseTime + 42000)
+    assert.match(await run(baseTime + 42050, 'working'), /\(150t\/s\)$/)
+    const errApi2 = { step_index: 14, type: 'ERROR_MESSAGE', status: 'DONE', error: 'TLS timeout 2', created_at: '2026-12-02T08:00:43Z' }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed, u4, errApi1, errApi2], baseTime + 43000)
+    assert.match(await run(baseTime + 43050, 'working'), /\(150t\/s\)$/)
+    await run(baseTime + 44000, 'working')
+    const pRetryApi = { step_index: 15, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T08:00:44Z', input_tokens: 200, output_tokens: 500 }
+    await writeLines([u0, p1, u1, pErrZero, pRetry1, u2, pErrNonZero, pRetry2, u3, pErrMissed, eMissed, pRetryMissed, u4, errApi1, errApi2, pRetryApi], baseTime + 46000)
+    assert.match(await run(baseTime + 46050, 'idle'), /\(250t\/s\)$/)
+
+    // 4. v5 -> v6 upgrade where plannerStepsSeen decreases resets the rate cache cleanly (returns undefined without throwing).
+    const trFile = cachePath(cacheDir, 'transcript', tr)
+    const trCache = JSON.parse(await readFile(trFile, 'utf8')) as Record<string, unknown>
+    assert.equal(trCache.version, 6)
+    const rateFile = cachePath(cacheDir, 'rate', tr)
+    const rateCache = JSON.parse(await readFile(rateFile, 'utf8')) as Record<string, unknown>
+    await writeFile(trFile, JSON.stringify({ ...trCache, version: 5, plannerStepsSeen: (trCache.plannerStepsSeen as number) + 3 }))
+    await writeFile(rateFile, JSON.stringify({ ...rateCache, plannerStepsSeen: (trCache.plannerStepsSeen as number) + 3 }))
+    const replayed = await readTranscriptState(tr, cacheDir, { cwd: workspace, projectDir: workspace, home })
+    assert.equal(replayed.epoch, trCache.epoch)
+    assert.equal(replayed.plannerStepsSeen, trCache.plannerStepsSeen)
+    const resetRate = await updateAntigravityRate(tr, replayed, payload('idle'), cacheDir, baseTime + 47000)
+    assert.equal(resetRate, undefined)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
