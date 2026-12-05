@@ -6,19 +6,21 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-05
+
 ### Changed
 
-- Fold Antigravity CLI `swarm` `action: "add"` worker transcripts
+- Folded Antigravity CLI `swarm` `action: "add"` worker transcripts
   (single-worker `conversation_id`/`workspace` and multi-worker
   `conversation_ids`/`workspaces`) recursively under `includeSubagents: true`,
   bumping the Antigravity transcript cache to v7 so cached logs replay cleanly
   while keeping `run_workflow` child transcripts excluded.
-- Fold Codex CLI `guardian` review subagent tokens (`source.subagent.other === "guardian"`)
+- Folded Codex CLI `guardian` review subagent tokens (`source.subagent.other === "guardian"`)
   into parent and subagent subtrees under `includeSubagents: true` when `tokens`
   is enabled, without adding `guardian` views to navigation/footer selection or
   folding their tool, agent, or skill counts (and skipping guardian polling when
   `tokens` is `false`).
-- Include prompt cache-write tokens (`cache_creation_input_tokens` in Claude Code
+- Included prompt cache-write tokens (`cache_creation_input_tokens` in Claude Code
   and `cacheWrite` in OmO Native, across both main sessions and subagents) in
   `token:` while keeping cache reads excluded.
 - Raised the token alert from `4.00M` to `8.00M` (`7,995,000` tokens) by
@@ -27,13 +29,19 @@ Notable changes to this project. The format follows
 
 ### Fixed
 
+- Awaited async `SessionManager` reads (`reduceHistory` and `getEntry`) in OmO
+  Native for OmO 5.1.92+ / Senpi 2026.11.29-2+ while keeping legacy synchronous
+  hosts compatible, serialized and coalesced concurrent `update()` calls,
+  guarded suspended lifecycle and command awaits against stale or disposed
+  sessions (`SessionDisposedError`, `StaleExtensionContextError`), and handled
+  fire-and-forget collector refresh rejections.
 - Hardened Antigravity CLI transcript parsing against `PLANNER_RESPONSE`
-  (`status: "ERROR"`) and `ERROR_MESSAGE` steps: keeps billed tokens on errored
+  (`status: "ERROR"`) and `ERROR_MESSAGE` steps: kept billed tokens on errored
   planner attempts while ignoring discarded `tool_calls` and preserving prior
-  `t/s` and skill deduplication, leaves `pendingTools` and subagent-spawn batch
-  state intact across `ERROR_MESSAGE` steps, and bumps the Antigravity
-  transcript cache to v6 (subsequently bumped to v7 for `swarm` folding) so
-  cached logs replay cleanly.
+  `t/s` and skill deduplication, left `pendingTools` and subagent/`swarm`
+  `add` batch state intact across `ERROR_MESSAGE` steps, and bumped the
+  Antigravity transcript cache to v6 (subsequently bumped to v7 for `swarm`
+  folding) so cached logs replay cleanly.
 - Included Claude Code `session.compact` summarizer usage (`SessionCompacted.usage`:
   uncached input, cache writes, and output, excluding cache reads) in main and
   subagent `token:` totals (including `precompute` and subagent compactions)
@@ -44,24 +52,29 @@ Notable changes to this project. The format follows
   prefix segments in `Views`, `RolloutReader`, `RolloutReaderCache`, and
   `findRollout`; follow-up fixes also preserve the displayed root or selected
   child's compressed `.jsonl.zst` `history_base` chain when `includeSubagents` is
-  `false` (keeping unrelated compressed children unopened) and expand `Views.refresh`
+  `false` (keeping unrelated compressed children unopened), expand `Views.refresh`
   date discovery to one day before the earliest retained root segment so
   reopening a rotated continuation on a later UTC day recovers earlier-day
   children and `guardian` reviews while keeping older unrelated archives pruned,
-  keeps verified in-window children selectable if compressed while another view
-  is displayed under `includeSubagents: false`, narrows the family date window
-  and evicts out-of-window descendants after a full revert before Turn 1, and
-  resolves compressed `.jsonl.zst` pending footer targets (and their compressed
-  ancestors) during `restore` mode without opening unrelated archives.
+  evict out-of-window and vanished non-root views in `Views.refresh` while
+  retaining stale-grace identity for the displayed child, keep verified
+  in-window children selectable if compressed while another view is displayed
+  under `includeSubagents: false`, narrow the family date window and evict
+  out-of-window descendants after a full revert before Turn 1, and resolve
+  compressed `.jsonl.zst` pending footer targets (and their compressed ancestors)
+  during `restore` mode without opening unrelated archives.
 - Recovered missing Codex CLI context-compaction tokens by reading cumulative
   `token_usage_record.payload.thread_token_usage` alongside
   `token_count.info.total_token_usage` when `token_count` omits compaction
   tokens.
 - Recognized Codex CLI `0.174.0` column-0 bordered (`─`) composers, numbered
   `/btw` side-chat hints (`Side N/M from main|parent thread ... Agent`), and
-  post-`/btw` `^/ for side` draft hints in `views.ts` so hook activation,
-  crowded/cleared subagent selection, and draft holding stay active across
-  `0.174.0` and `<= 0.173.0`.
+  post-`/btw` `^/ for side` draft hints in `views.ts` while gating non-empty,
+  non-draft `› ` prompts on a live bold un-dimmed un-reversed arrow, keeping
+  hook activation, crowded/cleared subagent selection, and draft holding active
+  across `0.174.0` and `<= 0.173.0`.
+- Fixed Windows Antigravity `swarm` `action: "add"` extraction test failure by
+  using `pathToFileURL()` for `workspaceUris` instead of a POSIX-only `file:///tmp/...` URI.
 
 ## [1.1.0] - 2026-12-03
 
@@ -804,7 +817,8 @@ or subagents work. Needs Claude Code 2.1.299 or later.
   limit's dollars, 256/16-colour conversion, bar gauges, custom themes, label overrides and the
   zh-CN labels.
 
-[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/zhoufanscut/VArgus/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/zhoufanscut/VArgus/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/zhoufanscut/VArgus/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/zhoufanscut/VArgus/compare/v0.9.0...v1.0.0
 [0.9.0]: https://github.com/zhoufanscut/VArgus/compare/v0.8.1...v0.9.0
