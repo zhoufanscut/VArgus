@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, join, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { renderAntigravityStatusLine } from '../../src/cli/antigravity.ts'
 import { type AntigravityPayload } from '../../src/hosts/antigravity/collect.ts'
@@ -1301,6 +1301,7 @@ test('Antigravity swarm action:add extraction parses single/multi-worker receipt
   try {
     const cacheDir = join(root, 'cache')
     const tr = join(root, 'coord.jsonl')
+    const invWs = resolve(join(root, 'ws-inv'))
     const write = async (steps: Record<string, unknown>[]) => {
       await writeFile(tr, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
     }
@@ -1350,7 +1351,7 @@ test('Antigravity swarm action:add extraction parses single/multi-worker receipt
         step_index: 5,
         type: 'GENERIC',
         status: 'DONE',
-        content: 'Created the following subagent:\n{"conversationId":"invoke-1","workspaceUris":["file:///tmp/ws-inv"]}\n',
+        content: 'Created the following subagent:\n' + JSON.stringify({ conversationId: 'invoke-1', workspaceUris: [pathToFileURL(invWs).href] }) + '\n',
       },
       {
         step_index: 6,
@@ -1381,7 +1382,7 @@ test('Antigravity swarm action:add extraction parses single/multi-worker receipt
     await write(steps)
     const s1 = await readTranscriptState(tr, cacheDir)
     assert.deepEqual(s1.subagents, [
-      { id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] },
+      { id: 'invoke-1', workspaceDirs: [invWs] },
       { id: 'swarm-m1', workspaceDirs: ['/tmp/wt-1'] },
       { id: 'swarm-m2' },
       { id: 'swarm-m3' },
@@ -1395,7 +1396,7 @@ test('Antigravity swarm action:add extraction parses single/multi-worker receipt
     const downgraded = {
       ...v7,
       version: 6,
-      subagents: [{ id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] }],
+      subagents: [{ id: 'invoke-1', workspaceDirs: [invWs] }],
     }
     delete (downgraded as Record<string, unknown>).batchHasSwarmAdd
     await writeFile(cacheFile, JSON.stringify(downgraded))
@@ -1483,7 +1484,7 @@ test('Antigravity swarm action:add extraction parses single/multi-worker receipt
     ])
     const sAfterResume = await readTranscriptState(tr, cacheDir)
     assert.deepEqual(sAfterResume.subagents, [
-      { id: 'invoke-1', workspaceDirs: ['/tmp/ws-inv'] },
+      { id: 'invoke-1', workspaceDirs: [invWs] },
       { id: 'swarm-m1', workspaceDirs: ['/tmp/wt-1'] },
       { id: 'swarm-m2' },
       { id: 'swarm-m3' },
