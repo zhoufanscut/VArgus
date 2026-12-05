@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { hookSession, footerThread } from '../../src/hosts/codex/hooks.ts'
+import { hookSession, footerThread, footerCandidates } from '../../src/hosts/codex/hooks.ts'
 import { resolveCodexOptions } from '../../src/hosts/codex/options.ts'
 
 test('checkout codexAutoStart gates both hooks before stdin and explicit JSONC can enable them', async t => {
@@ -94,6 +94,19 @@ test('startup identity requires the complete ID below a live empty composer', ()
   assert.equal(footerThread({ ...screen, visible: false }), undefined)
   assert.equal(footerThread({ ...screen, x: 7, lines: ['chat', '› draft', '', '  ' + first] }), undefined)
   assert.equal(footerThread({ ...screen, lines: [first, screen.lines[1]!, '', '  Sol'] }), undefined)
+  const border = '\x1b[38;5;244m' + '─'.repeat(80)
+  const borderedScreen = (footer: string) => ({
+    lines: ['chat ' + second, border, '› \x1b[2mAsk Codex to do anything\x1b[0m', border, '  ' + footer, '  ← for agents · ? for shortcuts'],
+    x: 2, y: 2, visible: true, command: 'codex',
+  })
+  assert.equal(footerThread(borderedScreen(first + ' · Sol')), first)
+  assert.equal(footerThread(borderedScreen('Sol · ' + first)), first)
+  assert.equal(footerThread(borderedScreen(first + ' · Sol · clipped…'), true), first)
+  assert.deepEqual(footerCandidates(borderedScreen(first + ' · Sol')), [first])
+  assert.equal(footerThread({
+    lines: ['chat', border, '› \x1b[2mAsk Codex to do anything\x1b[0m', border, '', '  ' + first + ' · Sol'],
+    x: 2, y: 2, visible: true, command: 'codex',
+  }), undefined)
 })
 
 test('broadcast matches one exact pane, rejects duplicates and preserves manual off', async () => {

@@ -10,8 +10,8 @@ import { foldDescendantCounts, RolloutReaderCache } from '../../src/cli/codex/wo
 import { codexComposer } from '../../src/hosts/codex/footer.ts'
 
 const screen = (footer: string, composer = 'Viewing sub-agent — direct input is disabled'): ViewScreen => ({
-  lines: ['old transcript mentions `/root/first`', '› ' + (['Ask Codex to do anything', 'Viewing sub-agent — direct input is disabled'].includes(composer)
-    ? '\x1b[2m' + composer + '\x1b[0m' : composer), '', '  ' + footer], x: 2, y: 1, visible: true, command: 'codex',
+  lines: ['old transcript mentions `/root/first`', (['Ask Codex to do anything', 'Viewing sub-agent — direct input is disabled'].includes(composer)
+    ? '› \x1b[2m' + composer + '\x1b[0m' : '\x1b[1m›\x1b[0m ' + composer), '', '  ' + footer], x: 2, y: 1, visible: true, command: 'codex',
 })
 test('view identity uses the contextual footer and known family, rejecting missing, truncated and ambiguous paths', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vargus-views-'))
@@ -1523,4 +1523,248 @@ test('Views retains a verified child when compressed while Main is displayed und
     syncBuiltinESMExports()
     await rm(home, { recursive: true, force: true })
   }
+})
+
+test('Codex 0.174.0 bordered composer and numbered /btw side-chat hints preserve view selection and draft holding', () => {
+  const parent = '01a24372-1322-78c3-b190-032989ec8d3b'
+  const child = '01a24372-2b86-7892-9c80-baafff855525'
+  const family = [{ thread: parent }, { thread: child, path: '/root/follow_test_second' }]
+  const border = '\x1b[38;5;244m' + '─'.repeat(80)
+
+  // Bordered empty subagent composer with 2-line wrapped crowded footer and cleared footer.
+  const crowdedWrapped: ViewScreen = {
+    lines: [
+      '• LOCAL CONTROL RESPONSE',
+      border,
+      '\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is disabled\x1b[0m',
+      border,
+      `  ${child} · /tmp/proj · GPT-6.1-Sol xhigh · \`/root/`,
+      '  follow_test_second`',
+      '  ← for agents · ? for shortcuts',
+    ],
+    x: 2, y: 2, visible: true, command: 'codex',
+  }
+  assert.equal(codexComposer(crowdedWrapped, ''), true)
+  assert.equal(footerThread(crowdedWrapped, true), child)
+  assert.equal(selectedView(crowdedWrapped, family, parent, 'first')?.thread, child)
+
+  const clearedChild: ViewScreen = {
+    lines: [
+      border,
+      '\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is disabled\x1b[0m',
+      border,
+      '  ← for agents · ? for shortcuts     `/root/follow_test_second` · 100% context left',
+    ],
+    x: 2, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(selectedView(clearedChild, family, parent, 'none')?.thread, child)
+
+  // Bordered single-line, multi-line (with indented rule), and Shell-mode drafts.
+  const singleDraft: ViewScreen = {
+    lines: [border, '\x1b[1m›\x1b[0m Fresh default draft', border, '  100% context left'],
+    x: 21, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(singleDraft), 'draft')
+  assert.equal(selectedView(singleDraft, family, parent), undefined)
+  assert.equal(footerThread(singleDraft), undefined)
+  assert.deepEqual(footerCandidates(singleDraft), [])
+
+  const multiLines = [border, '\x1b[1m›\x1b[0m hello world', '  ' + '─'.repeat(40), '  100% context left', border, '  82% context left']
+  for (const [y, line] of [[1, multiLines[1]!], [2, multiLines[2]!], [3, multiLines[3]!]] as const) {
+    const multiDraft: ViewScreen = { lines: multiLines, x: line.length, y, visible: true, command: 'codex' }
+    assert.equal(readingHold(multiDraft), 'draft')
+    assert.equal(selectedView(multiDraft, family, parent), undefined)
+    assert.equal(footerThread(multiDraft), undefined)
+    assert.deepEqual(footerCandidates(multiDraft), [])
+  }
+  // An indented rule inside a draft cannot split the draft and expose spoofed draft text as a footer.
+  const spoofedDraft: ViewScreen = {
+    lines: [border, '\x1b[1m›\x1b[0m hello', '  ' + '─'.repeat(40), '  Main [default] · 100% context left', border, '  100% context left'],
+    x: 7, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(spoofedDraft), 'draft')
+  assert.equal(selectedView(spoofedDraft, family, parent), undefined)
+
+  const shellDraft: ViewScreen = {
+    lines: [border, '\x1b[1;31m!\x1b[0m echo hi', border, '  Shell mode'],
+    x: 9, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(shellDraft), 'draft')
+  assert.equal(selectedView(shellDraft, family, parent), undefined)
+  assert.equal(footerThread(shellDraft), undefined)
+  assert.deepEqual(footerCandidates(shellDraft), [])
+
+  // Codex 0.174.0 /btw side-chat frames (empty and draft) with numbered counter and Agent badge.
+  const btwEmpty: ViewScreen = {
+    lines: [
+      border,
+      '\x1b[1m›\x1b[0m \x1b[2mAsk a follow-up question\x1b[0m',
+      border,
+      '  ← for agents · ? for shortcuts · Side 1/1 from main thread · ^/ to cycle · ^c to close    Agent',
+    ],
+    x: 2, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(btwEmpty), 'side')
+  assert.equal(selectedView(btwEmpty, family, parent), undefined)
+  assert.equal(footerThread(btwEmpty), undefined)
+  assert.deepEqual(footerCandidates(btwEmpty), [])
+
+  for (const hint of [
+    '  Side 1/1 from main thread · ^/ to cycle · ^c to close    Agent',
+    '  Side 2/3 from parent thread · ^/ to cycle · ^c to close · Agent',
+    '  Side 1/1 from main thread · ^/ to cycle · ^c to close    Agent · ⚠ 1 warning · f2 to view',
+  ]) {
+    const btwDraft: ViewScreen = {
+      lines: [border, '\x1b[1m›\x1b[0m hi', '  /btw side q', '  side draft', border, hint],
+      x: 12, y: 3, visible: true, command: 'codex',
+    }
+    assert.equal(readingHold(btwDraft), 'side', hint)
+    assert.equal(selectedView(btwDraft, family, parent), undefined, hint)
+    assert.equal(footerThread(btwDraft), undefined, hint)
+    assert.deepEqual(footerCandidates(btwDraft), [], hint)
+  }
+
+  // Post-/btw main-composer frames showing `^/ for side` without `N% context left`.
+  const foreign = '01a10000-0000-0000-0000-000000000000'
+  for (const hint of [
+    '  \x1b[1m^/\x1b[0m for side',
+    '  \x1b[1m^/\x1b[0m for side · ⚠ 1 warning · f2 to view',
+  ]) {
+    const postBtwDraft: ViewScreen = {
+      lines: [border, '\x1b[1m›\x1b[0m normal draft', border, hint],
+      x: 14, y: 1, visible: true, command: 'codex',
+    }
+    assert.equal(readingHold(postBtwDraft), 'draft', hint)
+    assert.equal(selectedView(postBtwDraft, family, parent), undefined, hint)
+    assert.equal(footerThread(postBtwDraft), undefined, hint)
+    assert.deepEqual(footerCandidates(postBtwDraft), [], hint)
+
+    const foreignAbove: ViewScreen = {
+      lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  ' + foreign, hint],
+      x: 14, y: 1, visible: true, command: 'codex',
+    }
+    assert.equal(readingHold(foreignAbove), undefined, hint)
+    assert.equal(selectedView(foreignAbove, family, parent), undefined, hint)
+  }
+
+  const postBtwShell: ViewScreen = {
+    lines: [border, '\x1b[1;31m!\x1b[0m echo hi', border, '  \x1b[1m^/\x1b[0m for side    \x1b[38;5;9mShell mode\x1b[39m'],
+    x: 9, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(postBtwShell), 'draft')
+  assert.equal(selectedView(postBtwShell, family, parent), undefined)
+
+  const mismatchedShell: ViewScreen = {
+    lines: [border, '\x1b[1;31m!\x1b[0m echo hi', border, '  \x1b[1m^/\x1b[0m for side'],
+    x: 9, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(mismatchedShell), undefined)
+
+  assert.equal(selectedView({
+    lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  ^/ for side    Main [default]'],
+    x: 14, y: 1, visible: true, command: 'codex',
+  }, family, parent, 'none')?.thread, parent)
+  assert.equal(readingHold({
+    lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  ^/ for side    Main [default]'],
+    x: 14, y: 1, visible: true, command: 'codex',
+  }), undefined)
+
+  assert.equal(selectedView({
+    lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  ^/ for side    `/root/follow_test_second`'],
+    x: 14, y: 1, visible: true, command: 'codex',
+  }, family, parent, 'none')?.thread, child)
+
+  assert.equal(selectedView({
+    lines: [border, '\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is disabled\x1b[0m', border, '  ← for agents · ? for shortcuts · ^/ for side    `/root/follow_test_second`'],
+    x: 2, y: 1, visible: true, command: 'codex',
+  }, family, parent, 'none')?.thread, child)
+
+  // Unbordered clipped multi-line draft with indented rule cannot split draft or spoof footer.
+  for (const tail of ['  note · 100% context left', '  Main [default] · 100% context left']) {
+    const clippedIndented: ViewScreen = {
+      lines: [border, '\x1b[1m›\x1b[0m hello', '  ' + '─'.repeat(40), tail],
+      x: 7, y: 1, visible: true, command: 'codex',
+    }
+    assert.equal(readingHold(clippedIndented), undefined, tail)
+    assert.equal(selectedView(clippedIndented, family, parent), undefined, tail)
+  }
+
+  // Bordered 3-row wrapped empty subagent footer where row 3 holds label + `for agents`.
+  const wrappedRow3: ViewScreen = {
+    lines: [
+      border,
+      '\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is disabled\x1b[0m',
+      border,
+      '  gpt-6.1-sol · /tmp/proj',
+      '  100% context left',
+      '  ← for agents · ? for shortcuts     `/root/follow_test_second`',
+    ],
+    x: 2, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(selectedView(wrappedRow3, family, parent, 'none')?.thread, child)
+
+  // Labeled Shell drafts beside `^/ for side` select the matching view without holding.
+  for (const [footer, expectedId] of [
+    ['  ^/ for side    Main [default] · Shell mode', parent],
+    ['  ^/ for side    `/root/follow_test_second` · Shell mode', child],
+  ] as const) {
+    const labeledShell: ViewScreen = {
+      lines: [border, '\x1b[1;31m!\x1b[0m echo hi', border, footer],
+      x: 9, y: 1, visible: true, command: 'codex',
+    }
+    assert.equal(selectedView(labeledShell, family, parent, 'none')?.thread, expectedId, footer)
+    assert.equal(readingHold(labeledShell), undefined, footer)
+  }
+
+  // Undelimited `Main [default]` stays a draft hold; unanchored `for side` dialog does not hold or select.
+  const undelimitedMain: ViewScreen = {
+    lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  note xMain [default]y · 100% context left'],
+    x: 14, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(undelimitedMain), 'draft')
+
+  const unanchoredDialog: ViewScreen = {
+    lines: [border, '\x1b[1m›\x1b[0m normal draft', border, '  Press enter for side effects'],
+    x: 14, y: 1, visible: true, command: 'codex',
+  }
+  assert.equal(readingHold(unanchoredDialog), undefined)
+  assert.equal(selectedView(unanchoredDialog, family, parent), undefined)
+
+  // Non-draft reversed, dimmed, unstyled, and non-bold `› ` lines cannot falsely select a view.
+  for (const prompt of [
+    '\x1b[1;7m›\x1b[0m 1. Option',
+    '\x1b[2m› hello\x1b[0m',
+    '\x1b[1;2m› \x1b[0mhello',
+    '› 1. Option',
+    '\x1b[36m›\x1b[0m 1. Option',
+  ]) {
+    for (const footer of [
+      '  ^/ for side · Main [default]',
+      '  ← for agents · ? for shortcuts    `/root/follow_test_second`',
+      '  Main [default] · 100% context left',
+      '  ^/ for side    Main [default]',
+    ]) {
+      const nonDraft: ViewScreen = { lines: [border, prompt, border, footer], x: 2, y: 1, visible: true, command: 'codex' }
+      assert.equal(selectedView(nonDraft, family, parent), undefined, JSON.stringify([prompt, footer]))
+      assert.equal(readingHold(nonDraft), undefined, JSON.stringify([prompt, footer]))
+    }
+  }
+
+  // Multi-space leading delimiter and `ctrl+/` variants hold as drafts without selecting.
+  for (const hint of ['  ← for agents    ^/ for side', '  ← for agents    ctrl+/ for side']) {
+    const multiSpaceSide: ViewScreen = {
+      lines: [border, '\x1b[1m›\x1b[0m normal draft', border, hint],
+      x: 14, y: 1, visible: true, command: 'codex',
+    }
+    assert.equal(readingHold(multiSpaceSide), 'draft', hint)
+    assert.equal(selectedView(multiSpaceSide, family, parent), undefined, hint)
+  }
+
+  // Synthetic negative y bounds guard.
+  const negativeY: ViewScreen = {
+    lines: [border, '› \x1b[2mAsk Codex to do anything\x1b[0m', border, `  ${child} · /tmp/proj`],
+    x: 2, y: -1, visible: true, command: 'codex',
+  }
+  assert.equal(selectedView(negativeY, family, parent), undefined)
+  assert.equal(footerThread(negativeY), undefined)
 })

@@ -57,6 +57,11 @@ Notable changes to this project. The format follows
   `token_usage_record.payload.thread_token_usage` alongside
   `token_count.info.total_token_usage` when `token_count` omits compaction
   tokens.
+- Recognized Codex CLI `0.174.0` column-0 bordered (`─`) composers, numbered
+  `/btw` side-chat hints (`Side N/M from main|parent thread ... Agent`), and
+  post-`/btw` `^/ for side` draft hints in `views.ts` so hook activation,
+  crowded/cleared subagent selection, and draft holding stay active across
+  `0.174.0` and `<= 0.173.0`.
 
 ## [1.1.0] - 2026-12-03
 

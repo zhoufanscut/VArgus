@@ -712,12 +712,29 @@ export class Views {
   }
 }
 
+// Codex 0.174.0 draws a full-width horizontal border immediately below the
+// composer where <= 0.173.0 left a blank line. Require column-0 rules (no
+// leading spaces) so indented multi-line draft text cannot spoof a separator.
+const isComposerSeparator = (line: string) => line.trim() === '' || /^─{3,}$/.test(line.trimEnd())
+
+function emptyFooterRows(screen: ViewScreen): string[] {
+  const sep = screen.y + 1
+  if (sep < 0 || sep >= screen.lines.length || !isComposerSeparator(plain(screen.lines[sep]!))) return []
+  const rows: string[] = []
+  for (let i = sep + 1; i < Math.min(screen.lines.length, sep + 4); i++) {
+    const line = plain(screen.lines[i]!)
+    if (isComposerSeparator(line)) break
+    rows.push(line)
+  }
+  return rows
+}
+
 // Native fields have no type tags. A clipped row can leave a UUID-valued branch
 // visible after the real tail ID disappears. Only a known first-item layout may
 // use its prefix; other layouts need a complete row with one UUID field.
 function footerFields(screen: ViewScreen): string[] | undefined {
   if (!codexComposer(screen, '')) return
-  const footer = screen.lines.slice(screen.y + 1, screen.y + 4).map(plain).filter(line => line.trim())
+  const footer = emptyFooterRows(screen)
   return footer[0]?.split(' · ').map(item => item.trim())
 }
 const isId = (item: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(item)
@@ -774,11 +791,12 @@ function draftFrame(screen: ViewScreen): { start: number; footer: string[]; side
   // Codex can share this hint row with a full, compact or count-only warning notice.
   const hint = withoutWarning(plain(screen.lines[end] ?? '').trim())
   const shell = /\bShell mode$/.test(hint)
-  const side = /(?:^| · | {2,})Side from (?:main|parent) thread\b.* · [^·]+ to (?:close|archive)$/.test(hint)
-  if (end <= screen.y || (!side && !shell && !/\b\d+% context left$/.test(hint))) return
+  const side = /(?:^| · | {2,})Side(?: \d+\/\d+)? from (?:main|parent) thread\b.* · [^·]+ to (?:close|archive)(?:$| · | {2,})/.test(hint)
+  const sideShortcut = /(?:^| · | {2,})(?:\^|ctrl\+)\S+ for side(?:$| · | {2,})/.test(hint)
+  if (end <= screen.y || (!side && !shell && !sideShortcut && !/\b\d+% context left$/.test(hint))) return
   let footer = end
-  while (footer > screen.y + 1 && plain(screen.lines[footer - 1]!).trim()) footer--
-  if (footer <= screen.y + 1 || plain(screen.lines[footer - 1]!).trim()) return
+  while (footer > screen.y + 1 && !isComposerSeparator(plain(screen.lines[footer - 1]!))) footer--
+  if (footer <= screen.y + 1 || !isComposerSeparator(plain(screen.lines[footer - 1]!))) return
   let start = screen.y
   while (start >= 0 && !livePrompt(screen.lines[start] ?? '')) {
     const line = plain(screen.lines[start] ?? '')
@@ -805,7 +823,7 @@ export function readingHold(screen: ViewScreen): 'draft' | 'side' | undefined {
   if (!draft) return
   if (draft.side) return 'side'
   const footer = draft.footer.join('\n')
-  if (!/[`…]/.test(footer) && !/^\s*Main \[default\]/m.test(footer)
+  if (!/[`…]/.test(footer) && !/(?:^| · | {2,})Main \[default\](?:$| · | {2,})/m.test(footer)
     && !draft.footer.some(line => line.split(' · ').some(field => isId(field.trim())))) return 'draft'
 }
 
@@ -816,9 +834,11 @@ export function selectedView<T extends { thread: string; path?: string }>(screen
     const empty = codexComposer(screen, '')
     const draft = empty ? undefined : draftFrame(screen)
     if (draft?.side) return
-    const composer = plain(screen.lines[draft?.start ?? screen.y] ?? '')
+    const promptLine = screen.lines[draft?.start ?? screen.y] ?? ''
+    const composer = plain(promptLine)
     if (!composer.startsWith('› ') && !(draft && composer.startsWith('! '))) return
-    const rows = draft?.footer ?? screen.lines.slice(screen.y + 1, screen.y + 4).map(plain).filter(l => l.trim())
+    if (!empty && !draft && !livePrompt(promptLine)) return
+    const rows = draft?.footer ?? emptyFooterRows(screen)
     const footer = rows.map(row => withoutWarning(row.trim())).join('\n')
     if (identity !== 'none') {
       const fields = draft ? rows[0]?.split(' · ').map(item => item.trim()) : footerFields(screen)
@@ -831,8 +851,8 @@ export function selectedView<T extends { thread: string; path?: string }>(screen
     // native shortcuts after those items clear. Titles can contain backticks.
     const shell = !!draft && composer.startsWith('! ')
     const labelPattern = shell
-      ? /(?:^| · | for (?:agents|shortcuts) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?Shell mode)?$)/gm
-      : /(?:^| · | for (?:agents|shortcuts) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?\d+% context left)?$)/gm
+      ? /(?:^| · | for (?:agents|shortcuts|side) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?Shell mode)?$)/gm
+      : /(?:^| · | for (?:agents|shortcuts|side) +)(Main \[default\]|`([^`\n]+)`)(?= · [^·\n]* for agents\b|[ \t]*(?:(?:· )?\d+% context left)?$)/gm
     const label = [...footer.matchAll(labelPattern)].at(-1)
     if (label?.[1] === 'Main [default]') return family.find(view => view.thread === root)
     if (label?.[2] && (footer.includes(' for agents') || composer.startsWith('› Viewing sub-agent') || draft)) {
