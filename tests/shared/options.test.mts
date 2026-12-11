@@ -15,6 +15,14 @@ test('the sample lists shared defaults in order and each switch can be enabled o
   assert.equal(resolveOptions({}).includeSubagents, true)
   assert.equal(resolveOptions({ includeSubagents: false }).includeSubagents, false)
   assert.equal(resolveOptions({ includeSubagents: 'no' }).includeSubagents, true)
+  assert.equal(DEFAULTS.rateLimitsPercent, 'used')
+  assert.equal(DEFAULTS.rateLimitsTime, 'countdown')
+  assert.equal(resolveOptions({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }).rateLimitsPercent, 'remaining')
+  assert.equal(resolveOptions({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }).rateLimitsTime, 'elapsed')
+  for (const invalid of ['Remaining', 'left', '', true, 1, null]) {
+    assert.equal(resolveOptions({ rateLimitsPercent: invalid }).rateLimitsPercent, 'used')
+    assert.equal(resolveOptions({ rateLimitsTime: invalid }).rateLimitsTime, 'countdown')
+  }
   const uncommented = example.replace(/^(\s*)\/\/ (?=\s*["}])/gm, '$1')
   const sample = parseOptions(uncommented)
   const expectedCustom = { polarity: 'dark', ...PALETTES['agy-tokyonight'] }

@@ -1,5 +1,29 @@
 import { parseCustomTheme, type CustomTheme } from './theme/index.ts'
 
+export const RATE_LIMITS_PERCENT_VALUES = ['used', 'remaining'] as const
+export type RateLimitsPercent = (typeof RATE_LIMITS_PERCENT_VALUES)[number]
+export const RATE_LIMITS_TIME_VALUES = ['countdown', 'elapsed'] as const
+export type RateLimitsTime = (typeof RATE_LIMITS_TIME_VALUES)[number]
+
+export type PickerOptions = {
+  folder: boolean
+  folderFoldThreshold: number
+  model: boolean
+  effort: boolean
+  context: boolean
+  tokens: boolean
+  session: boolean
+  callCounts: boolean
+  includeSubagents: boolean
+  rateLimits: boolean
+  rateLimitsPercent: RateLimitsPercent
+  rateLimitsTime: RateLimitsTime
+  repo: boolean
+  branch: boolean
+  status: boolean
+  theme: string
+}
+
 // Shared and Claude options (DESIGN, "Config"). Keys and defaults match
 // `userConfig` in plugin.json.
 export const DEFAULTS = {
@@ -13,11 +37,13 @@ export const DEFAULTS = {
   callCounts: true,
   includeSubagents: true,
   rateLimits: true,
+  rateLimitsPercent: 'used',
+  rateLimitsTime: 'countdown',
   repo: true,
   branch: true,
   status: true,
   theme: 'auto',
-}
+} as PickerOptions
 
 export type PickerOptionKey = keyof typeof DEFAULTS
 export type Options = typeof DEFAULTS & { customTheme?: CustomTheme }
@@ -80,6 +106,8 @@ export function editOption(text: string, key: PickerOptionKey, value: (typeof DE
 
 export function validOption(key: PickerOptionKey, value: unknown): value is (typeof DEFAULTS)[PickerOptionKey] {
   if (key === 'folderFoldThreshold') return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+  if (key === 'rateLimitsPercent') return typeof value === 'string' && (RATE_LIMITS_PERCENT_VALUES as readonly string[]).includes(value)
+  if (key === 'rateLimitsTime') return typeof value === 'string' && (RATE_LIMITS_TIME_VALUES as readonly string[]).includes(value)
   return typeof value === typeof DEFAULTS[key]
 }
 

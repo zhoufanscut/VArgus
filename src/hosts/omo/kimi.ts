@@ -1,4 +1,4 @@
-import { isRecentUsage, type ApiError, type QuotaReading, type QuotaWindow } from '../../core/limits.ts'
+import { FIVE_HOUR_MS, isRecentUsage, type ApiError, type QuotaReading, type QuotaWindow } from '../../core/limits.ts'
 import type { Labels } from '../../i18n/en.ts'
 import { parseKimiUsage, type KimiUsage } from '../../core/kimi.ts'
 
@@ -31,7 +31,7 @@ export class OmoKimi {
     if (!this.usage || !isRecentUsage(this.usage.at, now)) return this.error ? [this.error] : []
     const { fiveHour, monthly } = this.usage.data
     const windows: QuotaWindow[] = []
-    if (fiveHour) windows.push({ label: labels.fiveHour, ...fiveHour })
+    if (fiveHour) windows.push({ label: labels.fiveHour, ...fiveHour, durationMs: FIVE_HOUR_MS })
     if (monthly) windows.push({ label: labels.monthly, ...monthly })
     return windows
   }

@@ -1,4 +1,4 @@
-import { isRecentUsage, resetTime, type QuotaWindow } from '../../core/limits.ts'
+import { FIVE_HOUR_MS, SEVEN_DAY_MS, isRecentUsage, resetTime, type QuotaWindow } from '../../core/limits.ts'
 import { cacheHitFromSplitInput, initialCounts, initialSession, type Counts } from '../../core/session.ts'
 import type { Values } from '../../core/types.ts'
 import { initialVcs } from '../../core/vcs.ts'
@@ -376,8 +376,18 @@ export function buildOmoValues(
     for (const window of account.windows) {
       if (window.id === 'spend_limit') continue
       if (!nonnegative(window.usedPercent) || window.usedPercent > 100) continue
+      const rawMinutes = window.windowMinutes
+      const rawDurationMs = typeof rawMinutes === 'number' && Number.isFinite(rawMinutes) && rawMinutes > 0
+        ? rawMinutes * 60_000
+        : rawMinutes === undefined
+          ? (window.label === '5h' ? FIVE_HOUR_MS : window.label === '7d' ? SEVEN_DAY_MS : undefined)
+          : undefined
+      const durationMs = rawDurationMs !== undefined && Number.isFinite(rawDurationMs) ? rawDurationMs : undefined
       const reading: QuotaWindow = {
-        label: window.label, percent: window.usedPercent, resetsAt: resetTime(window.resetsAt),
+        label: window.label,
+        percent: window.usedPercent,
+        resetsAt: resetTime(window.resetsAt),
+        ...(durationMs !== undefined ? { durationMs } : {}),
       }
       const kind = window.windowMinutes === 300 || window.label === '5h' ? 'five_hour'
         : window.windowMinutes === 10080 || window.label === '7d' ? 'seven_day' : window.id

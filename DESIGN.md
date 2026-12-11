@@ -121,11 +121,21 @@ replies; rates under `10` show up to one decimal place (`4.3t/s`), rates from
 omitted. Either value is omitted when unavailable, and the existing `tokens`
 switch governs the whole fragment.
 
-Hosts produce ordered [quota readings](src/core/limits.ts), including labels
-and error badges. The [limits fragment](src/render/fragments/limits.ts) rounds
-and colours percentages, formats reset times, skips expired
-windows, and keeps windows without a known reset. Each host decides which
-readings are current or absent.
+Hosts produce ordered [quota readings](src/core/limits.ts), including labels,
+optional fixed window durations (`durationMs`), and error badges. The
+[limits fragment](src/render/fragments/limits.ts) rounds and colours
+percentages, formats countdown or elapsed times with minute precision, skips
+expired windows, and keeps windows without a known reset. By default it shows
+used percentage (`rateLimitsPercent: "used"`, `0%`→`100%`, `alert` at `≥ 80%`)
+and time remaining until reset (`rateLimitsTime: "countdown"`). Setting
+`rateLimitsPercent: "remaining"` displays `100 - used` (`100%`→`0%`, `alert`
+at `≤ 20%`, derived from the same rounded used percentage so both modes flip
+at the same usage point). Setting `rateLimitsTime: "elapsed"` displays
+`clamp(durationMs - (resetsAt - now), 0, durationMs)` (`0m` up to one minute
+below window length, e.g. `4h59m` for `5h`)
+and omits the parenthetical time for windows without a known fixed duration
+(such as Kimi's monthly `1mo` window or fallback/custom windows lacking a
+duration). Each host decides which readings are current or absent.
 
 The [context fragment](src/render/fragments/context.ts) rounds the percentage
 with no text suffixes and defaults unknown context readings to `ctx:0%` across
@@ -143,6 +153,11 @@ The shared `callCounts` setting controls the tool, agent and skill counts togeth
 The shared `includeSubagents` setting defaults to `true`, folding attributable
 subagent tokens and call counts into session totals; setting it to `false` keeps
 counts on the active conversation only.
+The shared `rateLimitsPercent` (`"used"` or `"remaining"`, default `"used"`)
+and `rateLimitsTime` (`"countdown"` or `"elapsed"`, default `"countdown"`)
+options control rate-limit direction across all four hosts; invalid values keep
+the defaults and trigger warnings in `vargus doctor` (and denials on direct
+`/config` edits in Claude Code).
 Codex's [startup hook option](src/hosts/codex/options.ts) defaults on.
 Explicit activation or hook installation enables its tmux integration.
 
@@ -344,7 +359,8 @@ expanding content from paths or branches.
 Element-to-token mappings follow the [visual grammar](#visual-grammar).
 Readings with a threshold use two flat tiers (`calm` / `alert`):
 
-- `ctx` and rate-limit percentages flip at 80%.
+- `ctx` flips at 80%; rate-limit percentages flip at `≥ 80%` in `"used"` mode
+  and `≤ 20%` in `"remaining"` mode.
 - `tokens` flips at `8.00M` (7,995,000 tokens, matching two-decimal `M` rounding
   from `7.99M` to `8.00M`) by default (`includeSubagents: true`) and at `2.00M`
   (1,995,000 tokens, rounding from `1.99M`) when `includeSubagents` is `false`.

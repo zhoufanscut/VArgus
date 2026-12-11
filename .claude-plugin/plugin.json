@@ -68,8 +68,28 @@
     "rateLimits": {
       "type": "boolean",
       "title": "Rate limits",
-      "description": "Show the 5-hour and 7-day limits with time to reset (5h:4%(4h37m))",
+      "description": "Show the 5-hour and 7-day limits with countdown or elapsed time (5h:4%(4h37m))",
       "default": true
+    },
+    "rateLimitsPercent": {
+      "type": "string",
+      "title": "Rate limits: percentage",
+      "description": "Show used (0% to 100%, alert >=80%) or remaining (100% to 0%, alert <=20%) quota",
+      "default": "used",
+      "options": [
+        "used",
+        "remaining"
+      ]
+    },
+    "rateLimitsTime": {
+      "type": "string",
+      "title": "Rate limits: time",
+      "description": "Show time remaining until reset (countdown) or elapsed in the window (elapsed)",
+      "default": "countdown",
+      "options": [
+        "countdown",
+        "elapsed"
+      ]
     },
     "repo": {
       "type": "boolean",

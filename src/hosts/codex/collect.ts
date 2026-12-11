@@ -115,8 +115,16 @@ export class CodexCollector {
   private window(w: Limits['primary'], fallbackLabel: string): QuotaWindow | undefined {
     if (!w) return undefined
     const mins = w.windowDurationMins
-    const label = mins == null || !Number.isFinite(mins) || mins <= 0 ? fallbackLabel
-      : mins % 1440 === 0 ? `${mins / 1440}d` : mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`
-    return { label, percent: w.usedPercent, resetsAt: w.resetsAt == null ? null : w.resetsAt * 1000 }
+    if (mins == null || !Number.isFinite(mins) || mins <= 0) {
+      return { label: fallbackLabel, percent: w.usedPercent, resetsAt: w.resetsAt == null ? null : w.resetsAt * 1000 }
+    }
+    const label = mins % 1440 === 0 ? `${mins / 1440}d` : mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`
+    const durationMs = mins * 60_000
+    return {
+      label,
+      percent: w.usedPercent,
+      resetsAt: w.resetsAt == null ? null : w.resetsAt * 1000,
+      ...(Number.isFinite(durationMs) ? { durationMs } : {}),
+    }
   }
 }

@@ -284,6 +284,8 @@ test('doctor warns on unknown, retired, or invalid vargus.jsonc options while ke
       spendLimit: true,
       theme: 'aurora',
       folderFoldThreshold: 0,
+      rateLimitsPercent: 'left',
+      rateLimitsTime: 'clock',
       codexAutoStart: 'yes',
       customTheme: {
         polarity: 'sepia',
@@ -305,6 +307,8 @@ test('doctor warns on unknown, retired, or invalid vargus.jsonc options while ke
     assert.match(details, /"spendLimit" was removed and is ignored/)
     assert.match(details, /unknown theme "aurora"/)
     assert.match(details, /"folderFoldThreshold" expects a positive integer/)
+    assert.match(details, /"rateLimitsPercent" expects "used" or "remaining"/)
+    assert.match(details, /"rateLimitsTime" expects "countdown" or "elapsed"/)
     assert.match(details, /"codexAutoStart" expects a boolean/)
     assert.match(details, /invalid customTheme\.polarity/)
     assert.match(details, /invalid customTheme\.text/)
@@ -321,10 +325,12 @@ test('doctor warns on unknown, retired, or invalid vargus.jsonc options while ke
     assert.equal(nonObj.config.status, 'warn')
     assert.match(nonObj.config.details?.join('\n') ?? '', /"customTheme" must be an object/)
 
-    // Valid configuration with codexAutoStart, spaced theme alias, and partial customTheme reports ok.
+    // Valid configuration with codexAutoStart, rate-limit modes, spaced theme alias, and partial customTheme reports ok.
     await writeFile(join(checkout, 'vargus.jsonc'), JSON.stringify({
       codexAutoStart: false,
       folderFoldThreshold: 16,
+      rateLimitsPercent: 'remaining',
+      rateLimitsTime: 'elapsed',
       theme: 'agy tokyonight',
       customTheme: { polarity: 'dark', label: '#112233' },
     }))
@@ -334,7 +340,7 @@ test('doctor warns on unknown, retired, or invalid vargus.jsonc options while ke
       resolveOmoDir: async () => { throw new Error('omo unavailable') },
     })
     assert.equal(okReport.config.status, 'ok')
-    assert.match(okReport.config.summary, /valid \(4 overrides\)/)
+    assert.match(okReport.config.summary, /valid \(6 overrides\)/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

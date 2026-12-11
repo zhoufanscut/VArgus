@@ -17,7 +17,7 @@ import {
 } from '../../src/hosts/antigravity/transcript.ts'
 import { POLL_MS, readCachedVcs } from '../../src/hosts/antigravity/vcs.ts'
 import { en } from '../../src/i18n/en.ts'
-import { DEFAULTS } from '../../src/options.ts'
+import { DEFAULTS, type Options } from '../../src/options.ts'
 import { limits } from '../../src/render/fragments/limits.ts'
 import { antigravityDisplay, shortAntigravityModelName } from '../../src/hosts/antigravity/display.ts'
 import { model } from '../../src/render/fragments/model.ts'
@@ -108,9 +108,9 @@ test('Antigravity colour follows the published default or the high cutoff', () =
 
 test('Antigravity quota maps active model group and skips disabled or expired windows', () => {
   const now = Date.parse('2026-11-14T01:00:00Z')
-  function draw(payload: AntigravityPayload) {
+  function draw(payload: AntigravityPayload, o: Partial<Options> = {}) {
     const v = collectAntigravityPayload(payload, { now })
-    return limits({ v, display: antigravityDisplay(v.session), o: DEFAULTS, l: en, t: plain, now })
+    return limits({ v, display: antigravityDisplay(v.session), o: { ...DEFAULTS, ...o }, l: en, t: plain, now })
   }
   const quota: NonNullable<AntigravityPayload['quota']> = {
     'gemini-5h': { remaining_fraction: 0.96, reset_time: '2026-11-14T05:37:00Z' },
@@ -124,6 +124,7 @@ test('Antigravity quota maps active model group and skips disabled or expired wi
     quota,
   }
   assert.equal(draw(gemini), '5h:4%(4h37m) 7d:39%(6d6h)')
+  assert.equal(draw(gemini, { rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }), '5h:96%(23m) 7d:61%(18h0m)')
 
   const claude = {
     model: { display_name: 'Claude Opus 5.5 (High)', effort: 'high' },

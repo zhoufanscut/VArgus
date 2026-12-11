@@ -2,6 +2,7 @@ import { staleLine, staleParts } from '../../src/render/freshness.ts'
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { FIVE_HOUR_MS, SEVEN_DAY_MS } from '../../src/core/limits.ts'
 import type { Fragment, FragmentInput, Values } from '../../src/core/types.ts'
 import { resolveLabels } from '../../src/i18n/index.ts'
 import { en } from '../../src/i18n/en.ts'
@@ -202,6 +203,69 @@ test('quota windows retain labels, clamp percents, format reset times, and paint
       styled.t.paint('alert', '[API AUTH]'),
       styled.t.paint('alert', '[API ERR]'),
     ].join(' '),
+  )
+})
+
+test('quota windows support remaining percent (alert <=20%) and elapsed time (omitted when duration unknown)', () => {
+  const MIN = 60_000
+  const base = makeTheme('graphite', true)
+  const tagged = {
+    ...base,
+    paint: (c: Parameters<typeof base.paint>[0], text: string) => `<${typeof c === 'string' ? c : 'rgb'}>${text}`,
+  }
+  const make = (o: Partial<Options>, limitList: Values['limits'], styled = false): FragmentInput => {
+    const f = input(undefined, o)
+    f.v.limits = limitList
+    if (styled) f.t = tagged
+    return f
+  }
+
+  const windows: Values['limits'] = [
+    { label: '5h', percent: 4, resetsAt: 277 * MIN, durationMs: FIVE_HOUR_MS },
+    { label: '7d', percent: 39.4, resetsAt: ((5 * 24 + 6) * 60 + 30) * MIN, durationMs: SEVEN_DAY_MS },
+    { label: '1mo', percent: 11, resetsAt: 12 * 24 * 60 * MIN },
+  ]
+  assert.equal(limits(make({}, windows)), '5h:4%(4h37m) 7d:39%(5d6h) 1mo:11%(12d0h)')
+  assert.equal(limits(make({ rateLimitsPercent: 'remaining' }, windows)), '5h:96%(4h37m) 7d:61%(5d6h) 1mo:89%(12d0h)')
+  assert.equal(limits(make({ rateLimitsTime: 'elapsed' }, windows)), '5h:4%(23m) 7d:39%(1d17h) 1mo:11%')
+  assert.equal(
+    limits(make({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }, windows)),
+    '5h:96%(23m) 7d:61%(1d17h) 1mo:89%',
+  )
+
+  // Boundary rounding and alert parity: 79.4 -> 79% used / 21% remaining (calm); 79.5 -> 80% used / 20% remaining (alert).
+  const edges: Values['limits'] = [
+    { label: 'a', percent: -5, resetsAt: null },
+    { label: 'b', percent: 79.4, resetsAt: null },
+    { label: 'c', percent: 79.5, resetsAt: null },
+    { label: 'd', percent: 120, resetsAt: null },
+  ]
+  assert.equal(
+    limits(make({ rateLimitsPercent: 'used' }, edges, true)),
+    '<label>a:<calm>0% <label>b:<calm>79% <label>c:<alert>80% <label>d:<alert>100%',
+  )
+  assert.equal(
+    limits(make({ rateLimitsPercent: 'remaining' }, edges, true)),
+    '<label>a:<calm>100% <label>b:<calm>21% <label>c:<alert>20% <label>d:<alert>0%',
+  )
+
+  // Elapsed boundaries: just started (0m), just before reset (4h59m), clock skew (> durationMs -> 0m),
+  // expired (omitted), null resetsAt (no time), and invalid durations (omitted time).
+  const elapsedEdges: Values['limits'] = [
+    { label: 'start', percent: 0, resetsAt: FIVE_HOUR_MS - 20_000, durationMs: FIVE_HOUR_MS },
+    { label: 'end', percent: 90, resetsAt: 20_000, durationMs: FIVE_HOUR_MS },
+    { label: 'skew', percent: 1, resetsAt: FIVE_HOUR_MS + 2 * MIN, durationMs: FIVE_HOUR_MS },
+    { label: 'expired', percent: 50, resetsAt: 0, durationMs: FIVE_HOUR_MS },
+    { label: 'noReset', percent: 10, resetsAt: null, durationMs: FIVE_HOUR_MS },
+    { label: 'zeroDur', percent: 10, resetsAt: 10 * MIN, durationMs: 0 },
+    { label: 'negDur', percent: 10, resetsAt: 10 * MIN, durationMs: -MIN },
+    { label: 'nanDur', percent: 10, resetsAt: 10 * MIN, durationMs: Number.NaN },
+    { label: 'infDur', percent: 10, resetsAt: 10 * MIN, durationMs: Number.POSITIVE_INFINITY },
+    'rate_limited',
+  ]
+  assert.equal(
+    limits(make({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }, elapsedEdges)),
+    'start:100%(0m) end:10%(4h59m) skew:99%(0m) noReset:90% zeroDur:90% negDur:90% nanDur:90% infDur:90% [API 429]',
   )
 })
 

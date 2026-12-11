@@ -14,7 +14,9 @@
   // "includeSubagents": true,  // Include subagent tokens, tools, agents and skills.
 
   // Rate limits
-  // "rateLimits": true,        // Show usage and reset times for available limits.
+  // "rateLimits": true,             // Show usage and reset times for available limits.
+  // "rateLimitsPercent": "used",    // "used" (0%->100%, alert >=80%) or "remaining" (100%->0%, alert <=20%).
+  // "rateLimitsTime": "countdown",  // "countdown" (time until reset) or "elapsed" (time since window start; omitted if length unknown).
 
   // Repository display
   // "repo": true,           // Show the repository name.

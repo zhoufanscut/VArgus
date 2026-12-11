@@ -1,3 +1,4 @@
+import { FIVE_HOUR_MS, SEVEN_DAY_MS } from '../core/limits.ts'
 import type { Rgb, Values } from '../core/types.ts'
 import { initialSession } from '../core/session.ts'
 import { resolveLabels } from '../i18n/index.ts'
@@ -65,8 +66,8 @@ function sampleValues(isWsl: boolean): { calm: Values; alert: Values } {
         counts: { tokens: 69_500, ...baseCounts },
       },
       limits: [
-        { label: '5h', percent: 4, resetsAt: (4 * 60 + 37) * 60_000 },
-        { label: '7d', percent: 39, resetsAt: (5 * 24 + 6) * 3_600_000 },
+        { label: '5h', percent: 4, resetsAt: (4 * 60 + 37) * 60_000, durationMs: FIVE_HOUR_MS },
+        { label: '7d', percent: 39, resetsAt: (5 * 24 + 6) * 3_600_000, durationMs: SEVEN_DAY_MS },
       ],
       vcs: {
         kind: 'git',
@@ -93,7 +94,7 @@ function sampleValues(isWsl: boolean): { calm: Values; alert: Values } {
       },
       limits: [
         'rate_limited',
-        { label: '7d', percent: 88, resetsAt: (5 * 24 + 6) * 3_600_000 },
+        { label: '7d', percent: 88, resetsAt: (5 * 24 + 6) * 3_600_000, durationMs: SEVEN_DAY_MS },
       ],
       vcs: {
         kind: 'git',

@@ -254,6 +254,8 @@ export function registerConfig(on: On, given: PluginOptions, apply: (changes: Pa
     if (!key || e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) return next(e)
     if (!validOption(key, e.value)) {
       if (key === 'folderFoldThreshold') return { deny: 'Folder fold threshold must be a positive whole number.' }
+      if (key === 'rateLimitsPercent') return { deny: 'Rate-limit percentage must be "used" or "remaining".' }
+      if (key === 'rateLimitsTime') return { deny: 'Rate-limit time must be "countdown" or "elapsed".' }
       return next(e)
     }
     const path = filePath($)

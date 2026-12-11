@@ -8,6 +8,8 @@ import { readFileSync } from 'node:fs'
 
 type Manifest = {
   userConfig: Record<string, { default: unknown; options?: unknown[] }> & {
+    rateLimitsPercent: { default: unknown; options: string[] }
+    rateLimitsTime: { default: unknown; options: string[] }
     theme: { default: unknown; options: string[] }
   }
 }
@@ -39,11 +41,19 @@ test('plugin.json userConfig defaults match src/options.ts DEFAULTS', () => {
   assert.equal(JSON.stringify(config), JSON.stringify(defaults), 'option key order in plugin.json must match options.ts')
 })
 
-test('plugin.json theme picker options match auto and src/theme/palettes.ts', () => {
+test('plugin.json picker options match src/options.ts and src/theme/palettes.ts', () => {
   const manifest = readManifest()
   const palettes = readFileSync('src/theme/palettes.ts', 'utf8').replace(/\r\n/g, '\n')
   const names = [...palettes.matchAll(/^  (?:'([a-z0-9-]+)'|(\w+)): \{$/gm)].map(m => m[1] ?? m[2]!)
   const picker = manifest.userConfig.theme.options
   assert.ok(names.length >= 5, `expected >= 5 palettes, got ${names.length}`)
   assert.deepEqual(picker, ['auto', ...names])
+  const optionsSrc = readFileSync('src/options.ts', 'utf8').replace(/\r\n/g, '\n')
+  const readConstList = (constName: string): string[] => {
+    const match = optionsSrc.match(new RegExp(`export const ${constName} = \\[([^\\]]+)\\] as const`))
+    assert.ok(match, `${constName} not found in src/options.ts`)
+    return [...match[1]!.matchAll(/'([^']+)'/g)].map(m => m[1]!)
+  }
+  assert.deepEqual(manifest.userConfig.rateLimitsPercent.options, readConstList('RATE_LIMITS_PERCENT_VALUES'))
+  assert.deepEqual(manifest.userConfig.rateLimitsTime.options, readConstList('RATE_LIMITS_TIME_VALUES'))
 })

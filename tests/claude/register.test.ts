@@ -962,4 +962,55 @@ describe('register: the line as the host sets it up', () => {
     state.file = '{"theme":"daylight"}'
     expect(await line(clock, w)).toContain(makeTheme('daylight', false).paint('sep', ' | '))
   })
+
+  test('rateLimitsPercent and rateLimitsTime live-reload, sync via /config picker, and reject invalid direct edits', NO_VCS, async ($, on) => {
+    const { clock, w, rows, edits, state, command } = sharedPicker($, on)
+    const provider = { plugin: 'vargus@vargus', tier: 'user' as const }
+    const pctRow: ConfigRow = {
+      key: 'vargus.rateLimitsPercent', label: 'Rate limits: percentage', kind: 'choice', value: 'used', provider, isLocked: false,
+    }
+    const timeRow: ConfigRow = {
+      key: 'vargus.rateLimitsTime', label: 'Rate limits: time', kind: 'choice', value: 'countdown', provider, isLocked: false,
+    }
+    rows.push(pctRow, timeRow)
+    const theme = makeTheme('claude-terracotta', false)
+    await $.session.start(start)
+    await $.session.measure({
+      context: { window: 200_000, percent: 10 },
+      changed: ['rateLimits'],
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: 4, resetsAt: new Date(277 * 60_000 + 2000).toISOString() },
+      ],
+    })
+    const initial = await line(clock, w)
+    expect(initial).toContain(
+      theme.paint('label', '5h:') + theme.paint('calm', '4%') + theme.paint('detail', '(4h37m)'),
+    )
+
+    state.file = '{"rateLimitsPercent":"remaining","rateLimitsTime":"elapsed"}'
+    const updated = await line(clock, w)
+    expect(updated).toContain(
+      theme.paint('label', '5h:') + theme.paint('calm', '96%') + theme.paint('detail', '(23m)'),
+    )
+
+    // Opening /config syncs both choice rows from vargus.jsonc and records backups; removing restores defaults.
+    await command('config')
+    expect(pctRow.value).toBe('remaining')
+    expect(timeRow.value).toBe('elapsed')
+    expect(edits).toEqual(['vargus.rateLimitsPercent', 'vargus.rateLimitsTime'])
+
+    state.file = '{}'
+    await command('config')
+    expect(pctRow.value).toBe('used')
+    expect(timeRow.value).toBe('countdown')
+
+    const badPct = await $.config.set({
+      key: 'vargus.rateLimitsPercent', previous: 'used', value: 'left', provider, origin: { kind: 'composer' },
+    })
+    expect(badPct).toEqual({ deny: 'Rate-limit percentage must be "used" or "remaining".' })
+    const badTime = await $.config.set({
+      key: 'vargus.rateLimitsTime', previous: 'countdown', value: 'clock', provider, origin: { kind: 'composer' },
+    })
+    expect(badTime).toEqual({ deny: 'Rate-limit time must be "countdown" or "elapsed".' })
+  })
 })

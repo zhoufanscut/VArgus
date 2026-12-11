@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { FIVE_HOUR_MS, SEVEN_DAY_MS } from '../../src/core/limits.ts'
 import { CodexCollector } from '../../src/hosts/codex/collect.ts'
 import { render } from '../../src/render/index.ts'
 import { codexDisplay } from '../../src/hosts/codex/display.ts'
@@ -84,14 +85,14 @@ test('Codex quota windows use reported duration and sparse notifications preserv
     limitId: 'codex', primary: { usedPercent: 25, windowDurationMins: 15, resetsAt: 9000000000 }, secondary: null,
   })
   const bothWindows = [
-    { label: '15m', percent: 25, resetsAt: 9_000_000_000_000 },
-    { label: '7d', percent: 61, resetsAt: 9_000_000_000_000 },
+    { label: '15m', percent: 25, resetsAt: 9_000_000_000_000, durationMs: 15 * 60_000 },
+    { label: '7d', percent: 61, resetsAt: 9_000_000_000_000, durationMs: SEVEN_DAY_MS },
   ]
   assert.deepEqual(c.snapshot()!.limits, bothWindows)
   c.updateLimits({
     limitId: 'model', normalModelSlug: 'gpt-6.1-sol', primary: { usedPercent: 70, windowDurationMins: 300, resetsAt: null },
   })
-  assert.deepEqual(c.snapshot()!.limits, [{ label: '5h', percent: 70, resetsAt: null }])
+  assert.deepEqual(c.snapshot()!.limits, [{ label: '5h', percent: 70, resetsAt: null, durationMs: FIVE_HOUR_MS }])
   c.snapshot()!.session.model = 'gpt-6-luna'
   assert.deepEqual(c.snapshot()!.limits, bothWindows)
   c.updateLimits({
@@ -113,6 +114,13 @@ test('Codex quota windows use reported duration and sparse notifications preserv
     { label: '1st', percent: 30, resetsAt: null },
     { label: '2nd', percent: 55, resetsAt: null },
   ])
+  c.updateLimits({
+    limitId: 'overflow', normalModelSlug: 'gpt-6-overflow',
+    primary: { usedPercent: 10, windowDurationMins: 1e305, resetsAt: null },
+    secondary: null,
+  })
+  c.snapshot()!.session.model = 'gpt-6-overflow'
+  assert.equal(Object.hasOwn(c.snapshot()!.limits[0] as object, 'durationMs'), false)
 })
 
 test('item identities prevent duplicate tool counts; messages and subagent tools do not inflate lead counts', () => {

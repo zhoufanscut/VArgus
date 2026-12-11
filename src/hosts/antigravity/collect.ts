@@ -1,4 +1,4 @@
-import { resetTime, type QuotaWindow } from '../../core/limits.ts'
+import { FIVE_HOUR_MS, SEVEN_DAY_MS, resetTime, type QuotaWindow } from '../../core/limits.ts'
 import { en, type Labels } from '../../i18n/en.ts'
 import { cacheHitFromSplitInput, initialSession } from '../../core/session.ts'
 import type { Values } from '../../core/types.ts'
@@ -150,10 +150,20 @@ export function collectAntigravityLimits(
     : findSingleSuffixBucket(quota, '-weekly')
 
   if (validBucket(fiveHourBucket)) {
-    limits.push({ label: labels.fiveHour, percent: bucketPercentUsed(fiveHourBucket), resetsAt: bucketResetTime(fiveHourBucket, now) })
+    limits.push({
+      label: labels.fiveHour,
+      percent: bucketPercentUsed(fiveHourBucket),
+      resetsAt: bucketResetTime(fiveHourBucket, now),
+      durationMs: FIVE_HOUR_MS,
+    })
   }
   if (validBucket(weeklyBucket)) {
-    limits.push({ label: labels.sevenDay, percent: bucketPercentUsed(weeklyBucket), resetsAt: bucketResetTime(weeklyBucket, now) })
+    limits.push({
+      label: labels.sevenDay,
+      percent: bucketPercentUsed(weeklyBucket),
+      resetsAt: bucketResetTime(weeklyBucket, now),
+      durationMs: SEVEN_DAY_MS,
+    })
   }
 
   return limits

@@ -8,7 +8,7 @@ import { claudeDisplay } from '../../src/hosts/claude/display'
 import { initialVcs } from '../../src/hosts/claude/collect/vcs'
 import type { FragmentInput, Theme } from '../../src/core/types'
 import { en, type Labels } from '../../src/i18n/en'
-import { DEFAULTS } from '../../src/options'
+import { DEFAULTS, type Options } from '../../src/options'
 import { limits } from '../../src/render/fragments/limits'
 import { makeTheme } from '../../src/theme'
 
@@ -21,7 +21,7 @@ const at = (ms: number) => new Date(NOW + ms).toISOString()
 
 function draw(
   limitsValues: Partial<ClaudeLimits>,
-  { l = en as Labels, t = makeTheme('graphite', true) }: { l?: Labels; t?: Theme } = {},
+  { l = en as Labels, t = makeTheme('graphite', true), o = {} }: { l?: Labels; t?: Theme; o?: Partial<Options> } = {},
 ): string | null {
   const f: FragmentInput = {
     v: {
@@ -31,7 +31,7 @@ function draw(
       vcs: initialVcs(),
     },
     display: claudeDisplay(initialSession()),
-    o: DEFAULTS,
+    o: { ...DEFAULTS, ...o },
     l,
     t,
     now: NOW,
@@ -112,6 +112,10 @@ describe('limits fragment', () => {
       .toBe('<label>1mo:<calm>12%<detail>(5m)')
     expect(draw({ engine: [{ kind: 'five_hour', percentUsed: 79.4 }, { kind: 'seven_day', percentUsed: 79.5 }] }, { t }))
       .toBe('<label>5h:<calm>79% <label>7d:<alert>80%')
+    expect(draw(
+      { engine: [{ kind: 'five_hour', percentUsed: 79.4 }, { kind: 'seven_day', percentUsed: 79.5 }] },
+      { t, o: { rateLimitsPercent: 'remaining' } },
+    )).toBe('<label>5h:<calm>21% <label>7d:<alert>20%')
     expect(draw({ error: 'rate_limited' }, { t })).toBe('<alert>[API 429]')
     expect(draw({ error: 'auth' }, { t })).toBe('<alert>[API AUTH]')
     expect(draw({ error: 'network' }, { t })).toBe('<alert>[API ERR]')
@@ -132,6 +136,18 @@ describe('limits fragment', () => {
 
   test('no data: no fragment', async () => {
     expect(draw({})).toBeNull()
+  })
+
+  test('remaining percent and elapsed time work on 5h/7d and omit unknown-duration times (1mo, custom)', async () => {
+    const fiveHour = { percent: 24.53, resetsAt: NOW + 277 * MIN }
+    const monthly = { percent: 11.09, resetsAt: NOW + 31 * 24 * 60 * MIN }
+    const custom = { kind: 'custom_quota' as 'five_hour', label: 'extra', percentUsed: 40, resetsAt: at(90 * MIN) }
+    expect(draw({ engine: [...engine, custom], ...good(api({ monthly })) }, {
+      o: { rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' },
+    })).toBe('5h:96%(23m) 7d:61%(1d17h) extra:60% 1mo:89%')
+    expect(draw(good(api({ fiveHour, monthly })), {
+      o: { rateLimitsTime: 'elapsed' },
+    })).toBe('5h:25%(23m) 1mo:11%')
   })
 })
 

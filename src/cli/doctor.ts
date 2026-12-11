@@ -116,7 +116,13 @@ function validateConfigSemantics(parsed: Record<string, unknown>): string[] {
     if (Object.hasOwn(DEFAULTS, key)) {
       const optionKey = key as PickerOptionKey
       if (!validOption(optionKey, value)) {
-        const expected = optionKey === 'folderFoldThreshold' ? 'a positive integer' : `a ${typeof DEFAULTS[optionKey]}`
+        const expected = optionKey === 'folderFoldThreshold'
+          ? 'a positive integer'
+          : optionKey === 'rateLimitsPercent'
+            ? '"used" or "remaining"'
+            : optionKey === 'rateLimitsTime'
+              ? '"countdown" or "elapsed"'
+              : `a ${typeof DEFAULTS[optionKey]}`
         warnings.push(`"${key}" expects ${expected}`)
       } else if (optionKey === 'theme') {
         const themeName = value as string

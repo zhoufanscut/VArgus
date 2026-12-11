@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MAX_STALE_MS } from '../../src/core/limits.ts'
+import { FIVE_HOUR_MS, MAX_STALE_MS, SEVEN_DAY_MS } from '../../src/core/limits.ts'
 import {
   collectOmo,
   collectOmoAgents,
@@ -174,6 +174,9 @@ test('quotas show window labels without account names, omit spend_limit, and kee
       { id: 'spend_limit', label: 'spend', windowMinutes: 10080, usedPercent: 55 },
       { id: 'spend_limit', label: '5h', windowMinutes: 300, usedPercent: 20 },
       { id: 'codex:review', label: 'review', windowMinutes: 120, usedPercent: 100 },
+      { id: 'custom:unbounded', label: 'custom', usedPercent: 15, resetsAt: new Date(now + 1000).toISOString() },
+      { id: 'custom:bad', label: '5h', windowMinutes: 0, usedPercent: 25, resetsAt: new Date(now + 1000).toISOString() },
+      { id: 'custom:overflow', label: 'huge', windowMinutes: 1e305, usedPercent: 35, resetsAt: new Date(now + 1000).toISOString() },
     ],
   }, {
     provider: 'chatgpt-subscription', account: 'b', reportedAt: new Date(now).toISOString(), error: 'auth stale',
@@ -181,10 +184,13 @@ test('quotas show window labels without account names, omit spend_limit, and kee
   }]
   const limits = (await collectOmo(host().ctx, accounts, undefined, now)).limits
   assert.deepEqual(limits, [
-    { label: '5h', percent: 0, resetsAt: null },
-    { label: '5h', percent: 50, resetsAt: null },
-    { label: '7d', percent: 40, resetsAt: now + 1000 },
-    { label: 'review', percent: 100, resetsAt: null },
+    { label: '5h', percent: 0, resetsAt: null, durationMs: FIVE_HOUR_MS },
+    { label: '5h', percent: 25, resetsAt: now + 1000 },
+    { label: '5h', percent: 50, resetsAt: null, durationMs: FIVE_HOUR_MS },
+    { label: '7d', percent: 40, resetsAt: now + 1000, durationMs: SEVEN_DAY_MS },
+    { label: 'review', percent: 100, resetsAt: null, durationMs: 120 * 60_000 },
+    { label: 'custom', percent: 15, resetsAt: now + 1000 },
+    { label: 'huge', percent: 35, resetsAt: now + 1000 },
   ])
 })
 
