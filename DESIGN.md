@@ -125,7 +125,8 @@ Hosts produce ordered [quota readings](src/core/limits.ts), including labels,
 optional fixed window durations (`durationMs`), and error badges. The
 [limits fragment](src/render/fragments/limits.ts) rounds and colours
 percentages, formats countdown or elapsed times with minute precision, skips
-expired windows, and keeps windows without a known reset. By default it shows
+expired or non-finite-percentage windows, and keeps windows whose reset time
+is missing or non-finite without a parenthetical time. By default it shows
 used percentage (`rateLimitsPercent: "used"`, `0%`→`100%`, `alert` at `≥ 80%`)
 and time remaining until reset (`rateLimitsTime: "countdown"`). Setting
 `rateLimitsPercent: "remaining"` displays `100 - used` (`100%`→`0%`, `alert`

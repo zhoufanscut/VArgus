@@ -149,6 +149,17 @@ describe('limits fragment', () => {
       o: { rateLimitsTime: 'elapsed' },
     })).toBe('5h:25%(23m) 1mo:11%')
   })
+
+  test('non-finite engine percentages are dropped and do not shadow a valid Kimi 5h fallback', async () => {
+    const fiveHour = { percent: 25, resetsAt: NOW + 277 * MIN }
+    const badEngine = [
+      { kind: 'five_hour' as const, percentUsed: Number.NaN, resetsAt: at(277 * MIN) },
+      { kind: 'seven_day' as const, percentUsed: Number.POSITIVE_INFINITY, resetsAt: at(277 * MIN) },
+      { kind: 'custom_quota' as 'five_hour', label: 'extra', percentUsed: Number.NEGATIVE_INFINITY },
+    ]
+    expect(draw({ engine: badEngine })).toBeNull()
+    expect(draw({ engine: badEngine, ...good(api({ fiveHour })) })).toBe('5h:25%(4h37m)')
+  })
 })
 
 describe('Retry-After parser', () => {

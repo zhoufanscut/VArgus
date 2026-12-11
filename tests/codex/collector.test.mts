@@ -116,11 +116,20 @@ test('Codex quota windows use reported duration and sparse notifications preserv
   ])
   c.updateLimits({
     limitId: 'overflow', normalModelSlug: 'gpt-6-overflow',
-    primary: { usedPercent: 10, windowDurationMins: 1e305, resetsAt: null },
-    secondary: null,
+    primary: { usedPercent: 10, windowDurationMins: 1e305, resetsAt: 1e306 },
+    secondary: { usedPercent: 20, windowDurationMins: 300, resetsAt: Number.NaN },
   })
   c.snapshot()!.session.model = 'gpt-6-overflow'
   assert.equal(Object.hasOwn(c.snapshot()!.limits[0] as object, 'durationMs'), false)
+  assert.equal((c.snapshot()!.limits[0] as { resetsAt: number | null }).resetsAt, null)
+  assert.deepEqual(c.snapshot()!.limits[1], { label: '5h', percent: 20, resetsAt: null, durationMs: FIVE_HOUR_MS })
+  c.updateLimits({
+    limitId: 'nonfinite', normalModelSlug: 'gpt-6-nonfinite',
+    primary: { usedPercent: Number.NaN, windowDurationMins: 300, resetsAt: 9000000000 },
+    secondary: { usedPercent: Number.POSITIVE_INFINITY, windowDurationMins: 10080, resetsAt: Number.NEGATIVE_INFINITY },
+  })
+  c.snapshot()!.session.model = 'gpt-6-nonfinite'
+  assert.deepEqual(c.snapshot()!.limits, [])
 })
 
 test('item identities prevent duplicate tool counts; messages and subagent tools do not inflate lead counts', () => {

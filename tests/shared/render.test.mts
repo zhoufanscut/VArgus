@@ -267,6 +267,22 @@ test('quota windows support remaining percent (alert <=20%) and elapsed time (om
     limits(make({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }, elapsedEdges)),
     'start:100%(0m) end:10%(4h59m) skew:99%(0m) noReset:90% zeroDur:90% negDur:90% nanDur:90% infDur:90% [API 429]',
   )
+
+  // Non-finite percents are skipped; non-finite reset times (and subtraction overflow) keep the window without a time.
+  const nonFinite: Values['limits'] = [
+    { label: 'nanPct', percent: Number.NaN, resetsAt: 10 * MIN, durationMs: FIVE_HOUR_MS },
+    { label: 'infPct', percent: Number.POSITIVE_INFINITY, resetsAt: 10 * MIN, durationMs: FIVE_HOUR_MS },
+    { label: 'negInfPct', percent: Number.NEGATIVE_INFINITY, resetsAt: 10 * MIN, durationMs: FIVE_HOUR_MS },
+    { label: 'nanReset', percent: 4, resetsAt: Number.NaN, durationMs: FIVE_HOUR_MS },
+    { label: 'infReset', percent: 4, resetsAt: Number.POSITIVE_INFINITY, durationMs: FIVE_HOUR_MS },
+    { label: 'negInfReset', percent: 4, resetsAt: Number.NEGATIVE_INFINITY, durationMs: FIVE_HOUR_MS },
+  ]
+  assert.equal(limits(make({ rateLimitsPercent: 'used', rateLimitsTime: 'countdown' }, nonFinite)), 'nanReset:4% infReset:4% negInfReset:4%')
+  assert.equal(limits(make({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }, nonFinite)), 'nanReset:96% infReset:96% negInfReset:96%')
+  assert.equal(limits(make({}, nonFinite.slice(0, 3))), null)
+  const overflowDiff = make({ rateLimitsTime: 'countdown' }, [{ label: '5h', percent: 4, resetsAt: 1e308, durationMs: FIVE_HOUR_MS }])
+  overflowDiff.now = -1e308
+  assert.equal(limits(overflowDiff), '5h:4%')
 })
 
 test('stale rows style the separator and marker, fit complete readings, handle WSL and leave empty rows empty', () => {

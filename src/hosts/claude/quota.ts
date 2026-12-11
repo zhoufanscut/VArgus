@@ -26,7 +26,8 @@ export function initialClaudeLimits(): ClaudeLimits {
   return { engine: [], api: null, lastSuccessAt: null, error: null }
 }
 
-function engineWindow(raw: EngineWindow, label: string, durationMs?: number): QuotaWindow {
+function engineWindow(raw: EngineWindow, label: string, durationMs?: number): QuotaWindow | undefined {
+  if (typeof raw.percentUsed !== 'number' || !Number.isFinite(raw.percentUsed)) return undefined
   return {
     label,
     percent: raw.percentUsed,
@@ -38,14 +39,23 @@ function engineWindow(raw: EngineWindow, label: string, durationMs?: number): Qu
 export function claudeQuotaReadings(state: ClaudeLimits, labels: Labels, now: number): QuotaReading[] {
   const readings: QuotaReading[] = []
   const api = isRecentUsage(state.lastSuccessAt, now) ? state.api : null
-  const fiveHour = state.engine.filter(w => w.kind === 'five_hour')
-  for (const w of fiveHour) readings.push(engineWindow(w, w.label ?? labels.fiveHour, FIVE_HOUR_MS))
+  const fiveHour = state.engine
+    .filter(w => w.kind === 'five_hour')
+    .map(w => engineWindow(w, w.label ?? labels.fiveHour, FIVE_HOUR_MS))
+    .filter((w): w is QuotaWindow => w !== undefined)
+  readings.push(...fiveHour)
   if (!fiveHour.length && api?.fiveHour) readings.push({ label: labels.fiveHour, ...api.fiveHour, durationMs: FIVE_HOUR_MS })
   for (const w of state.engine) {
-    if (w.kind === 'seven_day') readings.push(engineWindow(w, w.label ?? labels.sevenDay, SEVEN_DAY_MS))
+    if (w.kind === 'seven_day') {
+      const reading = engineWindow(w, w.label ?? labels.sevenDay, SEVEN_DAY_MS)
+      if (reading) readings.push(reading)
+    }
   }
   for (const w of state.engine) {
-    if (w.label && !['five_hour', 'seven_day', 'spend_limit'].includes(w.kind)) readings.push(engineWindow(w, w.label))
+    if (w.label && !['five_hour', 'seven_day', 'spend_limit'].includes(w.kind)) {
+      const reading = engineWindow(w, w.label)
+      if (reading) readings.push(reading)
+    }
   }
 
   if (api) {
