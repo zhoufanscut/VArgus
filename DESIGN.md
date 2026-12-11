@@ -124,7 +124,9 @@ switch governs the whole fragment.
 Hosts produce ordered [quota readings](src/core/limits.ts), including labels,
 optional fixed window durations (`durationMs`), and error badges. The
 [limits fragment](src/render/fragments/limits.ts) rounds and colours
-percentages, formats countdown or elapsed times with minute precision, skips
+percentages, formats countdown or elapsed times via
+[`formatDuration`](src/render/format.ts) (floored minutes under a day,
+floored hours from a day up), skips
 expired or non-finite-percentage windows, and keeps windows whose reset time
 is missing or non-finite without a parenthetical time. By default it shows
 used percentage (`rateLimitsPercent: "used"`, `0%`→`100%`, `alert` at `≥ 80%`)
@@ -132,8 +134,8 @@ and time remaining until reset (`rateLimitsTime: "countdown"`). Setting
 `rateLimitsPercent: "remaining"` displays `100 - used` (`100%`→`0%`, `alert`
 at `≤ 20%`, derived from the same rounded used percentage so both modes flip
 at the same usage point). Setting `rateLimitsTime: "elapsed"` displays
-`clamp(durationMs - (resetsAt - now), 0, durationMs)` (`0m` up to one minute
-below window length, e.g. `4h59m` for `5h`)
+`clamp(durationMs - (resetsAt - now), 0, durationMs)` (`0m` up to `4h59m`
+for `5h` and `6d23h` for `7d`)
 and omits the parenthetical time for windows without a known fixed duration
 (such as Kimi's monthly `1mo` window or fallback/custom windows lacking a
 duration). Each host decides which readings are current or absent.

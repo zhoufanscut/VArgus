@@ -182,8 +182,8 @@ is selected, with a 30-second request timeout and longer waits after errors; on
 failure, Kimi keeps its last readings for up to 15 minutes before showing an error badge.
 Switching to another provider clears Kimi readings and cancels pending requests.
 Other API providers do not inherit unrelated subscription windows.
-Only window labels, percentages and reset
-countdowns are shown; provider/account names are hidden. Multiple accounts' windows
+Only window labels, percentages and countdown or elapsed times
+are shown; provider/account names are hidden. Multiple accounts' windows
 remain separate, without implying which account is active. Unknown durations keep their host labels.
 Errored subscription reports keep their last readings for at most 15 minutes; older
 readings and expired windows disappear. An existing `kimi-coding-status.js` extension remains independent

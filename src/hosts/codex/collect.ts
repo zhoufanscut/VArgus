@@ -114,8 +114,8 @@ export class CodexCollector {
 
   private window(w: Limits['primary'], fallbackLabel: string): QuotaWindow | undefined {
     if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) return undefined
-    const rawResetMs = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt * 1000 : null
-    const resetsAt = rawResetMs !== null && Number.isFinite(rawResetMs) ? rawResetMs : null
+    const rawResetMs = typeof w.resetsAt === 'number' ? w.resetsAt * 1000 : NaN
+    const resetsAt = Number.isFinite(rawResetMs) ? rawResetMs : null
     const mins = w.windowDurationMins
     if (mins == null || !Number.isFinite(mins) || mins <= 0) {
       return { label: fallbackLabel, percent: w.usedPercent, resetsAt }

@@ -6,6 +6,29 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Shared `rateLimitsPercent` (`"used"` or `"remaining"`, default `"used"`) and
+  `rateLimitsTime` (`"countdown"` or `"elapsed"`, default `"countdown"`)
+  display options across Claude Code (including `/config` picker sync and
+  validation denials), OmO Native, Antigravity CLI, Codex CLI, and `vargus doctor`.
+  `"remaining"` shows `100 - used` with `alert` at `≤ 20%` (mirroring `≥ 80%`
+  used); `"elapsed"` shows elapsed time within windows with a known fixed
+  duration (`durationMs`) and omits the parenthetical time for variable or
+  unknown-length windows (such as Kimi `1mo`, Codex `1st`/`2nd`, and custom
+  windows).
+
+### Fixed
+
+- Guarded quota window collection and rendering against non-finite percentages
+  and reset times (`NaN`, `±Infinity`, and multiplication/subtraction
+  overflows): `src/render/fragments/limits.ts` skips non-finite-percentage
+  windows and omits parenthetical times when `resetsAt` or `resetsAt - now`
+  is non-finite, `CodexCollector.window` drops non-finite `usedPercent` and
+  normalizes non-finite `resetsAt` to `null`, and Claude's
+  `claudeQuotaReadings` drops non-finite engine `five_hour` readings before
+  checking Kimi `api.fiveHour` fallback.
+
 ## [1.1.1] - 2026-12-05
 
 ### Changed

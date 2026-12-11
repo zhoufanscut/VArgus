@@ -280,9 +280,11 @@ test('quota windows support remaining percent (alert <=20%) and elapsed time (om
   assert.equal(limits(make({ rateLimitsPercent: 'used', rateLimitsTime: 'countdown' }, nonFinite)), 'nanReset:4% infReset:4% negInfReset:4%')
   assert.equal(limits(make({ rateLimitsPercent: 'remaining', rateLimitsTime: 'elapsed' }, nonFinite)), 'nanReset:96% infReset:96% negInfReset:96%')
   assert.equal(limits(make({}, nonFinite.slice(0, 3))), null)
-  const overflowDiff = make({ rateLimitsTime: 'countdown' }, [{ label: '5h', percent: 4, resetsAt: 1e308, durationMs: FIVE_HOUR_MS }])
-  overflowDiff.now = -1e308
-  assert.equal(limits(overflowDiff), '5h:4%')
+  for (const rateLimitsTime of ['countdown', 'elapsed'] as const) {
+    const overflowDiff = make({ rateLimitsTime }, [{ label: '5h', percent: 4, resetsAt: 1e308, durationMs: FIVE_HOUR_MS }])
+    overflowDiff.now = -1e308
+    assert.equal(limits(overflowDiff), '5h:4%')
+  }
 })
 
 test('stale rows style the separator and marker, fit complete readings, handle WSL and leave empty rows empty', () => {
